@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "identity": {"venue":"predict","network":"56","product":"btc-5m","native_market_id":"123"},
+  "slug": "same-display-slug", "symbol":"btc", "start_ns":10000000000,"expiry_ns":20000000000,
+  "outcomes":[
+    {"outcome":"YES","instrument_id":"predict-123-yes","token_id":null,"index_set":1},
+    {"outcome":"NO","instrument_id":"predict-123-no","token_id":null,"index_set":2}
+  ],
+  "condition_id":null,"chain_id":56,"conditional_tokens":"contract","feed_id":"1",
+  "product_revision":"chainlink_point_tie_half_v1","fee_rate_bps":200
+}
