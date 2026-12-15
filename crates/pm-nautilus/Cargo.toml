@@ -1,0 +1,22 @@
+[package]
+name = "pm-nautilus"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version = "1.100.1"
+
+
+
+[dependencies]
+pm-pricing = { path = "../pm-pricing" }
+pm-contracts = { path = "../pm-contracts" }
+pm-models = { path = "../pm-models" }
+nautilus-core = "=0.70.0"
+nautilus-model = { version = "=0.70.0", features = ["high-precision"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rust_decimal = "1"
+blake2 = "0.10"
+alloy = { version = "=2.7.0", default-features = false, features = ["signer-local", "sol-types", "consensus", "eips"] }
+alloy-primitives = { version = "=1.7.3", default-features = false, features = ["std", "serde"] }

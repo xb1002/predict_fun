@@ -1,0 +1,15 @@
+{
+  "sdkVersion": "1.3.8",
+  "sdkCommit": "5ff2b4a1c54cbbeb0fd661e17246cd12a9af8486",
+  "signer": "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf",
+  "rows": [
+    {"chainId":56,"isNegRisk":false,"isYieldBearing":false,"hash":"0xc0e0a751b02f831fb095ce9ce38aa889ab3b78291208fda05668a5f5bf055c76"},
+    {"chainId":56,"isNegRisk":false,"isYieldBearing":true,"hash":"0x7668e02183bd46c2270437a0c8478d60451ffd83cb1819cc568838ad45a425b7"},
+    {"chainId":56,"isNegRisk":true,"isYieldBearing":false,"hash":"0x0b9a39775dfd41d903d28f34160e2ac4a84ccf7f2c1a6131974ebffe991414a7"},
+    {"chainId":56,"isNegRisk":true,"isYieldBearing":true,"hash":"0x515091b580175f4e2f8126667277f3736117232e3b2ce153771a83d4f0d4c8fe"},
+    {"chainId":97,"isNegRisk":false,"isYieldBearing":false,"hash":"0x73ef33a06e9157c0c12807d78ca991f991e65f4c37cad5e851e4011cc6a281f9"},
+    {"chainId":97,"isNegRisk":false,"isYieldBearing":true,"hash":"0x3beec8abafc011b962f0fcd2d92421946602021d883393ceb51140c69b2b99da"},
+    {"chainId":97,"isNegRisk":true,"isYieldBearing":false,"hash":"0x67b37f6afd07f6f782fbad6a6dc3cfaec1079984420a80db6668b51d795057b5"},
+    {"chainId":97,"isNegRisk":true,"isYieldBearing":true,"hash":"0xf5368bd5733dcaa2e1607638faf37eceec300ffecea83456962463aa067daec3"}
+  ]
+}

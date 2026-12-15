@@ -1,0 +1,3274 @@
+{
+  "source": "https://api.predict.fun/docs",
+  "retrievedAt": "2026-10-31",
+  "sourceSha256": "8418b500c3fd0e1cf04c64a1077104d97264cfd88bed5eea677a9e7ec95a17e7",
+  "openapi": "3.0.0",
+  "info": {
+    "title": "Predict REST API",
+    "summary": "REST API proxy for Predict.fun prediction marketplace",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "https://api.predict.fun/v1"
+    },
+    {
+      "url": "https://api-testnet.predict.fun/v1"
+    },
+    {
+      "url": "http://localhost:3002/v1"
+    }
+  ],
+  "paths": {
+    "/auth/message": {
+      "get": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Get auth message",
+        "description": "Get the message to sign to generate a JWT token.\nDo not hardcode this message as it is dynamic and can be subject to changes.",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthMessageResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request (400) - Invalid input or parameters",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized (401) - Missing or invalid authentication",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (403) - Valid auth but insufficient permissions",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (404) - Resource doesn't exist",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone (410) - Resource has been permanently removed",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests (429) - Rate limit exceeded",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error (500) - Unexpected error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Bad gateway (502) - Upstream API error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable (503) - Upstream API unreachable",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/auth": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Get JWT with valid signature",
+        "description": "Provide a signature and get back a valid JWT that allows order actions.",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/PostAuthRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthTokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request (400) - Invalid input or parameters",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized (401) - Missing or invalid authentication",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (403) - Valid auth but insufficient permissions",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (404) - Resource doesn't exist",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone (410) - Resource has been permanently removed",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests (429) - Rate limit exceeded",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error (500) - Unexpected error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Bad gateway (502) - Upstream API error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable (503) - Upstream API unreachable",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/orders": {
+      "post": {
+        "tags": [
+          "Orders"
+        ],
+        "summary": "Create an order",
+        "description": "Create a LIMIT or MARKET order for the authenticated user.\nRequires JWT authentication.",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateOrderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateOrderResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request (400) - Invalid input or parameters",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized (401) - Missing or invalid authentication",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (403) - Valid auth but insufficient permissions",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (404) - Resource doesn't exist",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone (410) - Resource has been permanently removed",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests (429) - Rate limit exceeded",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error (500) - Unexpected error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Bad gateway (502) - Upstream API error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable (503) - Upstream API unreachable",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "get": {
+        "tags": [
+          "Orders"
+        ],
+        "summary": "Get orders",
+        "description": "Get a list of your own orders with optional filters.\nRequires JWT authentication.",
+        "parameters": [
+          {
+            "name": "first",
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "after",
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "status",
+            "schema": {
+              "$ref": "#/components/schemas/OrderStatusFilter"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrdersResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request (400) - Invalid input or parameters",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized (401) - Missing or invalid authentication",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (403) - Valid auth but insufficient permissions",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (404) - Resource doesn't exist",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone (410) - Resource has been permanently removed",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests (429) - Rate limit exceeded",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error (500) - Unexpected error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Bad gateway (502) - Upstream API error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable (503) - Upstream API unreachable",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/orders/remove": {
+      "post": {
+        "tags": [
+          "Orders"
+        ],
+        "summary": "Remove orders",
+        "description": "Remove orders from the orderbook for the authenticated signer (max 100).\nThis will not cancel the order on-chain.\nRequires JWT or project authentication.",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveOrdersRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoveOrdersResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request (400) - Invalid input or parameters",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized (401) - Missing or invalid authentication",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (403) - Valid auth but insufficient permissions",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (404) - Resource doesn't exist",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone (410) - Resource has been permanently removed",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests (429) - Rate limit exceeded",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error (500) - Unexpected error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Bad gateway (502) - Upstream API error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable (503) - Upstream API unreachable",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/orders/remove-by-hash": {
+      "post": {
+        "tags": [
+          "Orders"
+        ],
+        "summary": "Remove orders by hash",
+        "description": "Remove orders from the orderbook by their hash for the authenticated signer (max 100).\nThis will not cancel the order on-chain.\nRequires JWT or project authentication.",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveOrdersByHashRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoveOrdersResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request (400) - Invalid input or parameters",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized (401) - Missing or invalid authentication",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (403) - Valid auth but insufficient permissions",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (404) - Resource doesn't exist",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone (410) - Resource has been permanently removed",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests (429) - Rate limit exceeded",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error (500) - Unexpected error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Bad gateway (502) - Upstream API error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable (503) - Upstream API unreachable",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/orders/{hash}": {
+      "get": {
+        "tags": [
+          "Orders"
+        ],
+        "summary": "Get order by hash",
+        "description": "Get the order information for one of your own orders by its hash.\nRequires JWT authentication.",
+        "parameters": [
+          {
+            "name": "hash",
+            "schema": {
+              "type": "string",
+              "maxLength": 66
+            },
+            "in": "path",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/orders/matches": {
+      "get": {
+        "tags": [
+          "Orders"
+        ],
+        "summary": "Get order match events",
+        "description": "Get a paginated list of order match events with optional filtering.\nResults are sorted by executedAt DESC. The executedAfter and\nexecutedBefore filters are unix timestamps in milliseconds and both\nbounds are exclusive. The orderHashes filter accepts up to 25 order\nhashes, comma separated or repeated, and returns the match events in\nwhich any of those orders took part as maker or taker. Hashes that do\nnot belong to any order are ignored. A match event describes a whole\ntransaction, so filtering by a maker order also includes the other\nfills settled in the same transaction.",
+        "parameters": [
+          {
+            "name": "first",
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "after",
+            "schema": {
+              "type": "string"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "categoryId",
+            "schema": {
+              "type": "string"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "marketId",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "minValueUsdtWei",
+            "schema": {
+              "type": "string"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "signerAddress",
+            "schema": {
+              "type": "string"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "isSignerMaker",
+            "schema": {
+              "type": "boolean"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "orderHashes",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "executedAfter",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "executedBefore",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatchesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request (400) - Invalid input or parameters",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized (401) - Missing or invalid authentication",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (403) - Valid auth but insufficient permissions",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (404) - Resource doesn't exist",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone (410) - Resource has been permanently removed",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests (429) - Rate limit exceeded",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error (500) - Unexpected error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Bad gateway (502) - Upstream API error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable (503) - Upstream API unreachable",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/positions": {
+      "get": {
+        "tags": [
+          "Positions"
+        ],
+        "summary": "Get positions",
+        "description": "Get data about your positions.\nRequires JWT authentication.",
+        "parameters": [
+          {
+            "name": "first",
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "after",
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "marketId",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "marketIds",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "in": "query",
+            "description": "Only positions in these markets (comma-separated or repeated, up to\n100). Cannot be combined with `marketId`.",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "categoryId",
+            "schema": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "isResolved",
+            "schema": {
+              "type": "boolean"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "includeLost",
+            "schema": {
+              "type": "boolean"
+            },
+            "in": "query",
+            "description": "Also list positions in outcomes that settled as losing. Off by\ndefault, since those need no action from the holder.",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "sort",
+            "schema": {
+              "$ref": "#/components/schemas/PositionSort"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/PositionsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request (400) - Invalid input or parameters",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized (401) - Missing or invalid authentication",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (403) - Valid auth but insufficient permissions",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (404) - Resource doesn't exist",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone (410) - Resource has been permanently removed",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests (429) - Rate limit exceeded",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error (500) - Unexpected error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Bad gateway (502) - Upstream API error",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable (503) - Upstream API unreachable",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ApiKeyAuth": {
+        "type": "apiKey",
+        "description": "API key authentication via the `x-api-key` header.",
+        "name": "x-api-key",
+        "in": "header"
+      },
+      "BearerAuth": {
+        "type": "http",
+        "description": "Bearer authentication via the `Authorization: Bearer <token>` header.",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "schemas": {
+      "AuthMessageData": {
+        "type": "object",
+        "title": "AuthMessageData",
+        "description": "Authentication message data",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "The message to sign with your wallet"
+          }
+        }
+      },
+      "AuthMessageResponse": {
+        "type": "object",
+        "title": "AuthMessageResponse",
+        "description": "Response for GET /v1/auth/message",
+        "required": [
+          "success",
+          "data"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "data": {
+            "$ref": "#/components/schemas/AuthMessageData"
+          }
+        }
+      },
+      "AuthTokenData": {
+        "type": "object",
+        "title": "AuthTokenData",
+        "description": "Authentication token data",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "JWT token for authenticated requests"
+          }
+        }
+      },
+      "AuthTokenResponse": {
+        "type": "object",
+        "title": "AuthTokenResponse",
+        "description": "Response for POST /v1/auth",
+        "required": [
+          "success",
+          "data"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "data": {
+            "$ref": "#/components/schemas/AuthTokenData"
+          }
+        }
+      },
+      "ContractOrder": {
+        "type": "object",
+        "title": "ContractOrder",
+        "description": "Contract order data (the signed order)",
+        "required": [
+          "salt",
+          "maker",
+          "signer",
+          "taker",
+          "tokenId",
+          "makerAmount",
+          "takerAmount",
+          "expiration",
+          "nonce",
+          "feeRateBps",
+          "side",
+          "signatureType"
+        ],
+        "properties": {
+          "hash": {
+            "type": "string",
+            "maxLength": 66
+          },
+          "salt": {
+            "type": "string"
+          },
+          "maker": {
+            "type": "string"
+          },
+          "signer": {
+            "type": "string"
+          },
+          "taker": {
+            "type": "string"
+          },
+          "tokenId": {
+            "type": "string"
+          },
+          "makerAmount": {
+            "type": "string"
+          },
+          "takerAmount": {
+            "type": "string"
+          },
+          "expiration": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in seconds"
+          },
+          "nonce": {
+            "type": "string"
+          },
+          "feeRateBps": {
+            "type": "string"
+          },
+          "side": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "signatureType": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "signature": {
+            "type": "string",
+            "description": "Capped at `order_core::order_create::validate::MAX_SIGNATURE_CHARS`.\nThe attribute takes only a literal, so a test pins the two together.",
+            "maxLength": 1026
+          }
+        }
+      },
+      "CreateOrderData": {
+        "type": "object",
+        "title": "CreateOrderData",
+        "description": "Create order request data",
+        "required": [
+          "pricePerShare",
+          "strategy",
+          "order"
+        ],
+        "properties": {
+          "pricePerShare": {
+            "type": "string"
+          },
+          "strategy": {
+            "$ref": "#/components/schemas/OrderStrategy"
+          },
+          "slippageBps": {
+            "type": "string"
+          },
+          "isFillOrKill": {
+            "type": "boolean"
+          },
+          "isPostOnly": {
+            "type": "boolean"
+          },
+          "reservedBalancePolicy": {
+            "$ref": "#/components/schemas/ReservedBalancePolicy"
+          },
+          "isMinAmountOut": {
+            "type": "boolean",
+            "description": "Signals that `takerAmount` is deflated and represents a signed minimum,\nnot the actual fill target. When `true` the backend derives the actual\nshare quantity from the expected cost:\n`amount = makerAmount * 1e18 / priceInCurrency`."
+          },
+          "selfTradePrevention": {
+            "$ref": "#/components/schemas/SelfTradePreventionStrategy"
+          },
+          "order": {
+            "$ref": "#/components/schemas/ContractOrder"
+          }
+        }
+      },
+      "CreateOrderRequest": {
+        "type": "object",
+        "title": "CreateOrderRequest",
+        "description": "Create order request",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/CreateOrderData"
+          }
+        }
+      },
+      "CreateOrderResponse": {
+        "type": "object",
+        "title": "CreateOrderResponse",
+        "description": "Response for POST /v1/orders",
+        "required": [
+          "success",
+          "data"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "data": {
+            "$ref": "#/components/schemas/CreateOrderResponseData"
+          }
+        }
+      },
+      "CreateOrderResponseData": {
+        "type": "object",
+        "title": "CreateOrderResponseData",
+        "description": "Create order response data",
+        "required": [
+          "code",
+          "orderId",
+          "orderHash"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "orderId": {
+            "type": "string"
+          },
+          "orderHash": {
+            "type": "string"
+          },
+          "removalLockedUntil": {
+            "type": "string",
+            "description": "RFC 3339 timestamp before which this order cannot be removed."
+          }
+        }
+      },
+      "CryptoUpDownVariantData": {
+        "type": "object",
+        "title": "CryptoUpDownVariantData",
+        "description": "Variant data for CRYPTO_UP_DOWN markets",
+        "required": [
+          "priceFeedProvider"
+        ],
+        "properties": {
+          "priceFeedProvider": {
+            "$ref": "#/components/schemas/PriceFeedProvider"
+          },
+          "startPrice": {
+            "type": "number",
+            "format": "double",
+            "description": "Starting price, null before market start"
+          },
+          "endPrice": {
+            "type": "number",
+            "format": "double",
+            "description": "Ending price from Pyth oracle, null if not yet resolved"
+          },
+          "priceFeedId": {
+            "type": "string",
+            "description": "Pyth oracle price feed identifier"
+          },
+          "priceFeedSymbol": {
+            "type": "string",
+            "description": "Price feed symbol (e.g. \"BTCUSDT\" for Binance, \"BTC_USD\" for Pyth)"
+          }
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "description": "Machine-readable error codes for all API error responses.",
+        "enum": [
+          "unauthorized",
+          "forbidden",
+          "not_found",
+          "gone",
+          "too_many_requests",
+          "internal_server_error",
+          "bad_gateway",
+          "service_unavailable",
+          "bad_request",
+          "activity_invalid_input",
+          "activity_lock_rejected",
+          "activity_state_conflict",
+          "invalid_cursor",
+          "token_not_found",
+          "create_order_invalid_fee_rate_bps",
+          "create_order_invalid_nonce",
+          "create_order_invalid_salt",
+          "create_order_invalid_slippage_bps",
+          "create_order_invalid_signer_address",
+          "create_order_invalid_token_id",
+          "create_order_invalid_signature_hex",
+          "create_order_invalid_expiration_timestamp",
+          "create_order_invalid_numeric_value",
+          "create_order_invalid_decimal_value",
+          "create_order_market_token_not_found",
+          "create_order_market_not_trading",
+          "create_order_market_orders_disabled",
+          "create_order_trading_disabled",
+          "create_order_signer_mismatch",
+          "create_order_reserved_balance_policy_invalid",
+          "create_order_fill_or_kill_not_supported",
+          "create_order_post_only_not_supported",
+          "create_order_maker_signer_mismatch",
+          "create_order_expiry_too_far",
+          "create_order_expiry_too_soon",
+          "create_order_min_order_value_not_met",
+          "create_order_min_order_size_not_met",
+          "create_order_limit_amounts_mismatch",
+          "create_order_price_precision_too_high",
+          "create_order_market_amounts_mismatch",
+          "create_order_slippage_non_market",
+          "create_order_maker_fee_out_of_range",
+          "create_order_taker_fee_out_of_range",
+          "create_order_fee_rate_too_low",
+          "create_order_price_field_zero",
+          "create_order_amount_field_zero",
+          "create_order_price_field_precision_invalid",
+          "create_order_contract_order_expired",
+          "create_order_contract_invalid_signature",
+          "create_order_contract_fee_too_high",
+          "create_order_contract_invalid_token_id",
+          "create_order_contract_order_filled_or_cancelled",
+          "create_order_contract_invalid_nonce",
+          "create_order_contract_invalid_signature_length",
+          "create_order_contract_paused",
+          "create_order_exchange_paused",
+          "create_order_unsupported_wallet",
+          "create_order_hash_mismatch",
+          "create_order_duplicate_order",
+          "create_order_max_orders_per_market_exceeded",
+          "create_order_insufficient_collateral_allowance",
+          "create_order_insufficient_collateral_balance",
+          "create_order_exchange_not_approved",
+          "create_order_neg_risk_adapter_not_approved",
+          "create_order_insufficient_shares_balance",
+          "create_order_price_out_of_range",
+          "blocktrade_duplicate_order",
+          "blocktrade_self_fulfil",
+          "blocktrade_fulfil_symmetry",
+          "blocktrade_complement_not_supported",
+          "blocktrade_max_open_orders_exceeded"
+        ]
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "title": "ErrorResponse",
+        "description": "Structured error response body.\n\nEvery error path in the API produces this shape.",
+        "required": [
+          "success",
+          "code",
+          "error",
+          "message",
+          "timestamp"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Always `false` for errors"
+          },
+          "code": {
+            "type": "integer",
+            "format": "uint16",
+            "description": "HTTP status code"
+          },
+          "error": {
+            "description": "Stable machine-readable error code for client-side matching.\n\nFor 400 responses this is the granular bad-request code (e.g.\n`create_order_insufficient_collateral_allowance`). For all other\nresponses it is the HTTP-status-derived code (e.g. `unauthorized`).",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ErrorCode"
+              },
+              {
+                "description": "Stable machine-readable error code for client-side matching.\n\nFor 400 responses this is the granular bad-request code (e.g.\n`create_order_insufficient_collateral_allowance`). For all other\nresponses it is the HTTP-status-derived code (e.g. `unauthorized`)."
+              }
+            ]
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable error message"
+          },
+          "timestamp": {
+            "type": "string",
+            "description": "RFC 3339 timestamp of when the error occurred"
+          },
+          "trace": {
+            "type": "string",
+            "description": "Trace ID for correlating with server logs"
+          }
+        },
+        "example": {
+          "code": 500,
+          "error": "internal_server_error",
+          "message": "Internal server error",
+          "success": false,
+          "timestamp": "2026-10-30T04:53:05.148707299Z",
+          "trace": null
+        }
+      },
+      "EsportsVariantData": {
+        "type": "object",
+        "title": "EsportsVariantData",
+        "description": "Variant data for esports match categories sourced from Grid.gg.",
+        "required": [
+          "provider",
+          "teams"
+        ],
+        "properties": {
+          "provider": {
+            "$ref": "#/components/schemas/SportsDataProvider"
+          },
+          "providerEventId": {
+            "type": "string",
+            "description": "Null when the category has no linked series yet."
+          },
+          "teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SportsEventTeam"
+            }
+          }
+        }
+      },
+      "Fee": {
+        "type": "object",
+        "title": "Fee",
+        "description": "Fee information",
+        "required": [
+          "amount",
+          "type"
+        ],
+        "properties": {
+          "amount": {
+            "type": "string",
+            "description": "The fee amount in wei"
+          },
+          "type": {
+            "description": "The fee side, either COLLATERAL (e.g. USDT) or SHARES",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/FeeType"
+              },
+              {
+                "description": "The fee side, either COLLATERAL (e.g. USDT) or SHARES"
+              }
+            ]
+          }
+        }
+      },
+      "FeeType": {
+        "type": "string",
+        "description": "Fee type",
+        "enum": [
+          "COLLATERAL",
+          "SHARES"
+        ]
+      },
+      "Market": {
+        "type": "object",
+        "title": "Market",
+        "description": "Full market data as returned by the API",
+        "required": [
+          "id",
+          "imageUrl",
+          "title",
+          "question",
+          "description",
+          "tradingStatus",
+          "status",
+          "isVisible",
+          "isNegRisk",
+          "isYieldBearing",
+          "feeRateBps",
+          "makerFeeBps",
+          "oracleQuestionId",
+          "conditionId",
+          "resolverAddress",
+          "outcomes",
+          "spreadThreshold",
+          "shareThreshold",
+          "isBoosted",
+          "categorySlug",
+          "createdAt",
+          "decimalPrecision",
+          "marketVariant",
+          "rewards"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "imageUrl": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "tradingStatus": {
+            "$ref": "#/components/schemas/MarketTradingStatus"
+          },
+          "status": {
+            "$ref": "#/components/schemas/MarketStatus"
+          },
+          "isVisible": {
+            "type": "boolean"
+          },
+          "isNegRisk": {
+            "type": "boolean"
+          },
+          "isYieldBearing": {
+            "type": "boolean"
+          },
+          "feeRateBps": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Taker fee in basis points, charged on each matched trade."
+          },
+          "makerFeeBps": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maker fee in basis points. Always `0`: no market charges makers.\n\nDefaults on decode so market entries cached before the field existed\nstill decode rather than reading as misses, and the default is the\nonly value it takes."
+          },
+          "resolution": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "oracleQuestionId": {
+            "type": "string"
+          },
+          "conditionId": {
+            "type": "string"
+          },
+          "resolverAddress": {
+            "type": "string"
+          },
+          "outcomes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Outcome"
+            }
+          },
+          "questionIndex": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "spreadThreshold": {
+            "type": "number",
+            "format": "double"
+          },
+          "shareThreshold": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "isBoosted": {
+            "type": "boolean"
+          },
+          "boostStartsAt": {
+            "type": "string"
+          },
+          "boostEndsAt": {
+            "type": "string"
+          },
+          "kalshiMarketTicker": {
+            "type": "string"
+          },
+          "categorySlug": {
+            "type": "string"
+          },
+          "seriesSlug": {
+            "type": "string",
+            "description": "Slug of the recurring series this market's category is a round of,\ne.g. `\"btc-updown-5m\"`. Absent when it is not a round of one. The\nseries and its next rounds are at `GET /v1/series/{slug}`."
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "decimalPrecision": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "marketVariant": {
+            "$ref": "#/components/schemas/MarketVariant"
+          },
+          "variantData": {
+            "description": "Deprecated in favour of `variantDetails`, which says the same thing\nwithout a type of its own.",
+            "deprecated": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/VariantData"
+              },
+              {
+                "description": "Deprecated in favour of `variantDetails`, which says the same thing\nwithout a type of its own.",
+                "deprecated": true
+              }
+            ]
+          },
+          "variantDetails": {
+            "description": "What this market is about. Absent when the market is about the fixture\nas a whole, whose teams its outcomes name.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MarketVariantDetails"
+              },
+              {
+                "description": "What this market is about. Absent when the market is about the fixture\nas a whole, whose teams its outcomes name."
+              }
+            ]
+          },
+          "team": {
+            "description": "Deprecated in favour of `variantDetails.sports.team`. Set when this\nmarket as a whole is about a single team.",
+            "deprecated": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Team"
+              },
+              {
+                "description": "Deprecated in favour of `variantDetails.sports.team`. Set when this\nmarket as a whole is about a single team.",
+                "deprecated": true
+              }
+            ]
+          },
+          "marketType": {
+            "description": "Classification of the individual market's prediction mechanic.\nNull for markets created before this field was introduced.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MarketType"
+              },
+              {
+                "description": "Classification of the individual market's prediction mechanic.\nNull for markets created before this field was introduced."
+              }
+            ]
+          },
+          "rewards": {
+            "$ref": "#/components/schemas/MarketRewards"
+          }
+        }
+      },
+      "MarketRewards": {
+        "type": "object",
+        "title": "MarketRewards",
+        "description": "Reward schedule for a market.",
+        "required": [
+          "schedule"
+        ],
+        "properties": {
+          "current": {
+            "description": "Active period at request time, or `null` if no rewards are accruing.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RewardPeriod"
+              },
+              {
+                "description": "Active period at request time, or `null` if no rewards are accruing."
+              }
+            ]
+          },
+          "schedule": {
+            "type": "array",
+            "description": "Full schedule of past and future reward periods for this market.",
+            "items": {
+              "$ref": "#/components/schemas/RewardPeriod"
+            }
+          }
+        }
+      },
+      "MarketStatus": {
+        "type": "string",
+        "description": "Market lifecycle state, from registration through resolution.\n\n`Removed` is a synthetic status reported for markets that have been\nwithdrawn, meaning it is not part of the normal lifecycle progression.",
+        "enum": [
+          "REGISTERED",
+          "PRICE_PROPOSED",
+          "PRICE_DISPUTED",
+          "PAUSED",
+          "UNPAUSED",
+          "RESOLVED",
+          "REMOVED"
+        ]
+      },
+      "MarketTradingStatus": {
+        "type": "string",
+        "description": "Trading status derived from market visibility and deletion state.",
+        "enum": [
+          "OPEN",
+          "MATCHING_NOT_ENABLED",
+          "CANCEL_ONLY",
+          "CLOSED"
+        ]
+      },
+      "MarketType": {
+        "type": "string",
+        "description": "Market type (DB `market.market_type_id` values as repr).\n\nClassifies what kind of prediction an individual market represents,\nindependent of the category it belongs to. Works alongside [`MarketVariant`]:\nthe variant describes how the category container renders; the market type\ndescribes the prediction mechanic of the individual market.",
+        "enum": [
+          "SPORTS_MONEYLINE",
+          "SPORTS_SPREADS",
+          "SPORTS_TOTALS",
+          "SPORTS_BOTH_TEAMS_TO_SCORE",
+          "SPORTS_HALFTIME_RESULT",
+          "SPORTS_EXACT_SCORE",
+          "SPORTS_FIRST_TO_SCORE",
+          "SPORTS_TOTAL_CORNERS",
+          "SPORTS_TEAM_TOTAL_CORNERS",
+          "SPORTS_CORNERS_ODD_EVEN",
+          "SPORTS_PLAYER_GOALS",
+          "SPORTS_PLAYER_ASSISTS",
+          "SPORTS_PLAYER_GOALS_PLUS_ASSISTS",
+          "SPORTS_PLAYER_SHOTS",
+          "SPORTS_PLAYER_SHOTS_ON_TARGET",
+          "SPORTS_PLAYER_GOALKEEPER_SAVES",
+          "SPORTS_TEAM_TO_ADVANCE",
+          "SPORTS_EXTRA_TIME",
+          "SPORTS_PENALTY_SHOOTOUT",
+          "SPORTS_TEAM_TOTALS",
+          "SPORTS_CHILD_MONEYLINE",
+          "SPORTS_MAP_HANDICAP",
+          "SPORTS_BOTH_TEAMS_TO_SCORE_FIRST_HALF",
+          "SPORTS_BOTH_TEAMS_TO_SCORE_SECOND_HALF",
+          "SPORTS_FIRST_HALF_TOTAL_CORNERS",
+          "SPORTS_SECOND_HALF_TOTAL_CORNERS",
+          "SPORTS_SECOND_HALF_RESULT",
+          "SPORTS_FIRST_CORNER",
+          "SPORTS_FIRST_HALF_TOTALS",
+          "SPORTS_SECOND_HALF_TOTALS",
+          "SPORTS_FIRST_HALF_TEAM_TOTALS",
+          "SPORTS_SECOND_HALF_TEAM_TOTALS",
+          "SPORTS_FIRST_BLOOD_GAME",
+          "SPORTS_KILL_OVER_UNDER_GAME",
+          "SPORTS_ROUND_HANDICAP",
+          "SPORTS_ROUND_TOTALS",
+          "SPORTS_ANYTIME_TOUCHDOWNS",
+          "SPORTS_RACE_TO_POINTS",
+          "SPORTS_ODD_EVEN"
+        ]
+      },
+      "MarketVariant": {
+        "type": "string",
+        "description": "Classifies the market template type.\n\nControls the UI layout and trading mechanics of a category. See also\n[`MarketType`] which classifies individual markets within a category.",
+        "enum": [
+          "DEFAULT",
+          "SPORTS_MATCH",
+          "CRYPTO_UP_DOWN",
+          "TWEET_COUNT",
+          "SPORTS_TEAM_MATCH",
+          "SPORTS_NBA",
+          "SPORTS_FIFA_WORLD_CUP",
+          "SPORTS_EXACT_SCORE",
+          "SPORTS_HALFTIME_RESULT",
+          "SPORTS_PROPS",
+          "SPORTS_FIFA_FRIENDLIES",
+          "ESPORTS_LOL",
+          "ESPORTS_CS2",
+          "ESPORTS_DOTA2",
+          "SPORTS_FIRST_TO_SCORE",
+          "SPORTS_TOTAL_CORNERS",
+          "SPORTS_SECOND_HALF_RESULT",
+          "UP_DOWN"
+        ]
+      },
+      "MarketVariantDetails": {
+        "type": "object",
+        "title": "MarketVariantDetails",
+        "description": "What a market is about, one key per kind of market.\n\nGrouping by kind rather than discriminating on a type means a kind that\ngains a payload is a new key, and one that loses it is a key removed, with\nnothing to keep in step. A market names the kinds that apply to it, which\ntoday is at most one.\n\nAdd a kind by adding a key. Each is filled independently, so a populator\nsets its own key on the value already there rather than replacing it.",
+        "properties": {
+          "sports": {
+            "description": "Set for a market of a sports category.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SportsMarketDetails"
+              },
+              {
+                "description": "Set for a market of a sports category."
+              }
+            ]
+          }
+        }
+      },
+      "MatchData": {
+        "type": "object",
+        "title": "MatchData",
+        "description": "Match event data",
+        "required": [
+          "market",
+          "taker",
+          "amountFilled",
+          "priceExecuted",
+          "makers",
+          "transactionHash",
+          "executedAt"
+        ],
+        "properties": {
+          "market": {
+            "$ref": "#/components/schemas/Market"
+          },
+          "taker": {
+            "$ref": "#/components/schemas/OrderFillData"
+          },
+          "amountFilled": {
+            "type": "string"
+          },
+          "priceExecuted": {
+            "type": "string"
+          },
+          "makers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrderFillData"
+            }
+          },
+          "transactionHash": {
+            "type": "string"
+          },
+          "settlementId": {
+            "type": "string",
+            "description": "Identifier of the off-chain settlement that produced this match."
+          },
+          "executedAt": {
+            "type": "string"
+          }
+        }
+      },
+      "MatchesResponse": {
+        "type": "object",
+        "title": "MatchesResponse",
+        "description": "Response for GET /v1/orders/matches",
+        "required": [
+          "success",
+          "data"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MatchData"
+            }
+          }
+        }
+      },
+      "OrderData": {
+        "type": "object",
+        "title": "OrderData",
+        "description": "Order data as returned by the API",
+        "required": [
+          "order",
+          "id",
+          "marketId",
+          "currency",
+          "amount",
+          "amountFilled",
+          "isNegRisk",
+          "isYieldBearing",
+          "strategy",
+          "status",
+          "rewardEarningRate"
+        ],
+        "properties": {
+          "order": {
+            "$ref": "#/components/schemas/ContractOrder"
+          },
+          "id": {
+            "type": "string"
+          },
+          "marketId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "string"
+          },
+          "amountFilled": {
+            "type": "string"
+          },
+          "isNegRisk": {
+            "type": "boolean"
+          },
+          "isYieldBearing": {
+            "type": "boolean"
+          },
+          "strategy": {
+            "$ref": "#/components/schemas/OrderStrategy"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OrderStatus"
+          },
+          "rewardEarningRate": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "OrderFillData": {
+        "type": "object",
+        "title": "OrderFillData",
+        "description": "Order fill data (for maker/taker in matches)",
+        "required": [
+          "quoteType",
+          "amount",
+          "price",
+          "outcome",
+          "signer",
+          "hash",
+          "fee"
+        ],
+        "properties": {
+          "quoteType": {
+            "$ref": "#/components/schemas/QuoteType"
+          },
+          "amount": {
+            "type": "string"
+          },
+          "price": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "signer": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "fee": {
+            "$ref": "#/components/schemas/Fee"
+          }
+        }
+      },
+      "OrderResponse": {
+        "type": "object",
+        "title": "OrderResponse",
+        "description": "Response for GET /v1/orders/:hash",
+        "required": [
+          "success",
+          "data"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "data": {
+            "$ref": "#/components/schemas/OrderData"
+          }
+        }
+      },
+      "OrderStatus": {
+        "type": "string",
+        "description": "Order status",
+        "enum": [
+          "OPEN",
+          "FILLED",
+          "EXPIRED",
+          "CANCELLED",
+          "INVALIDATED"
+        ]
+      },
+      "OrderStatusFilter": {
+        "type": "string",
+        "description": "Order status filter for queries.",
+        "enum": [
+          "OPEN",
+          "FILLED"
+        ]
+      },
+      "OrderStrategy": {
+        "type": "string",
+        "description": "Order execution strategy.",
+        "enum": [
+          "MARKET",
+          "LIMIT"
+        ]
+      },
+      "OrdersResponse": {
+        "type": "object",
+        "title": "OrdersResponse",
+        "description": "Response for GET /v1/orders",
+        "required": [
+          "success",
+          "data"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrderData"
+            }
+          }
+        }
+      },
+      "Outcome": {
+        "type": "object",
+        "title": "Outcome",
+        "description": "Outcome data (from markets, positions, etc.)/// Outcome data (from markets, positions, etc.)",
+        "required": [
+          "name",
+          "indexSet",
+          "onChainId"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "indexSet": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "onChainId": {
+            "type": "string",
+            "description": "bigint string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OutcomeStatus"
+          },
+          "bestBid": {
+            "description": "`None` for resolved outcomes or when the side is empty.\n\nDeprecated: subscribe to the WebSocket firehose for live quotes, or poll\n`GET /v1/markets/:id/quote` (or `GET /v1/markets/quotes` for a batch),\nwhich returns the same price levels without the catalogue around them.\nThose routes quote the market once, against the outcome whose `indexSet`\nis 1, so a consumer of the other outcome derives it as described there\nrather than reading it pre-inverted from here.\n\nTop-of-book moves on every trade, and because `Outcome` is embedded in\n`Market` and `Market` in `Category`, these two fields make every market\nlisting and every category page change from one second to the next.\nThat is what caps the shared-cache TTL on those routes at seconds, and\nit is why a majority of their cache entries expire into a full origin\nfetch rather than a revalidation. Nothing else in the catalogue payload\nchanges anywhere near this fast.\n\nStill populated; the attribute is a signal to consumers, not a removal.",
+            "deprecated": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PriceLevel"
+              },
+              {
+                "description": "`None` for resolved outcomes or when the side is empty.\n\nDeprecated: subscribe to the WebSocket firehose for live quotes, or poll\n`GET /v1/markets/:id/quote` (or `GET /v1/markets/quotes` for a batch),\nwhich returns the same price levels without the catalogue around them.\nThose routes quote the market once, against the outcome whose `indexSet`\nis 1, so a consumer of the other outcome derives it as described there\nrather than reading it pre-inverted from here.\n\nTop-of-book moves on every trade, and because `Outcome` is embedded in\n`Market` and `Market` in `Category`, these two fields make every market\nlisting and every category page change from one second to the next.\nThat is what caps the shared-cache TTL on those routes at seconds, and\nit is why a majority of their cache entries expire into a full origin\nfetch rather than a revalidation. Nothing else in the catalogue payload\nchanges anywhere near this fast.\n\nStill populated; the attribute is a signal to consumers, not a removal.",
+                "deprecated": true
+              }
+            ]
+          },
+          "bestAsk": {
+            "description": "`None` for resolved outcomes or when the side is empty.\n\nDeprecated: see [`Outcome::best_bid`] for what to use instead, and why.\n\nStill populated; the attribute is a signal to consumers, not a removal.",
+            "deprecated": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PriceLevel"
+              },
+              {
+                "description": "`None` for resolved outcomes or when the side is empty.\n\nDeprecated: see [`Outcome::best_bid`] for what to use instead, and why.\n\nStill populated; the attribute is a signal to consumers, not a removal.",
+                "deprecated": true
+              }
+            ]
+          },
+          "team": {
+            "description": "Deprecated in favour of `variantDetails.sports.team`. Set when this\noutcome resolves to a specific team.",
+            "deprecated": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Team"
+              },
+              {
+                "description": "Deprecated in favour of `variantDetails.sports.team`. Set when this\noutcome resolves to a specific team.",
+                "deprecated": true
+              }
+            ]
+          },
+          "variantData": {
+            "description": "Deprecated in favour of `variantDetails`, which says the same thing\nwithout a type of its own.",
+            "deprecated": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/OutcomeVariantData"
+              },
+              {
+                "description": "Deprecated in favour of `variantDetails`, which says the same thing\nwithout a type of its own.",
+                "deprecated": true
+              }
+            ]
+          },
+          "variantDetails": {
+            "description": "What this outcome is about. Absent when it is about neither team.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/OutcomeVariantDetails"
+              },
+              {
+                "description": "What this outcome is about. Absent when it is about neither team."
+              }
+            ]
+          }
+        }
+      },
+      "OutcomeStatus": {
+        "type": "string",
+        "description": "Resolution status of a market outcome.",
+        "enum": [
+          "WON",
+          "LOST"
+        ]
+      },
+      "OutcomeVariantData": {
+        "type": "object",
+        "description": "Outcome-level variant data, discriminated by sport type.\n\nDifferent leagues carry different outcome metadata.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/OutcomeVariantData_SportsTeamOutcomeData"
+          },
+          {
+            "$ref": "#/components/schemas/OutcomeVariantData_SportsTeamOutcomeData"
+          },
+          {
+            "$ref": "#/components/schemas/OutcomeVariantData_SportsTeamOutcomeData"
+          },
+          {
+            "$ref": "#/components/schemas/OutcomeVariantData_SportsTeamOutcomeData"
+          },
+          {
+            "$ref": "#/components/schemas/OutcomeVariantData_SportsTeamOutcomeData"
+          },
+          {
+            "$ref": "#/components/schemas/OutcomeVariantData_SportsTeamOutcomeData"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "type",
+          "mapping": {
+            "SPORTS_NBA": "#/components/schemas/OutcomeVariantData_SportsTeamOutcomeData",
+            "SPORTS_FIFA_WORLD_CUP": "#/components/schemas/OutcomeVariantData_SportsTeamOutcomeData",
+            "SPORTS_FIFA_FRIENDLIES": "#/components/schemas/OutcomeVariantData_SportsTeamOutcomeData",
+            "ESPORTS_LOL": "#/components/schemas/OutcomeVariantData_SportsTeamOutcomeData",
+            "ESPORTS_CS2": "#/components/schemas/OutcomeVariantData_SportsTeamOutcomeData",
+            "ESPORTS_DOTA2": "#/components/schemas/OutcomeVariantData_SportsTeamOutcomeData"
+          }
+        }
+      },
+      "OutcomeVariantData_SportsTeamOutcomeData": {
+        "description": "Outcome-level variant data, discriminated by sport type.\n\nDifferent leagues carry different outcome metadata.",
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "ESPORTS_DOTA2"
+                ],
+                "example": "ESPORTS_DOTA2"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/SportsTeamOutcomeData"
+          }
+        ]
+      },
+      "OutcomeVariantDetails": {
+        "type": "object",
+        "title": "OutcomeVariantDetails",
+        "description": "What an outcome is about, one key per kind of market.\n\nSee [`MarketVariantDetails`].",
+        "properties": {
+          "sports": {
+            "description": "Set for an outcome that resolves to a team.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SportsOutcomeDetails"
+              },
+              {
+                "description": "Set for an outcome that resolves to a team."
+              }
+            ]
+          }
+        }
+      },
+      "PositionData": {
+        "type": "object",
+        "title": "PositionData",
+        "description": "Position data",
+        "required": [
+          "id",
+          "market",
+          "outcome",
+          "amount",
+          "valueUsd",
+          "averageBuyPriceUsd",
+          "pnlUsd"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "market": {
+            "$ref": "#/components/schemas/Market"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "amount": {
+            "type": "string",
+            "description": "bigint string"
+          },
+          "valueUsd": {
+            "type": "string"
+          },
+          "averageBuyPriceUsd": {
+            "type": "string"
+          },
+          "pnlUsd": {
+            "type": "string"
+          }
+        }
+      },
+      "PositionSort": {
+        "type": "string",
+        "description": "Sort options for position queries.",
+        "enum": [
+          "AMOUNT_DESC",
+          "EVENT_BLOCK_ASC",
+          "EVENT_BLOCK_DESC",
+          "SHARES_VALUE_DESC",
+          "RETURN_DESC"
+        ]
+      },
+      "PositionsResponse": {
+        "type": "object",
+        "title": "PositionsResponse",
+        "description": "Response for GET /v1/positions",
+        "required": [
+          "success",
+          "data"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PositionData"
+            }
+          }
+        }
+      },
+      "PostAuthRequest": {
+        "type": "object",
+        "title": "PostAuthRequest",
+        "description": "Request body for POST /v1/auth",
+        "required": [
+          "signer",
+          "signature",
+          "message"
+        ],
+        "properties": {
+          "signer": {
+            "type": "string",
+            "description": "The wallet address (checksummed)"
+          },
+          "signature": {
+            "type": "string",
+            "description": "The signature of the message",
+            "maxLength": 200
+          },
+          "message": {
+            "type": "string",
+            "description": "The signed message (from GET /v1/auth/message)",
+            "maxLength": 2048
+          }
+        }
+      },
+      "PriceFeedProvider": {
+        "type": "string",
+        "description": "Provider of the price feed backing a crypto market.",
+        "enum": [
+          "PYTH",
+          "BINANCE",
+          "CHAINLINK",
+          "ATLAS"
+        ]
+      },
+      "PriceLevel": {
+        "type": "object",
+        "title": "PriceLevel",
+        "required": [
+          "price",
+          "size"
+        ],
+        "properties": {
+          "price": {
+            "type": "number",
+            "format": "double",
+            "description": "In [0.0, 1.0]."
+          },
+          "size": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "QuoteType": {
+        "type": "string",
+        "description": "Quote type: ask or bid.",
+        "enum": [
+          "Ask",
+          "Bid"
+        ]
+      },
+      "RemoveOrdersByHashData": {
+        "type": "object",
+        "title": "RemoveOrdersByHashData",
+        "description": "Remove orders by hash request data",
+        "required": [
+          "hashes"
+        ],
+        "properties": {
+          "hashes": {
+            "type": "array",
+            "description": "An array of order hashes (0x-prefixed 32-byte hex strings, max 100)",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1
+          }
+        }
+      },
+      "RemoveOrdersByHashRequest": {
+        "type": "object",
+        "title": "RemoveOrdersByHashRequest",
+        "description": "Remove orders by hash request",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/RemoveOrdersByHashData"
+          }
+        }
+      },
+      "RemoveOrdersData": {
+        "type": "object",
+        "title": "RemoveOrdersData",
+        "description": "Remove orders request data",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "description": "An array of order IDs (max 100)",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1
+          }
+        }
+      },
+      "RemoveOrdersRequest": {
+        "type": "object",
+        "title": "RemoveOrdersRequest",
+        "description": "Remove orders request",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/RemoveOrdersData"
+          }
+        }
+      },
+      "RemoveOrdersResponse": {
+        "type": "object",
+        "title": "RemoveOrdersResponse",
+        "description": "Response for POST /v1/orders/remove",
+        "required": [
+          "success",
+          "removed",
+          "noop",
+          "rejected"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "removed": {
+            "type": "array",
+            "description": "Orders that were successfully removed",
+            "items": {
+              "type": "string"
+            }
+          },
+          "noop": {
+            "type": "array",
+            "description": "Orders that were not removed because they were already filled, removed or cancelled",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rejected": {
+            "type": "array",
+            "description": "Orders whose removal was rejected because they are still within their\nmarket's removal lock window. These may be retried after the order's\nremoval lock expires.",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ReservedBalancePolicy": {
+        "type": "string",
+        "description": "Reserved balance policy",
+        "enum": [
+          "REJECT_MARKET_ORDER",
+          "SKIP_RESERVED_BALANCE_CHECKS"
+        ]
+      },
+      "RewardPeriod": {
+        "type": "object",
+        "title": "RewardPeriod",
+        "description": "A single span during which a market accrues rewards at a fixed hourly rate.",
+        "required": [
+          "hourlyRate",
+          "startsAt",
+          "endsAt"
+        ],
+        "properties": {
+          "hourlyRate": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Reward points earned per hour while this period is active."
+          },
+          "startsAt": {
+            "type": "string"
+          },
+          "endsAt": {
+            "type": "string"
+          }
+        }
+      },
+      "SelfTradePreventionStrategy": {
+        "type": "string",
+        "description": "Self-trade prevention strategy",
+        "enum": [
+          "CANCEL_MAKER",
+          "CANCEL_TAKER",
+          "CANCEL_BOTH"
+        ]
+      },
+      "SportsDataProvider": {
+        "type": "string",
+        "description": "Sports data provider.",
+        "enum": [
+          "PREDICT_SPORTS",
+          "GRID"
+        ]
+      },
+      "SportsEventTeam": {
+        "type": "object",
+        "title": "SportsEventTeam",
+        "description": "A sportsdata provider team as exposed in category variant data.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Team identifier."
+          },
+          "name": {
+            "type": "string"
+          },
+          "abbreviation": {
+            "type": "string",
+            "description": "Team key abbreviation (e.g., \"MIN\", \"SA\"). Null when not available."
+          },
+          "providerTeamId": {
+            "type": "string",
+            "description": "The team identifier used by the sportsdata provider. Null when no game is linked."
+          },
+          "isHome": {
+            "type": "boolean",
+            "description": "Marks the side the fixture lists as home, which may be a neutral venue. Null when the\nprovider does not say."
+          },
+          "record": {
+            "description": "Omitted when the provider sends none, or sends one whose format is not known.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SportsTeamRecord"
+              },
+              {
+                "description": "Omitted when the provider sends none, or sends one whose format is not known."
+              }
+            ]
+          },
+          "color": {
+            "type": "string",
+            "description": "Team colour as a hex string from the provider. Omitted when the provider does not send\none."
+          }
+        }
+      },
+      "SportsFifaFriendliesVariantData": {
+        "type": "object",
+        "title": "SportsFifaFriendliesVariantData",
+        "description": "Variant data for SPORTS_FIFA_FRIENDLIES categories (SportsDataIO).",
+        "required": [
+          "provider",
+          "teams"
+        ],
+        "properties": {
+          "provider": {
+            "$ref": "#/components/schemas/SportsDataProvider"
+          },
+          "providerEventId": {
+            "type": "string",
+            "description": "Null when the category has no linked game yet."
+          },
+          "teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SportsEventTeam"
+            }
+          }
+        }
+      },
+      "SportsFifaWorldCupVariantData": {
+        "type": "object",
+        "title": "SportsFifaWorldCupVariantData",
+        "description": "Variant data for SPORTS_FIFA_WORLD_CUP categories (SportsDataIO).",
+        "required": [
+          "provider",
+          "teams"
+        ],
+        "properties": {
+          "provider": {
+            "$ref": "#/components/schemas/SportsDataProvider"
+          },
+          "providerEventId": {
+            "type": "string",
+            "description": "Null when the category has no linked game yet."
+          },
+          "teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SportsEventTeam"
+            }
+          }
+        }
+      },
+      "SportsMarketDetails": {
+        "type": "object",
+        "title": "SportsMarketDetails",
+        "description": "What a market of a sports category is about.",
+        "properties": {
+          "provider": {
+            "description": "The provider that links the team. Absent when no team is named.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SportsDataProvider"
+              },
+              {
+                "description": "The provider that links the team. Absent when no team is named."
+              }
+            ]
+          },
+          "team": {
+            "description": "The team this market is about, when it is about one. .",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SportsEventTeam"
+              },
+              {
+                "description": "The team this market is about, when it is about one. ."
+              }
+            ]
+          },
+          "line": {
+            "type": "number",
+            "format": "double",
+            "description": "Market line"
+          },
+          "gameNumber": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "SportsNbaVariantData": {
+        "type": "object",
+        "title": "SportsNbaVariantData",
+        "description": "Variant data for SPORTS_NBA categories (SportsDataIO).",
+        "required": [
+          "provider",
+          "teams"
+        ],
+        "properties": {
+          "provider": {
+            "$ref": "#/components/schemas/SportsDataProvider"
+          },
+          "providerEventId": {
+            "type": "string",
+            "description": "Null when the category has no linked game yet."
+          },
+          "teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SportsEventTeam"
+            }
+          }
+        }
+      },
+      "SportsOutcomeDetails": {
+        "type": "object",
+        "title": "SportsOutcomeDetails",
+        "description": "What an outcome of a sports market is about.\n\nCarries no type of its own, for the same reason as [`SportsMarketDetails`].",
+        "required": [
+          "provider",
+          "team"
+        ],
+        "properties": {
+          "provider": {
+            "description": "The provider that links the team.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SportsDataProvider"
+              },
+              {
+                "description": "The provider that links the team."
+              }
+            ]
+          },
+          "team": {
+            "description": "The team this outcome resolves to.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SportsEventTeam"
+              },
+              {
+                "description": "The team this outcome resolves to."
+              }
+            ]
+          }
+        }
+      },
+      "SportsPropsMarketData": {
+        "type": "object",
+        "title": "SportsPropsMarketData",
+        "description": "Per-market data for `SPORTS_PROPS` prop markets.\n\nFields are market-type-specific: `spreadSide` is set for spread markets,\n`line` is set for totals markets. Both-teams-to-score markets emit no\n`variantData` of this shape.",
+        "properties": {
+          "spreadSide": {
+            "description": "Which side of the parent match this spread market is on. Present for spread markets only.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TeamSide"
+              },
+              {
+                "description": "Which side of the parent match this spread market is on. Present for spread markets only."
+              }
+            ]
+          },
+          "line": {
+            "type": "number",
+            "format": "double",
+            "description": "The line value for this totals market. Present for totals markets only."
+          }
+        }
+      },
+      "SportsTeamOutcomeData": {
+        "type": "object",
+        "title": "SportsTeamOutcomeData",
+        "description": "Outcome variant data for sports markets where the outcome maps to a team.",
+        "required": [
+          "provider",
+          "team"
+        ],
+        "properties": {
+          "provider": {
+            "$ref": "#/components/schemas/SportsDataProvider"
+          },
+          "team": {
+            "$ref": "#/components/schemas/SportsEventTeam"
+          }
+        }
+      },
+      "SportsTeamRecord": {
+        "type": "object",
+        "title": "SportsTeamRecord",
+        "description": "A team's win-loss record, in one shape whatever the sport or provider.",
+        "required": [
+          "wins",
+          "losses"
+        ],
+        "properties": {
+          "wins": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "losses": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "draws": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Ties count as draws. Omitted where the sport's record has no draws, as in basketball."
+          },
+          "overtimeLosses": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Ice hockey losses after regulation, counted apart from `losses`. Omitted elsewhere."
+          }
+        }
+      },
+      "Team": {
+        "type": "object",
+        "title": "Team",
+        "description": "Sports team identity.",
+        "required": [
+          "id",
+          "name",
+          "abbreviation",
+          "league"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "abbreviation": {
+            "type": "string"
+          },
+          "alias": {
+            "type": "string"
+          },
+          "league": {
+            "type": "string"
+          }
+        }
+      },
+      "TeamSide": {
+        "type": "string",
+        "description": "Which side of a sports match a team plays on.",
+        "enum": [
+          "HOME",
+          "AWAY"
+        ]
+      },
+      "TweetCountVariantData": {
+        "type": "object",
+        "title": "TweetCountVariantData",
+        "description": "Variant data for TWEET_COUNT markets",
+        "required": [
+          "xAccountUsername",
+          "tweetCount"
+        ],
+        "properties": {
+          "xAccountUsername": {
+            "type": "string",
+            "description": "X (Twitter) account username being tracked"
+          },
+          "tweetCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current count of tweets within the category date range"
+          }
+        }
+      },
+      "VariantData": {
+        "type": "object",
+        "description": "Variant-specific metadata, discriminated by the `type` field.\n\nKnown variant types are deserialized into typed structs. Unknown variant\ntypes are handled gracefully by the [`deserialize_variant_data`] helper\non parent structs so that new upstream types don't break deserialization.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/VariantData_CryptoUpDownVariantData"
+          },
+          {
+            "$ref": "#/components/schemas/VariantData_TweetCountVariantData"
+          },
+          {
+            "$ref": "#/components/schemas/VariantData_SportsNbaVariantData"
+          },
+          {
+            "$ref": "#/components/schemas/VariantData_SportsFifaWorldCupVariantData"
+          },
+          {
+            "$ref": "#/components/schemas/VariantData_SportsFifaFriendliesVariantData"
+          },
+          {
+            "$ref": "#/components/schemas/VariantData_SportsPropsMarketData"
+          },
+          {
+            "$ref": "#/components/schemas/VariantData_EsportsVariantData"
+          },
+          {
+            "$ref": "#/components/schemas/VariantData_EsportsVariantData"
+          },
+          {
+            "$ref": "#/components/schemas/VariantData_EsportsVariantData"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "type",
+          "mapping": {
+            "CRYPTO_UP_DOWN": "#/components/schemas/VariantData_CryptoUpDownVariantData",
+            "TWEET_COUNT": "#/components/schemas/VariantData_TweetCountVariantData",
+            "SPORTS_NBA": "#/components/schemas/VariantData_SportsNbaVariantData",
+            "SPORTS_FIFA_WORLD_CUP": "#/components/schemas/VariantData_SportsFifaWorldCupVariantData",
+            "SPORTS_FIFA_FRIENDLIES": "#/components/schemas/VariantData_SportsFifaFriendliesVariantData",
+            "SPORTS_PROPS": "#/components/schemas/VariantData_SportsPropsMarketData",
+            "ESPORTS_LOL": "#/components/schemas/VariantData_EsportsVariantData",
+            "ESPORTS_CS2": "#/components/schemas/VariantData_EsportsVariantData",
+            "ESPORTS_DOTA2": "#/components/schemas/VariantData_EsportsVariantData"
+          }
+        }
+      },
+      "VariantData_CryptoUpDownVariantData": {
+        "description": "Variant-specific metadata, discriminated by the `type` field.\n\nKnown variant types are deserialized into typed structs. Unknown variant\ntypes are handled gracefully by the [`deserialize_variant_data`] helper\non parent structs so that new upstream types don't break deserialization.",
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "CRYPTO_UP_DOWN"
+                ],
+                "example": "CRYPTO_UP_DOWN"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/CryptoUpDownVariantData"
+          }
+        ]
+      },
+      "VariantData_EsportsVariantData": {
+        "description": "Variant-specific metadata, discriminated by the `type` field.\n\nKnown variant types are deserialized into typed structs. Unknown variant\ntypes are handled gracefully by the [`deserialize_variant_data`] helper\non parent structs so that new upstream types don't break deserialization.",
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "ESPORTS_DOTA2"
+                ],
+                "example": "ESPORTS_DOTA2"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/EsportsVariantData"
+          }
+        ]
+      },
+      "VariantData_SportsFifaFriendliesVariantData": {
+        "description": "Variant-specific metadata, discriminated by the `type` field.\n\nKnown variant types are deserialized into typed structs. Unknown variant\ntypes are handled gracefully by the [`deserialize_variant_data`] helper\non parent structs so that new upstream types don't break deserialization.",
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "SPORTS_FIFA_FRIENDLIES"
+                ],
+                "example": "SPORTS_FIFA_FRIENDLIES"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/SportsFifaFriendliesVariantData"
+          }
+        ]
+      },
+      "VariantData_SportsFifaWorldCupVariantData": {
+        "description": "Variant-specific metadata, discriminated by the `type` field.\n\nKnown variant types are deserialized into typed structs. Unknown variant\ntypes are handled gracefully by the [`deserialize_variant_data`] helper\non parent structs so that new upstream types don't break deserialization.",
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "SPORTS_FIFA_WORLD_CUP"
+                ],
+                "example": "SPORTS_FIFA_WORLD_CUP"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/SportsFifaWorldCupVariantData"
+          }
+        ]
+      },
+      "VariantData_SportsNbaVariantData": {
+        "description": "Variant-specific metadata, discriminated by the `type` field.\n\nKnown variant types are deserialized into typed structs. Unknown variant\ntypes are handled gracefully by the [`deserialize_variant_data`] helper\non parent structs so that new upstream types don't break deserialization.",
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "SPORTS_NBA"
+                ],
+                "example": "SPORTS_NBA"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/SportsNbaVariantData"
+          }
+        ]
+      },
+      "VariantData_SportsPropsMarketData": {
+        "description": "Variant-specific metadata, discriminated by the `type` field.\n\nKnown variant types are deserialized into typed structs. Unknown variant\ntypes are handled gracefully by the [`deserialize_variant_data`] helper\non parent structs so that new upstream types don't break deserialization.",
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "SPORTS_PROPS"
+                ],
+                "example": "SPORTS_PROPS"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/SportsPropsMarketData"
+          }
+        ]
+      },
+      "VariantData_TweetCountVariantData": {
+        "description": "Variant-specific metadata, discriminated by the `type` field.\n\nKnown variant types are deserialized into typed structs. Unknown variant\ntypes are handled gracefully by the [`deserialize_variant_data`] helper\non parent structs so that new upstream types don't break deserialization.",
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "TWEET_COUNT"
+                ],
+                "example": "TWEET_COUNT"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/TweetCountVariantData"
+          }
+        ]
+      }
+    }
+  }
+}

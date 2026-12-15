@@ -1,0 +1,300 @@
+use pm_control::*;
+use serde_json::json;
+
+fn settings(name: &str) -> Settings {
+    Settings {
+        schema_version: 1,
+        revision: 0,
+        trader_id: "t".into(),
+        symbol: "btc".into(),
+        strategy_name: name.into(),
+        strategy: canonical(name, json!({})).unwrap(),
+        gtc: Some(GtcSettings {
+            cancel_mode: Default::default(),
+            cancel_after_ms: 1000,
+            cancel_retry_interval_ms: 500,
+        }),
+        order_submission_enabled: false,
+        applied_at_ns: 0,
+        request: None,
+        restart_source: None,
+    }
+}
+
+#[test]
+fn strategy_catalog_is_execution_neutral_and_uses_canonical_parameters() {
+    let entries = strategy_descriptions().unwrap();
+    assert_eq!(entries.len(), pm_strategies::available_strategies().len());
+    for entry in entries {
+        assert!(entry.get("execution").is_none());
+        let name = entry["name"].as_str().unwrap();
+        let mut defaults = entry["defaults"].clone();
+        defaults.as_object_mut().unwrap().remove("name");
+        assert_eq!(defaults, canonical(name, json!({})).unwrap());
+    }
+}
+
+#[test]
+fn applied_record_roundtrip_keeps_effective_control_settings() {
+    let mut actual = settings("taker_ioc_v1");
+    actual.revision = 7;
+    actual.applied_at_ns = 12;
+    let row = actual.applied_record("control_applied", "run", 12).unwrap();
+    let decoded = pm_contracts::monitoring::AppliedSettings::from_record(&row).unwrap();
+    assert_eq!(decoded.timestamp_ns, Some(12));
+    assert_eq!(decoded.parameter_revision, Some(7));
+    assert_eq!(
+        decoded.gtc,
+        Some(serde_json::to_value(actual.gtc.unwrap()).unwrap())
+    );
+    assert!(!decoded.submission_enabled);
+}
+
+#[test]
+fn default_control_settings_expose_all_new_taker_fields_without_expanding_cache_serialization() {
+    let defaults = pm_strategies::TakerIocV1Config::default();
+    let compact = serde_json::to_value(&defaults).unwrap();
+    let complete = settings("taker_ioc_v1");
+    let expected = json!({
+        "order_quantity_mode":"fixed", "min_order_quantity":5.0,
+        "max_order_quantity":15.0, "inflight_order_mode":"single", "max_inflight_quantity":null
+    });
+    for (field, value) in expected.as_object().unwrap() {
+        assert!(
+            compact.get(field).is_none(),
+            "{field} 默认值不进入历史缓存指纹"
+        );
+        assert_eq!(
+            complete.strategy.get(field),
+            Some(value),
+            "{field} 控制接口完整可见"
+        );
+    }
+
+    let mut legacy = complete.clone();
+    for field in expected.as_object().unwrap().keys() {
+        legacy.strategy.as_object_mut().unwrap().remove(field);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    save(dir.path(), &legacy).unwrap();
+    let path = dir.path().join("00000000000000000000.json");
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(latest(dir.path()).unwrap().unwrap(), complete);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "读取旧记录不改写文件"
+    );
+}
+
+#[test]
+fn all_new_taker_fields_allow_updates_from_defaults_and_reset_to_defaults() {
+    let original = settings("taker_ioc_v1");
+    let patch = json!({
+        "order_quantity_mode":"dynamic_net_room", "min_order_quantity":6.0,
+        "max_order_quantity":12.345, "inflight_order_mode":"multiple", "max_inflight_quantity":20.0
+    });
+    let update: Update = serde_json::from_value(json!({
+        "request_id":"dynamic-fields", "expected_revision":0, "strategy_patch":patch
+    }))
+    .unwrap();
+    let changed = original.candidate(&update, 100, false).unwrap();
+    for (field, value) in patch.as_object().unwrap() {
+        assert_eq!(changed.strategy.get(field), Some(value));
+    }
+    let reset_patch: serde_json::Map<String, serde_json::Value> = patch
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|field| (field.clone(), original.strategy[field].clone()))
+        .collect();
+    let reset: Update = serde_json::from_value(json!({
+        "request_id":"reset-dynamic-fields", "expected_revision":1, "strategy_patch":reset_patch
+    }))
+    .unwrap();
+    let restored = changed.candidate(&reset, 200, false).unwrap();
+    assert_eq!(restored.strategy, original.strategy);
+    assert!(!restored.order_submission_enabled);
+    let dir = tempfile::tempdir().unwrap();
+    save(dir.path(), &changed).unwrap();
+    save(dir.path(), &restored).unwrap();
+    assert_eq!(latest(dir.path()).unwrap().unwrap(), restored);
+}
+#[test]
+fn old_taker_settings_restore_quantity_default_and_allow_validated_update() {
+    let mut old = settings("taker_ioc_v1");
+    old.strategy
+        .as_object_mut()
+        .unwrap()
+        .remove("order_quantity");
+    let dir = tempfile::tempdir().unwrap();
+    save(dir.path(), &old).unwrap();
+    let original_bytes = std::fs::read(dir.path().join("00000000000000000000.json")).unwrap();
+    let restored = latest(dir.path()).unwrap().unwrap();
+    assert_eq!(restored.strategy["order_quantity"], 5.0);
+    let mut update: Update = serde_json::from_value(json!({
+        "request_id":"quantity", "expected_revision":0, "strategy_patch":{"order_quantity":7.0}
+    }))
+    .unwrap();
+    assert_eq!(
+        restored.candidate(&update, 1, false).unwrap().strategy["order_quantity"],
+        7.0
+    );
+    update.strategy_patch = Some(json!({"order_quantity":0}));
+    assert!(restored.candidate(&update, 2, false).is_err());
+    assert_eq!(
+        std::fs::read(dir.path().join("00000000000000000000.json")).unwrap(),
+        original_bytes
+    );
+}
+#[test]
+fn update_is_validated_merged_versioned_and_durable() {
+    for name in ["taker_ioc_v1", "tail_ioc_v1"] {
+        let original = settings(name);
+        let mut u = Update {
+            request_id: "request-1".into(),
+            expected_revision: 0,
+            strategy_patch: Some(json!({"start_edge":0.16})),
+            gtc_patch: None,
+            order_submission_enabled: None,
+        };
+        let next = original.candidate(&u, 100, false).unwrap();
+        assert_eq!(next.strategy["start_edge"], 0.16);
+        assert_eq!(
+            next.strategy["cooldown_ns"],
+            original.strategy["cooldown_ns"]
+        );
+        assert!(!next.order_submission_enabled);
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &next).unwrap();
+        assert_eq!(latest(dir.path()).unwrap().unwrap(), next);
+        assert!(save(dir.path(), &next).is_err());
+        assert!(next.candidate(&u, 200, false).is_err());
+        u.strategy_patch = Some(json!({"start_edge":-1}));
+        assert!(original.candidate(&u, 100, false).is_err());
+        u.strategy_patch = Some(json!({"model": "changed"}));
+        assert!(original.candidate(&u, 100, false).is_err());
+        u.strategy_patch = None;
+        u.order_submission_enabled = Some(true);
+        assert!(original.candidate(&u, 100, false).is_err());
+        let enabled = original.candidate(&u, 100, true).unwrap();
+        u.expected_revision = enabled.revision;
+        u.order_submission_enabled = Some(false);
+        let disabled = enabled.candidate(&u, 200, true).unwrap();
+        u.expected_revision = disabled.revision;
+        u.order_submission_enabled = Some(true);
+        assert!(
+            disabled
+                .candidate(&u, 300, true)
+                .unwrap()
+                .order_submission_enabled
+        );
+    }
+}
+
+#[test]
+fn gtc_updates_validate_atomically_and_preserve_the_other_fields() {
+    for name in ["taker_ioc_v1", "tail_ioc_v1"] {
+        let original = settings(name);
+        let update: Update = serde_json::from_value(json!({
+            "request_id":"gtc-1", "expected_revision":0,
+            "strategy_patch":{"time_in_force":"GTC"},
+            "gtc_patch":{"cancel_after_ms":1500,"cancel_retry_interval_ms":250}
+        }))
+        .unwrap();
+        let changed = original.candidate(&update, 100, false).unwrap();
+        assert_eq!(changed.strategy["time_in_force"], "GTC");
+        assert_eq!(
+            changed.gtc,
+            Some(GtcSettings {
+                cancel_mode: Default::default(),
+                cancel_after_ms: 1500,
+                cancel_retry_interval_ms: 250
+            })
+        );
+        assert!(!changed.order_submission_enabled);
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &changed).unwrap();
+        assert_eq!(latest(dir.path()).unwrap().unwrap(), changed);
+        for patch in [
+            json!({}),
+            json!({"cancel_after_ms":0}),
+            json!({"cancel_retry_interval_ms":0}),
+            json!({"cancel_after_ms":u64::MAX}),
+        ] {
+            let mut bad = update.clone();
+            bad.gtc_patch = Some(serde_json::from_value(patch).unwrap());
+            assert!(original.candidate(&bad, 100, false).is_err());
+            assert_eq!(original.strategy, settings(name).strategy);
+            assert_eq!(original.gtc.as_ref().unwrap().cancel_after_ms, 1000);
+        }
+        let partial: Update = serde_json::from_value(json!({
+            "request_id":"gtc-2", "expected_revision":1,
+            "gtc_patch":{"cancel_after_ms":2000}
+        }))
+        .unwrap();
+        let next = changed.candidate(&partial, 200, false).unwrap();
+        assert_eq!(next.gtc.as_ref().unwrap().cancel_retry_interval_ms, 250);
+        assert_eq!(next.strategy, changed.strategy);
+    }
+    for patch in [
+        json!({"cancel_after_ms":-1}),
+        json!({"cancel_after_ms":1.5}),
+        json!({"unexpected":100}),
+    ] {
+        assert!(serde_json::from_value::<GtcPatch>(patch).is_err());
+    }
+}
+
+#[test]
+fn old_control_settings_do_not_invent_gtc_values() {
+    let mut legacy = serde_json::to_value(settings("taker_ioc_v1")).unwrap();
+    legacy.as_object_mut().unwrap().remove("gtc");
+    let legacy: Settings = serde_json::from_value(legacy).unwrap();
+    assert!(legacy.gtc.is_none());
+    let update: Update = serde_json::from_value(json!({
+        "request_id":"legacy", "expected_revision":0, "strategy_patch":{"start_edge":0.16}
+    }))
+    .unwrap();
+    assert!(legacy.candidate(&update, 100, false).unwrap().gtc.is_none());
+    assert!(
+        serde_json::to_value(update)
+            .unwrap()
+            .get("gtc_patch")
+            .is_none()
+    );
+}
+
+#[test]
+fn cancel_mode_is_compatible_validated_and_persisted() {
+    let legacy: GtcSettings =
+        serde_json::from_value(json!({"cancel_after_ms":500,"cancel_retry_interval_ms":300}))
+            .unwrap();
+    assert_eq!(legacy.cancel_mode, pm_contracts::GtcCancelMode::AfterSubmit);
+    let original = settings("taker_ioc_v1");
+    let update: Update = serde_json::from_value(
+        json!({"request_id":"mode","expected_revision":0,"gtc_patch":{"cancel_mode":"on_ack"}}),
+    )
+    .unwrap();
+    let next = original.candidate(&update, 1, false).unwrap();
+    assert_eq!(
+        next.gtc.as_ref().unwrap().cancel_mode,
+        pm_contracts::GtcCancelMode::OnAck
+    );
+    assert_eq!(next.gtc.as_ref().unwrap().cancel_after_ms, 1000);
+    let dir = tempfile::tempdir().unwrap();
+    save(dir.path(), &next).unwrap();
+    assert_eq!(latest(dir.path()).unwrap().unwrap(), next);
+    assert!(serde_json::from_value::<GtcPatch>(json!({"cancel_mode":"invalid"})).is_err());
+    let update: Update = serde_json::from_value(
+        json!({"request_id":"strict-mode","expected_revision":1,"gtc_patch":{"cancel_mode":"on_ack_only"}}),
+    ).unwrap();
+    let strict = next.candidate(&update, 2, false).unwrap();
+    assert_eq!(
+        strict.gtc.as_ref().unwrap().cancel_mode,
+        pm_contracts::GtcCancelMode::OnAckOnly
+    );
+    assert_eq!(strict.gtc.as_ref().unwrap().cancel_after_ms, 1000);
+    save(dir.path(), &strict).unwrap();
+    assert_eq!(latest(dir.path()).unwrap().unwrap(), strict);
+}

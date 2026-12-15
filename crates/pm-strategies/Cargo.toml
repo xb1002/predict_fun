@@ -1,0 +1,12 @@
+[package]
+name = "pm-strategies"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pm-contracts = { path = "../pm-contracts" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }

@@ -1,0 +1,201 @@
+use pm_contracts::{
+    DecisionContext, ManagedStrategy, OrderEventStatus, OrderUpdate, Strategy, TradeIntent,
+    Validate,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Result, SYMMETRIC_MAKER_V1, StrategyError, SymmetricMakerV1Config, SymmetricMakerV1State,
+    SymmetricMakerV1Strategy, TAIL_IOC_V1, TAKER_IOC_V1, TailIocV1Config, TailIocV1State,
+    TailIocV1Strategy, TakerIocV1Config, TakerIocV1State, TakerIocV1Strategy,
+    kernel::{MarketDecision, MarketInput, OrderTransition, market_step, order_update_step},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StrategyKind {
+    Taker,
+    Tail,
+    Maker,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StrategySpec {
+    pub name: &'static str,
+    pub kind: StrategyKind,
+    pub has_numeric_kernel: bool,
+}
+
+pub fn available_strategies() -> &'static [&'static str] {
+    &[TAKER_IOC_V1, TAIL_IOC_V1, SYMMETRIC_MAKER_V1]
+}
+
+pub fn get_strategy_spec(name: &str) -> Result<StrategySpec> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        TAKER_IOC_V1 => Ok(StrategySpec {
+            name: TAKER_IOC_V1,
+            kind: StrategyKind::Taker,
+            has_numeric_kernel: true,
+        }),
+        TAIL_IOC_V1 => Ok(StrategySpec {
+            name: TAIL_IOC_V1,
+            kind: StrategyKind::Tail,
+            has_numeric_kernel: false,
+        }),
+        SYMMETRIC_MAKER_V1 => Ok(StrategySpec {
+            name: SYMMETRIC_MAKER_V1,
+            kind: StrategyKind::Maker,
+            has_numeric_kernel: false,
+        }),
+        _ => Err(StrategyError::UnknownStrategy(name.into())),
+    }
+}
+
+type OrderUpdateKernel = fn(
+    Option<u64>,
+    Option<u64>,
+    u64,
+    OrderEventStatus,
+    i64,
+    i64,
+    i64,
+) -> Result<OrderTransition<u64>>;
+
+pub struct NumericStrategyKernel {
+    pub market_step: fn(&MarketInput, &TakerIocV1Config) -> Result<Option<MarketDecision>>,
+    pub order_update_step: OrderUpdateKernel,
+}
+
+pub fn get_numeric_kernel(name: &str) -> Result<NumericStrategyKernel> {
+    if !get_strategy_spec(name)?.has_numeric_kernel {
+        return Err(StrategyError::NoNumericKernel);
+    }
+    Ok(NumericStrategyKernel {
+        market_step,
+        order_update_step: order_update_step::<u64>,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub enum StrategyConfig {
+    Taker(TakerIocV1Config),
+    Tail(TailIocV1Config),
+    Maker(SymmetricMakerV1Config),
+}
+
+/// JSON 保持各策略旧状态的原始形状，不增加 Rust 枚举标签。
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum StrategyState {
+    Taker(TakerIocV1State),
+    Tail(TailIocV1State),
+    Maker(SymmetricMakerV1State),
+}
+
+impl Validate for StrategyState {
+    fn validate(&self) -> pm_contracts::Result<()> {
+        match self {
+            Self::Taker(state) => state.validate(),
+            Self::Tail(state) => state.validate(),
+            Self::Maker(state) => state.validate(),
+        }
+    }
+}
+
+pub enum SelectedStrategy {
+    Taker(TakerIocV1Strategy),
+    Tail(TailIocV1Strategy),
+    Maker(SymmetricMakerV1Strategy),
+}
+impl SelectedStrategy {
+    pub fn is_maker(&self) -> bool {
+        matches!(self, Self::Maker(_))
+    }
+    pub fn register_order(&mut self, id: &str, intent: &TradeIntent) -> Result<()> {
+        if let Self::Maker(s) = self {
+            s.register_order(id, intent)?;
+        }
+        Ok(())
+    }
+    pub fn cancel_orders(&self) -> Vec<String> {
+        if let Self::Maker(s) = self {
+            s.cancel_orders()
+        } else {
+            vec![]
+        }
+    }
+    pub fn retire_quotes(&mut self) {
+        if let Self::Maker(s) = self {
+            s.retire_all();
+        }
+    }
+
+    pub fn no_trade_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Taker(s) => s.last_no_trade_reason,
+            Self::Tail(s) => s.last_no_trade_reason,
+            Self::Maker(s) => s.last_no_trade_reason,
+        }
+    }
+}
+
+/// 启动时静态选择具体实现；热循环无需查询注册表。
+pub fn create_strategy(name: &str, config: Option<StrategyConfig>) -> Result<SelectedStrategy> {
+    match (get_strategy_spec(name)?.kind, config) {
+        (StrategyKind::Taker, None) => Ok(SelectedStrategy::Taker(TakerIocV1Strategy::new(
+            TakerIocV1Config::default(),
+        )?)),
+        (StrategyKind::Taker, Some(StrategyConfig::Taker(config))) => {
+            Ok(SelectedStrategy::Taker(TakerIocV1Strategy::new(config)?))
+        }
+        (StrategyKind::Tail, None) => Ok(SelectedStrategy::Tail(TailIocV1Strategy::new(
+            TailIocV1Config::default(),
+        )?)),
+        (StrategyKind::Tail, Some(StrategyConfig::Tail(config))) => {
+            Ok(SelectedStrategy::Tail(TailIocV1Strategy::new(config)?))
+        }
+        (StrategyKind::Maker, None) => Ok(SelectedStrategy::Maker(SymmetricMakerV1Strategy::new(
+            SymmetricMakerV1Config::default(),
+        )?)),
+        (StrategyKind::Maker, Some(StrategyConfig::Maker(config))) => Ok(SelectedStrategy::Maker(
+            SymmetricMakerV1Strategy::new(config)?,
+        )),
+        _ => Err(StrategyError::ConfigMismatch),
+    }
+}
+
+impl Strategy for SelectedStrategy {
+    type Error = StrategyError;
+    fn decide(&mut self, context: &DecisionContext) -> Result<Vec<TradeIntent>> {
+        match self {
+            Self::Taker(strategy) => strategy.decide(context),
+            Self::Tail(strategy) => strategy.decide(context),
+            Self::Maker(strategy) => strategy.decide(context),
+        }
+    }
+}
+
+impl ManagedStrategy for SelectedStrategy {
+    type State = StrategyState;
+    fn on_order_update(&mut self, update: &OrderUpdate) -> Result<()> {
+        match self {
+            Self::Taker(strategy) => strategy.on_order_update(update),
+            Self::Tail(strategy) => strategy.on_order_update(update),
+            Self::Maker(strategy) => strategy.on_order_update(update),
+        }
+    }
+    fn snapshot_state(&self) -> Self::State {
+        match self {
+            Self::Taker(strategy) => StrategyState::Taker(strategy.snapshot_state()),
+            Self::Tail(strategy) => StrategyState::Tail(strategy.snapshot_state()),
+            Self::Maker(strategy) => StrategyState::Maker(strategy.snapshot_state()),
+        }
+    }
+    fn restore_state(&mut self, state: Self::State) -> Result<()> {
+        match (self, state) {
+            (Self::Taker(strategy), StrategyState::Taker(state)) => strategy.restore_state(state),
+            (Self::Tail(strategy), StrategyState::Tail(state)) => strategy.restore_state(state),
+            (Self::Maker(strategy), StrategyState::Maker(state)) => strategy.restore_state(state),
+            _ => Err(StrategyError::StateMismatch),
+        }
+    }
+}
