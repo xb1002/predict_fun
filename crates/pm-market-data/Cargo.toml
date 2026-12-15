@@ -1,0 +1,31 @@
+[package]
+name = "pm-market-data"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pm-contracts = { path = "../pm-contracts" }
+pm-archive = { path = "../pm-archive" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util", "fs", "test-util"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream"] }
+futures-util = "0.3"
+sha1 = "0.10"
+sha2 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+arrow-array = "57"
+arrow-schema = "57"
+parquet = { version = "57", default-features = false, features = ["arrow", "zstd"] }
+flate2 = "1"
+zip = { version = "2", default-features = false }
+thiserror = "2"
+tracing = "0.1"
+rand = "0.9"
+rapidhash = "4.5.1"
+
+[dev-dependencies]
+tempfile = "3"
