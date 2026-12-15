@@ -1,0 +1,38 @@
+# Predict.fun BTC 定价与执行
+
+现价使用 Binance BTCUSDT 最优买卖价的中点，开盘基准取自 Predict 的 Chainlink 数据。按单点结算，平价时双方各计一半。示例配置只采集行情、计算信号和记录日志，执行客户端和发单均关闭。
+
+| 配置 | 宽度 | 形状 | 模型目录 |
+| --- | --- | --- | --- |
+| `configs/predict.json`（默认） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
+| `configs/predict-v1.json` | 原生 RV | HAR-FHS | `models/v1/` |
+
+## 构建与校验
+
+在 Linux 或 WSL 的仓库根目录执行。Rust 版本见 `rust-toolchain.toml`。模型单独分发，每个版本的 `width/` 和 `shape/` 下各放对应的 `manifest.json` 及其数据文件。使用已验证的 LightGBM 原生库，将下面的路径替换为实际位置。
+
+```sh
+cargo test --locked --workspace
+cargo build --locked --release -p pm-runtime --bin pm-live
+export PM_LIGHTGBM_LIBRARY=/opt/lightgbm/lib_lightgbm.so
+target/release/pm-live check
+target/release/pm-live check --config configs/predict-v1.json
+```
+
+`check` 离线加载所选模型。V2 会校验形状声明的 RV 版本和宽度类型。切换版本时停止当前实例，先检查新配置，再用相同的 `--config` 启动。
+
+## 行情观察
+
+通过环境变量 `PREDICT_API_KEY` 提供行情凭据。配置文件内的相对路径以配置文件所在目录为基准。两个示例分开保存日志和状态，但共用 `configs/data.json` 的采集目录。并行运行时请分别配置不同的 `dataDir`。
+
+```sh
+target/release/pm-live run --seconds 60
+```
+
+用 `target/release/pm-live describe --json` 查看日志、评估输入和状态路径。需要离线评估时，将 `INPUT` 设为记录的评估文件路径，再执行以下命令。
+
+```sh
+cargo run --locked -p pm-live-evaluation --bin pm-live-evaluate -- replay --input "$INPUT" --state-dir state/replay
+```
+
+勿提交凭据、模型、运行数据和状态。部署时从 Git 检出代码，单独配置模型和动态库。
