@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/pm-contracts"]
+members = ["crates/pm-contracts", "crates/pm-models", "crates/pm-factors", "crates/pm-pricing"]
 resolver = "3"
 
 [workspace.package]

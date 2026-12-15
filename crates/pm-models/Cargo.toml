@@ -1,0 +1,18 @@
+[package]
+name = "pm-models"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pm-contracts = { path = "../pm-contracts" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+csv = "1.4"
+libloading = "0.9"
+ndarray = "0.17"
+ndarray-npy = "0.10"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

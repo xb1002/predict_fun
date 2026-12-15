@@ -1,0 +1,238 @@
+{
+  "artifact_type": "pm_models.rv.count_mark",
+  "schema_version": 1,
+  "metadata": {
+    "symbol": "BTCUSDT",
+    "trained_until_ns": 1795305599000000000,
+    "model_version": "count-mark-rv-v2-20261122",
+    "horizons": [
+      30,
+      60,
+      120,
+      180,
+      240,
+      300
+    ],
+    "required_history_rows": 3601,
+    "rv_floor": null
+  },
+  "variance_unit": "per_second_log_return_variance",
+  "feature_precision": "float32",
+  "feature_version": "count_mark.v1",
+  "time_mapping": "last_closed_bar_open_plus_1s",
+  "count_features": [
+    "remaining_s",
+    "past_same_h",
+    "past_rate_5",
+    "past_rate_10",
+    "past_rate_15",
+    "past_rate_30",
+    "past_rate_60",
+    "past_rate_120",
+    "past_rate_300",
+    "past_rate_900",
+    "past_rate_1800",
+    "past_rate_3600",
+    "past_rate_diff_5_30",
+    "past_rate_diff_15_60",
+    "past_rate_diff_30_120",
+    "past_rate_diff_60_300",
+    "past_rate_diff_300_900",
+    "unchanged_streak",
+    "changed_streak",
+    "change_pair_excess_30",
+    "change_pair_excess_60",
+    "change_pair_excess_300",
+    "trade_intensity_5",
+    "log_volume_per_s_5",
+    "close_change_rate_5",
+    "taker_buy_share_5",
+    "trade_intensity_15",
+    "log_volume_per_s_15",
+    "close_change_rate_15",
+    "taker_buy_share_15",
+    "trade_intensity_60",
+    "log_volume_per_s_60",
+    "close_change_rate_60",
+    "taker_buy_share_60",
+    "trade_intensity_300",
+    "log_volume_per_s_300",
+    "close_change_rate_300",
+    "taker_buy_share_300",
+    "trade_intensity_900",
+    "log_volume_per_s_900",
+    "close_change_rate_900",
+    "taker_buy_share_900",
+    "trade_count_log_30",
+    "trade_count_relative_30_900",
+    "trade_size_log_60",
+    "trade_empty_fraction_60",
+    "trade_idle_age_log",
+    "trade_count_concentration_60",
+    "trade_count_autocorr_60",
+    "flow_imbalance_30",
+    "flow_strength_30",
+    "flow_coherence_60",
+    "flow_autocorr_60",
+    "clock_utc_day_sin",
+    "clock_utc_day_cos",
+    "clock_utc_weekend"
+  ],
+  "mark_features": [
+    "nonzero_ms_10",
+    "nonzero_rate_10",
+    "nonzero_ms_30",
+    "nonzero_ms_60",
+    "nonzero_rate_60",
+    "nonzero_ms_120",
+    "nonzero_ms_180",
+    "nonzero_ms_240",
+    "nonzero_ms_300",
+    "nonzero_ms_900",
+    "nonzero_rate_900",
+    "nonzero_ms_1800",
+    "nonzero_rate_1800",
+    "nonzero_ms_3600",
+    "nonzero_rate_3600",
+    "log_nonzero_ms_ratio_10_60",
+    "log_nonzero_ms_ratio_30_120",
+    "log_nonzero_ms_ratio_60_300",
+    "log_nonzero_ms_ratio_120_300",
+    "log_nonzero_ms_ratio_180_300",
+    "log_nonzero_ms_ratio_240_300",
+    "log_nonzero_ms_ratio_300_900",
+    "log_nonzero_ms_ratio_300_3600",
+    "log_nonzero_ms_ratio_60_3600",
+    "dlog_nonzero_ms_60_lag30",
+    "dlog_nonzero_ms_60_lag60",
+    "dlog_nonzero_ms_120_lag30",
+    "dlog_nonzero_ms_120_lag60",
+    "dlog_nonzero_ms_300_lag60",
+    "dlog_nonzero_ms_300_lag120",
+    "ret_60",
+    "abs_ret_60",
+    "trend_z_60",
+    "eff_60",
+    "chop_60",
+    "ret_120",
+    "abs_ret_120",
+    "trend_z_120",
+    "eff_120",
+    "chop_120",
+    "ret_300",
+    "abs_ret_300",
+    "trend_z_300",
+    "eff_300",
+    "chop_300",
+    "jump_count_60",
+    "jump_share_60",
+    "zmax_60",
+    "jump_count_120",
+    "jump_share_120",
+    "zmax_120",
+    "jump_count_300",
+    "jump_share_300",
+    "zmax_300",
+    "log_volume_60",
+    "log_volume_300",
+    "log_volume_900",
+    "volume_ratio_60_300",
+    "volume_ratio_300_900",
+    "median_nonzero_move",
+    "spot_count_size_association_300",
+    "bar_intrasecond_share_60"
+  ],
+  "jump_threshold": 0.00028319846006620965,
+  "models": [
+    {
+      "horizon_seconds": 30,
+      "gamma_scale": 8.001374113996023e-09,
+      "count": {
+        "file": "count_30.txt",
+        "bytes": 441722,
+        "sha256": "853c5128136de335386f4b2a9408afcfe55ce89d2d46b0a532b641140fd4f4f2"
+      },
+      "mark": {
+        "file": "mark_30.txt",
+        "bytes": 386292,
+        "sha256": "9df3c26dea8acf4894bcc3bfea66033ec87e45253335ba49ceda86221ed4e144"
+      }
+    },
+    {
+      "horizon_seconds": 60,
+      "gamma_scale": 8.001427362011996e-09,
+      "count": {
+        "file": "count_60.txt",
+        "bytes": 441651,
+        "sha256": "a545d04769ea64410f0a75a65dc0f70eb854be44efc876eae1fdba58a90e6a71"
+      },
+      "mark": {
+        "file": "mark_60.txt",
+        "bytes": 387805,
+        "sha256": "4cb00d5e6d03588365c2baf154e70ee962c3fc7b705adaebf44063520371e9cb"
+      }
+    },
+    {
+      "horizon_seconds": 120,
+      "gamma_scale": 8.001538969183657e-09,
+      "count": {
+        "file": "count_120.txt",
+        "bytes": 440980,
+        "sha256": "ddfc9ed04ea0b9c992d030a7a4f81952dffec57b07a470d67306e26d0a1c2234"
+      },
+      "mark": {
+        "file": "mark_120.txt",
+        "bytes": 389143,
+        "sha256": "55db6a629ec0db8023295918c6a354aacda84b245817347c51e41e02d0a3cc9c"
+      }
+    },
+    {
+      "horizon_seconds": 180,
+      "gamma_scale": 8.001634720578175e-09,
+      "count": {
+        "file": "count_180.txt",
+        "bytes": 440864,
+        "sha256": "94127193cf91355cb3cccd4157c1b031d58b73d7ef5fd03ea5a3fe5b396f9eaa"
+      },
+      "mark": {
+        "file": "mark_180.txt",
+        "bytes": 390050,
+        "sha256": "e172bf0881163c406cdafd474b74f1b5a9a0da48433b680ed0cd7a9c94f89bf7"
+      }
+    },
+    {
+      "horizon_seconds": 240,
+      "gamma_scale": 8.001736722759668e-09,
+      "count": {
+        "file": "count_240.txt",
+        "bytes": 440691,
+        "sha256": "edc5e9a7ab00003781f9e016d1ced634161a19edbbd5758223d610a4e25dd2ca"
+      },
+      "mark": {
+        "file": "mark_240.txt",
+        "bytes": 390721,
+        "sha256": "608703b4169acb3956e493c7837b795bcc2ef894b2f80039c51cd96bce54cf99"
+      }
+    },
+    {
+      "horizon_seconds": 300,
+      "gamma_scale": 8.001835455286467e-09,
+      "count": {
+        "file": "count_300.txt",
+        "bytes": 440293,
+        "sha256": "e05182b2dbf3f116b832e16522f71b469094f63d8b74f589205902f83861d6ed"
+      },
+      "mark": {
+        "file": "mark_300.txt",
+        "bytes": 391398,
+        "sha256": "258aaaa09061f34346759e605c54524202064c02ba2814807f93540156fa9b9f"
+      }
+    }
+  ],
+  "sources": {
+    "counts.json": "33559db9281486871f17155d69bc0da405e280807aaf67a54aaff00977374c7b",
+    "result.json": "37a901860eada726a58f34058619c53a7c7419580362c74aefeba03717c611ab",
+    "rv60_control_manifest.json": "5e1cd95337922bc0848a06ec61c17f0b78e5c58c32781a6c117a7b744496eb3a",
+    "frozen_feature_reference.json": "a51acadf44124f90437a61911fe9f34d163844b5f3e617961318a33505e266aa"
+  }
+}

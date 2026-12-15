@@ -1,0 +1,181 @@
+use anyhow::{Result, ensure};
+use pm_contracts::QuoteEvent;
+use std::collections::VecDeque;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PricingConfig {
+    pub max_bbo_age_ns: i64,
+}
+
+pub fn oracle_matches(symbol: &str, context_symbol: &str) -> bool {
+    let asset = context_symbol.trim().to_ascii_lowercase();
+    let asset = asset.strip_suffix("usdt").unwrap_or(&asset);
+    symbol.eq_ignore_ascii_case(asset)
+        || symbol.eq_ignore_ascii_case(&format!("{asset}/usd"))
+        || symbol.eq_ignore_ascii_case(&format!("{asset}usdt"))
+}
+
+#[derive(Clone, Debug)]
+pub struct Bbo {
+    pub visible: i64,
+    pub received: i64,
+    mid: f64,
+    source: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PricingPriceStream {
+    symbol: String,
+    instrument_id: String,
+    config: PricingConfig,
+    bbo: VecDeque<Bbo>,
+    latest_spot: Option<Bbo>,
+}
+
+pub struct PricingInputSnapshot {
+    pub spot: f64,
+    pub spot_timestamp_ns: i64,
+    pub spot_age_ns: i64,
+}
+
+impl PricingPriceStream {
+    fn matches_quote(&self, id: &str) -> bool {
+        id == self.instrument_id
+            || id.eq_ignore_ascii_case(&self.symbol)
+            || self
+                .instrument_id
+                .split('.')
+                .next()
+                .is_some_and(|base| id.eq_ignore_ascii_case(base))
+    }
+    pub fn accepts(&self, event: &pm_contracts::CanonicalEvent) -> bool {
+        match event {
+            pm_contracts::CanonicalEvent::Quote(q) => self.matches_quote(&q.instrument_id),
+            pm_contracts::CanonicalEvent::OraclePrice(o) => oracle_matches(&o.symbol, &self.symbol),
+            _ => false,
+        }
+    }
+    pub fn new(
+        symbol: String,
+        instrument_id: String,
+        config: impl Into<PricingConfig>,
+    ) -> Result<Self> {
+        let config = config.into();
+        ensure!(
+            !symbol.trim().is_empty() && !instrument_id.trim().is_empty(),
+            "missing price identity"
+        );
+        ensure!(config.max_bbo_age_ns >= 0, "invalid price policy");
+        Ok(Self {
+            symbol,
+            instrument_id,
+            config,
+            bbo: VecDeque::new(),
+            latest_spot: None,
+        })
+    }
+    pub fn inherit_history(&mut self, other: &Self) -> Result<()> {
+        ensure!(
+            self.symbol == other.symbol
+                && self.instrument_id == other.instrument_id
+                && self.config == other.config,
+            "incompatible price history"
+        );
+        self.bbo.clone_from(&other.bbo);
+        self.latest_spot.clone_from(&other.latest_spot);
+        Ok(())
+    }
+    pub fn current(
+        &self,
+        now: i64,
+    ) -> std::result::Result<pm_contracts::PricingPriceSample, pm_contracts::PricingPriceUnavailable>
+    {
+        self.price_at(now)
+    }
+    pub fn price_at(
+        &self,
+        now: i64,
+    ) -> std::result::Result<pm_contracts::PricingPriceSample, pm_contracts::PricingPriceUnavailable>
+    {
+        use pm_contracts::{PricingPriceSample, PricingPriceUnavailable as U};
+        let b = self
+            .bbo
+            .iter()
+            .rev()
+            .find(|b| b.visible <= now)
+            .ok_or(U::Missing)?;
+        if now
+            .saturating_sub(b.received)
+            .max(now.saturating_sub(b.source))
+            > self.config.max_bbo_age_ns
+        {
+            return Err(U::Stale);
+        }
+        Ok(PricingPriceSample {
+            value: b.mid,
+            source_ns: b.source,
+            received_ns: b.received,
+            available_ns: b.visible,
+        })
+    }
+
+    pub fn latest_spot(&self) -> Option<&Bbo> {
+        self.latest_spot.as_ref()
+    }
+
+    pub fn receive_quote(&mut self, quote: &QuoteEvent, received: i64) -> Result<bool> {
+        ensure!(
+            self.matches_quote(&quote.instrument_id),
+            "price symbol mismatch"
+        );
+        pm_contracts::Validate::validate(quote)?;
+        ensure!(
+            quote.bid > 0.0 && quote.ask > 0.0 && ((quote.bid + quote.ask) / 2.0).is_finite(),
+            "invalid spot"
+        );
+        let sample = Bbo {
+            visible: quote.envelope.ts_init_ns.max(quote.envelope.ts_event_ns),
+            received,
+            mid: (quote.bid + quote.ask) / 2.0,
+            source: quote.envelope.ts_event_ns,
+        };
+        if self
+            .latest_spot
+            .as_ref()
+            .is_some_and(|old| sample.received < old.received || sample.visible < old.visible)
+        {
+            return Ok(false);
+        }
+        self.latest_spot = Some(sample.clone());
+        if self.bbo.back().is_none_or(|b| sample.visible >= b.visible) {
+            self.bbo.push_back(sample);
+            if self.bbo.len() > 4096 {
+                self.bbo.pop_front();
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn unavailable_reason(&self, now: i64, max_bbo_age_ns: i64) -> Option<&'static str> {
+        let Some(spot) = self.latest_spot.as_ref() else {
+            return Some("spot_missing");
+        };
+        if now
+            .saturating_sub(spot.received)
+            .max(now.saturating_sub(spot.source))
+            > max_bbo_age_ns
+        {
+            return Some("spot_stale");
+        }
+        None
+    }
+
+    pub fn snapshot(&self, timestamp: i64) -> PricingInputSnapshot {
+        let latest = self.latest_spot.as_ref().expect("spot readiness checked");
+        PricingInputSnapshot {
+            spot: latest.mid,
+            spot_timestamp_ns: latest.received,
+            spot_age_ns: (timestamp - latest.received).max(0),
+        }
+    }
+}

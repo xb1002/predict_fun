@@ -1,0 +1,67 @@
+{
+  "artifact_type": "pm_models.activity_fhs",
+  "schema_version": 1,
+  "symbol": "BTCUSDT",
+  "model_version": "activity-fhs-v2-symq12-20261122",
+  "shape_rv_version": "count-mark-rv-v2-20261122",
+  "settlement": "terminal",
+  "variance_unit": "per_second_log_return_variance",
+  "activity_window": 60,
+  "trained_until_ns": 1795305599000000000,
+  "train_start_ns": 1794096000000000000,
+  "bucket_ends": [
+    5,
+    15,
+    30,
+    60,
+    90,
+    120,
+    150,
+    180,
+    210,
+    240,
+    270,
+    300
+  ],
+  "cuts": [
+    29,
+    34,
+    38,
+    44
+  ],
+  "median_removed": false,
+  "cdf_shrink": 1200,
+  "probability_shrink": 600,
+  "subsecond_rule": "q=1-(1-q1)^T;p0=p01^T;one_second_shape",
+  "calibration": {
+    "source_model_cut_ns": 1794700800000000000,
+    "window_start_ns": 1794700800000000000,
+    "window_end_ns": 1795305600000000000,
+    "max_label_ns": 1795305300000000000,
+    "applicable_from_ns": 1795305600000000000,
+    "widths": [
+      1.0548407842572285,
+      0.9901751525389082,
+      0.9102453741624388,
+      0.8964796307025216,
+      0.9060053524654018,
+      0.9033002021840724,
+      0.9288065419512977,
+      0.9336909049256937,
+      0.9449873160278788,
+      0.9704864305169121,
+      1.00083749111482,
+      1.0194800661039212
+    ]
+  },
+  "data": {
+    "file": "shape.npz",
+    "bytes": 16396971,
+    "sha256": "eb02e02170f562e3a0c95f48dbaef11d241db87b6373ff6ad44e9329fd7520cd"
+  },
+  "sources": {
+    "probabilities.npz": "1bf6da0a01da7d5de112f27ad2f32030eae5a72e35b3bef4f8c4ba4f222673c8",
+    "symq12.npz": "d01d4b6772920288d12f27ce45875669af503b1bdd951b3947da45973994535a",
+    "weekly_width.csv": "be9cd33c946c7e6ac1948a65fcdc147d407bbdea3ddc955e476a2503e665d384"
+  }
+}
