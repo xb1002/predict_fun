@@ -1,0 +1,408 @@
+use crate::{
+    config::RuntimeConfig,
+    recording::{DecisionRecord, EvaluationQuoteRecord, Recorder},
+};
+use anyhow::Result;
+use pm_contracts::{DecisionContext, TradeIntent, Validate, auxiliary::*};
+use pm_market_data::sources::predict::PredictMarket;
+use serde_json::json;
+use std::collections::BTreeMap;
+
+pub(super) fn market_definition(
+    config: &RuntimeConfig,
+    m: &PredictMarket,
+) -> Result<MarketDefinition> {
+    let chain = config.predict_execution.network.chain_id();
+    let value = MarketDefinition {
+        schema_version: VERSION,
+        identity: MarketKey {
+            venue: Venue::Predict,
+            network: chain.to_string(),
+            product: format!("{}-5m", config.symbol),
+            native_market_id: m.market_id.clone(),
+        },
+        slug: m.slug.clone(),
+        symbol: config.symbol.clone(),
+        start_ns: m.start_ns,
+        expiry_ns: m.expiry_ns,
+        outcomes: [
+            OutcomeIdentity {
+                outcome: "YES".into(),
+                instrument_id: m.yes_id.clone(),
+                token_id: m.yes_token_id.clone(),
+                index_set: 1,
+            },
+            OutcomeIdentity {
+                outcome: "NO".into(),
+                instrument_id: m.no_id.clone(),
+                token_id: m.no_token_id.clone(),
+                index_set: 2,
+            },
+        ],
+        condition_id: m.condition_id.clone(),
+        chain_id: chain,
+        conditional_tokens: pm_nautilus::venue::predict::chain::conditional_tokens(
+            chain, false, false,
+        )?
+        .to_string(),
+        feed_id: Some(m.price_feed_id.to_string()),
+        product_revision: "chainlink_point_tie_half_v1".into(),
+        fee_rate_bps: m.fee_rate_bps,
+    };
+    value.validate()?;
+    Ok(value)
+}
+
+pub(super) fn record_run(
+    r: &Recorder,
+    c: &RuntimeConfig,
+    run: &str,
+    pricing: &pm_models::engine::PricingEngine,
+    execution: bool,
+    settings: &pm_control::Settings,
+) -> Result<()> {
+    let now = pm_market_data::time::now_ns();
+    let mut record = json!({"schema_version":1,"kind":"run_metadata","run_id":run,
+        "timestamp_ns":pm_market_data::time::now_ns(),"instance_id":c.trader_id,"venue":"predict",
+        "instance":crate::auxiliary::describe(c)?,"economic_encoding":"auxiliary_v1","adapter_version":ADAPTER_VERSION,
+        "strategy_restart_mode":"fresh","strategy_name":c.strategy_name,"strategy":c.strategy,"parameter_revision":settings.revision,
+        "symbol":c.symbol,"snapshot":c.snapshot,
+        "observation_assumed":!execution,"signal_collateral":c.signal_collateral,
+        "execution_available":execution,"execution_state":if execution {"available"} else {"unavailable"},
+        "submission_enabled":settings.order_submission_enabled,"evaluation_recording_enabled":c.evaluation_recording_enabled,
+        "max_spot_age_ms":c.max_spot_age_ms,"max_book_age_ms":c.max_book_age_ms,
+        "quote_sampling":{"interval_ms":c.strategy_recording.evaluation_quote_interval_ms,"clock":"local_visible_timestamp_ns","selection":"first_in_bucket","format":"evaluation_quote_v1"},
+        "decision_sampling":{"interval_ms":c.strategy_recording.sample_interval_ms,"clock":"market.timestamp_ns","selection":"last_in_bucket"},
+        "signal_recording":if c.strategy_name == "symmetric_maker_v1" { "order_dispatch" } else { "order_signal" },"runtime_timing":c.runtime_timing,"model_runtime":c.model_runtime,
+    });
+    crate::models::record_models(&mut record, c, pricing)?;
+    record.as_object_mut().unwrap().extend(
+        settings
+            .applied_record("run_metadata", run, now)?
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    record["transport_clock"] = json!("received_wall_to_http_start; transport_intervals_monotonic");
+    r.record_critical(record)
+}
+
+#[derive(Default)]
+pub(super) struct PublicRecording {
+    quote_buckets: BTreeMap<String, i64>,
+    gaps: BTreeMap<String, String>,
+}
+impl PublicRecording {
+    pub fn gap(
+        &mut self,
+        r: &Recorder,
+        run: &str,
+        market: &str,
+        now: i64,
+        reason: &str,
+    ) -> Result<()> {
+        if self.gaps.get(market).is_none_or(|old| old != reason) {
+            r.record_critical(json!({"schema_version":1,"kind":"evaluation_quote_gap","run_id":run,"market_id":market,"timestamp_ns":now,"reason":reason}))?;
+            self.gaps.insert(market.into(), reason.into());
+        }
+        Ok(())
+    }
+    pub fn quote(
+        &mut self,
+        r: &Recorder,
+        c: &RuntimeConfig,
+        run: &str,
+        snapshots: &pm_nautilus::snapshot::SnapshotAssembler,
+        now: i64,
+    ) -> Result<()> {
+        if !c.evaluation_recording_enabled {
+            return Ok(());
+        }
+        let id = &snapshots.instruments.context.market_id;
+        let Some(quote) = snapshots.evaluation_quote() else {
+            return self.gap(r, run, id, now, "book_uninitialized");
+        };
+        let stale = now.saturating_sub(quote.timestamp_ns) > c.max_book_age_ms as i64 * 1_000_000;
+        if !quote.complete || stale {
+            self.gap(
+                r,
+                run,
+                id,
+                now,
+                if stale {
+                    "book_stale"
+                } else {
+                    "book_incomplete"
+                },
+            )?;
+        } else {
+            self.gaps.remove(id);
+        }
+        let interval = c.strategy_recording.evaluation_quote_interval_ms;
+        let bucket = quote.timestamp_ns.div_euclid(interval as i64 * 1_000_000);
+        if self.quote_buckets.get(id).is_none_or(|old| bucket > *old) {
+            r.record_evaluation_quote(EvaluationQuoteRecord {
+                schema_version: 1,
+                kind: "evaluation_quote",
+                run_id: run.into(),
+                market_id: id.clone(),
+                timestamp_ns: quote.timestamp_ns,
+                bid: quote.bid,
+                ask: quote.ask,
+                complete: quote.complete && !stale,
+                interval_ms: interval,
+                audit_sequence: 0,
+            })?;
+            self.quote_buckets.insert(id.clone(), bucket);
+        }
+        Ok(())
+    }
+    pub fn retire(&mut self, id: &str) {
+        self.quote_buckets.remove(id);
+        self.gaps.remove(id);
+    }
+}
+
+pub(super) fn record_decision(
+    r: &Recorder,
+    run: &str,
+    sequence: u64,
+    now: i64,
+    context: DecisionContext,
+    intents: Vec<TradeIntent>,
+    reason: Option<&'static str>,
+    enabled: bool,
+    revision: u64,
+    notification_bbo: Option<pm_nautilus::snapshot::NotificationBbo>,
+) -> Result<()> {
+    r.record_decision(DecisionRecord {
+        schema_version: 1,
+        kind: "decision",
+        run_id: run.into(),
+        decision_id: Some(format!("{run}:{sequence}")),
+        evaluation_sequence: sequence,
+        recorded_at_ns: pm_market_data::time::now_ns(),
+        evaluation_started_ns: now,
+        decision_completed_ns: pm_market_data::time::now_ns(),
+        book_timestamp_ns: Some(context.market.book_timestamp_ns),
+        book_age_ns: Some(context.market.book_age_ns),
+        context,
+        notification_bbo,
+        intents,
+        no_trade_reason: reason,
+        submission_enabled: enabled,
+        parameter_revision: revision,
+        audit_sequence: None,
+    })
+}
+
+pub(super) fn snapshot(
+    c: &RuntimeConfig,
+    session: Option<&super::session::Session>,
+    market: &pm_contracts::MarketContext,
+    now: i64,
+) -> Result<pm_contracts::ExecutionSnapshot> {
+    if let Some(session) = session {
+        return session.snapshot(market, now);
+    }
+    Ok(pm_contracts::ExecutionSnapshot {
+        timestamp_ns: now,
+        market_id: market.market_id.clone(),
+        yes_position_qty: 0.,
+        no_position_qty: 0.,
+        pending_yes_qty: 0.,
+        pending_no_qty: 0.,
+        free_collateral: c.signal_collateral,
+        opening_allowed: true,
+        pending_close: false,
+        pending_reduce_yes_qty: 0.,
+        pending_reduce_no_qty: 0.,
+    })
+}
+
+pub(super) fn record_final(
+    r: &Recorder,
+    run: &str,
+    context: &pm_contracts::MarketContext,
+    execution: pm_contracts::ExecutionSnapshot,
+    now: i64,
+    decisions: u64,
+    candidates: u64,
+) -> Result<()> {
+    let metrics = || pm_nautilus::metrics::MetricsSnapshot {
+        counters: BTreeMap::from([("decisions", decisions), ("candidates", candidates)]),
+        durations: BTreeMap::new(),
+    };
+    r.flush_market(&context.market_id);
+    r.record_market_final(crate::recording::MarketFinalRecord {
+        schema_version: 2,
+        kind: "market_final",
+        run_id: run.into(),
+        market_id: context.market_id.clone(),
+        timestamp_ns: now,
+        metrics: metrics(),
+        execution,
+        interval: crate::recording::MarketFinalInterval {
+            start_ns: context.start_ns,
+            end_ns: now,
+            metrics: metrics(),
+        },
+        audit_sequence: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    fn rows(path: &std::path::Path) -> Vec<serde_json::Value> {
+        BufReader::new(pm_archive::input::open(path).unwrap().reader)
+            .lines()
+            .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+            .collect()
+    }
+    #[test]
+    fn typed_sampling_keeps_bucket_last_signal_and_run_boundaries() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../pm-contracts/tests/fixtures/python_contracts.json"
+        ))
+        .unwrap();
+        let mut context: DecisionContext =
+            serde_json::from_value(fixture["DecisionContext"].clone()).unwrap();
+        let intent: TradeIntent = serde_json::from_value(fixture["TradeIntent"].clone()).unwrap();
+        context.market.expiry_ns = 2_000_000_000;
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("runtime.jsonl");
+        let mut tail = pm_archive::input::Tail::new(Default::default());
+        let mut delivered = Vec::<serde_json::Value>::new();
+        for run in ["first", "second"] {
+            let mut config = crate::config::StrategyRecordingConfig::default();
+            config.enabled = true;
+            config.sample_interval_ms = 100;
+            config.segment_bytes = 512;
+            let mut r = Recorder::start_with_config(&path, config).unwrap();
+            for (i, time) in [1_010_000_000, 1_020_000_000, 2_000_000_000]
+                .into_iter()
+                .enumerate()
+            {
+                context.market.timestamp_ns = time;
+                record_decision(
+                    &r,
+                    run,
+                    i as u64,
+                    time,
+                    context.clone(),
+                    vec![intent.clone()],
+                    None,
+                    false,
+                    0,
+                    None,
+                )
+                .unwrap();
+            }
+            r.flush_market(&context.market.market_id);
+            r.close().unwrap();
+            tail.poll(&path, usize::MAX, |line| {
+                delivered.push(serde_json::from_slice(line)?);
+                Ok(())
+            })
+            .unwrap();
+            tail = pm_archive::input::Tail::new(tail.cursor.clone());
+        }
+        let audit = rows(&path);
+        let eval = rows(&pm_archive::input::evaluation_path(&path));
+        assert_eq!(
+            audit.iter().filter(|r| r["kind"] == "order_signal").count(),
+            6
+        );
+        assert_eq!(
+            delivered
+                .iter()
+                .filter(|r| r["kind"] == "order_signal")
+                .count(),
+            6
+        );
+        assert_eq!(eval.iter().filter(|r| r["kind"] == "decision").count(), 2);
+        for run in ["first", "second"] {
+            let row = eval
+                .iter()
+                .find(|r| r["run_id"] == run && r["kind"] == "decision")
+                .unwrap();
+            assert_eq!(row["context"]["market"]["timestamp_ns"], 1_020_000_000);
+            assert_eq!(row["intents"], json!([]));
+        }
+    }
+
+    #[test]
+    fn quote_samples_are_real_and_missing_stale_books_report_gaps() {
+        let m: PredictMarket = serde_json::from_value(json!({"slug":"sample","market_id":"123","category_id":"456","start_ns":1_000_000_000i64,"expiry_ns":301_000_000_000i64,"yes_id":"yes","no_id":"no","price_feed_id":1,"symbol":"btcusdt","decimal_precision":2,"trading_enabled":true})).unwrap();
+        let mut config: RuntimeConfig = serde_json::from_value(json!({"venue":"predict","dataConfig":"unused","rvArtifact":"unused","pricingArtifact":"unused","modelKind":"har_fhs"})).unwrap();
+        config.evaluation_recording_enabled = true;
+        config.max_book_age_ms = 50;
+        let mut snapshot = pm_nautilus::snapshot::SnapshotAssembler::with_book_policy(
+            super::super::instruments::instrument_map(&m, 100., m.start_ns).unwrap(),
+            config.snapshot_config(),
+            pm_nautilus::market_quotes::BookQuotePolicy::ComplementFromSource("predict_public_bbo"),
+        )
+        .unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("runtime.jsonl");
+        let mut c = config.strategy_recording.clone();
+        c.enabled = true;
+        let mut r = Recorder::start_with_config(&path, c).unwrap();
+        let mut public = PublicRecording::default();
+        public
+            .quote(&r, &config, "r", &snapshot, 1_000_000_000)
+            .unwrap();
+        for (ms, bids, asks) in [
+            (1010, json!([[0.45, 2]]), json!([[0.46, 2]])),
+            (1020, json!([]), json!([[0.46, 2]])),
+            (1100, json!([[0.45, 2]]), json!([[0.46, 2]])),
+        ] {
+            let text=json!({"type":"M","topic":"predictOrderbook/123","data":{"marketId":123,"version":1,"updateTimestampMs":ms,"bids":bids,"asks":asks}}).to_string();
+            let pm_market_data::sources::predict::Message::Books(records) =
+                pm_market_data::sources::predict::parse_message(
+                    &text,
+                    std::slice::from_ref(&m),
+                    "t",
+                    ms * 1_000_000,
+                )
+                .unwrap()
+            else {
+                panic!()
+            };
+            for record in records {
+                snapshot.ingest(record.event).unwrap();
+            }
+            snapshot
+                .ingest_book_freshness(pm_contracts::BookFreshness {
+                    instrument_id: m.yes_id.clone(),
+                    received_ns: ms * 1_000_000,
+                    source_ns: ms * 1_000_000,
+                    valid: ms != 1020,
+                })
+                .unwrap();
+            snapshot.advance(ms * 1_000_000).unwrap();
+            public
+                .quote(&r, &config, "r", &snapshot, ms * 1_000_000)
+                .unwrap();
+        }
+        public
+            .quote(&r, &config, "r", &snapshot, 1_200_000_000)
+            .unwrap();
+        r.close().unwrap();
+        let rows = rows(&pm_archive::input::evaluation_path(&path));
+        assert!(
+            rows.iter().any(|r| r["kind"] == "evaluation_quote"
+                && r["bid"] == 0.45
+                && r["complete"] == true),
+            "{rows:?}"
+        );
+        for reason in ["book_uninitialized", "book_incomplete", "book_stale"] {
+            assert!(
+                rows.iter().any(|r| r["reason"] == reason),
+                "missing {reason}"
+            );
+        }
+    }
+}

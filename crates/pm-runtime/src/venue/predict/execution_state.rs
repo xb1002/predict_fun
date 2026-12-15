@@ -1,0 +1,917 @@
+use crate::telemetry;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::Path,
+};
+
+pub(crate) fn active_directory(root: &Path) -> Result<std::path::PathBuf> {
+    let pointer = root.join("predict-current.json");
+    if !pointer.exists() {
+        return Ok(root.into());
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(pointer)?)?;
+    ensure!(
+        manifest["schema_version"] == 1,
+        "Predict generation version invalid"
+    );
+    let name = manifest["generation"]
+        .as_str()
+        .context("Predict generation missing")?;
+    ensure!(
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "Predict generation path invalid"
+    );
+    let path = root.join("generations").join(name);
+    ensure!(path.is_dir(), "Predict committed generation missing");
+    ensure!(
+        manifest["identity_sha256"].as_str()
+            == Some(pm_archive::files::sha256_file(&root.join("predict-execution.json"))?.as_str()),
+        "Predict generation identity digest mismatch"
+    );
+    let required = [
+        "execution-recovery.jsonl",
+        "predict-account-baseline.json",
+        "approval-transactions.jsonl",
+        "retired-orders.json",
+    ];
+    ensure!(
+        manifest["required_files"] == serde_json::json!(required)
+            && required.iter().all(|file| path.join(file).is_file()),
+        "Predict committed generation incomplete"
+    );
+    Ok(path)
+}
+
+pub struct PredictExecutionState {
+    pub(crate) session_id: i64,
+    _lock: File,
+    chain_id: u64,
+    journal: std::path::PathBuf,
+    pub(super) sync_on_terminal: bool,
+    pending_journal: Option<File>,
+    #[cfg(test)]
+    pub(crate) journal_syncs: usize,
+    records: BTreeMap<String, PredictRecoveryRecord>,
+    write_failed: bool,
+    transactions: BTreeMap<String, ChainRecord>,
+    audit_records: Option<Vec<PredictRecoveryRecord>>,
+    pub(crate) retired: BTreeMap<String, super::compaction::RetiredOrder>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PredictStateIdentity {
+    pub schema_version: u8,
+    #[serde(default)]
+    pub wallet_mode: super::execution_config::PredictWalletMode,
+    pub chain_id: u64,
+    pub wallet_address: String,
+    pub maker_address: String,
+    pub trader_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PredictRecoveryRecord {
+    pub schema_version: u8,
+    pub updated_at_ns: i64,
+    pub client_order_id: String,
+    pub order_hash: Option<String>,
+    pub status: RecoveryStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<OrderDetails>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OrderDetails {
+    #[serde(default)]
+    pub execution_evidence: ExecutionEvidence,
+    #[serde(default)]
+    pub submitted_session: i64,
+    #[serde(default)]
+    pub approval_scope: Vec<pm_nautilus::venue::predict::chain::Approval>,
+    #[serde(default)]
+    pub verification_required: Option<String>,
+    pub intent: pm_contracts::TradeIntent,
+    pub token_id: String,
+    pub maker_amount: String,
+    pub taker_amount: String,
+    pub created_at_ns: i64,
+    pub order_id: Option<String>,
+    pub filled_wei: String,
+    #[serde(default)]
+    pub net_filled_wei: String,
+    #[serde(default)]
+    pub applied_settlement_ids: Vec<String>,
+    #[serde(default)]
+    pub fee_rate_bps: Option<u32>,
+    #[serde(default)]
+    pub settlements: BTreeMap<String, super::settlement::Entry>,
+    pub order_status: pm_contracts::OrderEventStatus,
+    pub pending_cancel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ExecutionEvidence {
+    #[serde(default)]
+    pub execution_semantics_version: Option<u8>,
+    #[serde(default)]
+    pub lock_received_ns: Option<i64>,
+    #[serde(default)]
+    pub lock_delay_ns: Option<u64>,
+    pub accepted_source: Option<String>,
+    pub accepted_at_ns: Option<i64>,
+    #[serde(default)]
+    pub venue_details: BTreeMap<String, serde_json::Value>,
+    pub last_command: Option<pm_contracts::ExecutionCommandUpdate>,
+    #[serde(default)]
+    pub cancel_attempts: u64,
+    pub cancel_dispatched_ns: Option<i64>,
+}
+
+impl OrderDetails {
+    pub(crate) fn needs_verification(&self, session: i64) -> bool {
+        self.verification_required.is_some()
+            || (self.execution_evidence.accepted_source.is_none()
+                && matches!(
+                    self.order_status,
+                    pm_contracts::OrderEventStatus::Accepted
+                        | pm_contracts::OrderEventStatus::PartiallyFilled
+                ))
+            || self.settlements.values().any(|e| {
+                e.evidence.quarantine.is_some()
+                    || (e.phase == super::settlement::Phase::Provisional
+                        && (e.evidence.session != session
+                            || e.evidence.source == super::settlement::Source::Legacy))
+                    || (e.phase == super::settlement::Phase::Failed
+                        && e.evidence.verified.is_none())
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryStatus {
+    Prepared,
+    Submitted,
+    Unknown,
+    Accepted,
+    Rejected,
+    Canceled,
+    Filled,
+    Expired,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransactionStatus {
+    Unknown,
+    Submitted,
+    Confirmed,
+    Failed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChainRecord {
+    pub hash: String,
+    pub chain_id: u64,
+    pub nonce: u64,
+    pub status: TransactionStatus,
+}
+
+impl PredictExecutionState {
+    pub(crate) fn load_account_baseline(&self) -> Result<Option<super::account::AccountBaseline>> {
+        let path = self.journal.with_file_name("predict-account-baseline.json");
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn save_account_baseline(&self, account: &super::account::Account) -> Result<()> {
+        let baseline = account.baseline(self)?;
+        let target = self.journal.with_file_name("predict-account-baseline.json");
+        if target.exists() {
+            let old: serde_json::Value = serde_json::from_slice(&fs::read(&target)?)?;
+            let backup = target.with_extension("v1.bak");
+            if old["schema_version"] == 1 && !backup.exists() {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(backup)?;
+                file.write_all(&fs::read(&target)?)?;
+                file.sync_all()?;
+            }
+        }
+        let pending = target.with_extension("pending");
+        let mut file = File::create(&pending)?;
+        serde_json::to_writer(&mut file, &baseline)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(pending, &target)?;
+        pm_archive::files::sync_parent(&target)?;
+        Ok(())
+    }
+
+    pub fn open(state_dir: &Path, identity: &PredictStateIdentity) -> Result<Self> {
+        ensure!(
+            identity.schema_version == 2,
+            "Predict state identity version invalid"
+        );
+        fs::create_dir_all(state_dir)?;
+        let lock = crate::state::lock(state_dir)?;
+        let marker = state_dir.join("predict-execution.json");
+        let mut legacy = None;
+        if marker.exists() {
+            let raw: serde_json::Value = serde_json::from_slice(&fs::read(&marker)?)?;
+            let explicit_mode = raw.get("walletMode").is_some();
+            let saved: PredictStateIdentity = serde_json::from_value(raw)?;
+            ensure!(
+                saved.schema_version != 2 || explicit_mode,
+                "Predict v2 state identity requires explicit walletMode"
+            );
+            let mut compatible = saved.clone();
+            if saved.schema_version == 1 {
+                ensure!(
+                    identity.wallet_mode == super::execution_config::PredictWalletMode::Eoa
+                        && saved.wallet_mode == identity.wallet_mode
+                        && saved.wallet_address == saved.maker_address,
+                    "Predict legacy identity is not an EOA; use an independent stateDir"
+                );
+                compatible.schema_version = 2;
+                legacy = Some(fs::read(&marker)?);
+            }
+            ensure!(
+                compatible == *identity,
+                "Predict execution state identity mismatch"
+            );
+        } else {
+            for entry in fs::read_dir(state_dir)? {
+                ensure!(
+                    entry?.file_name() == ".runtime.lock",
+                    "Predict stateDir contains foreign state"
+                );
+            }
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&marker)?;
+            serde_json::to_writer(&mut file, identity)?;
+            file.sync_all()?;
+        }
+        let active = active_directory(state_dir)?;
+        let retired: BTreeMap<String, super::compaction::RetiredOrder> =
+            if active.join("retired-orders.json").exists() {
+                serde_json::from_slice(&fs::read(active.join("retired-orders.json"))?)?
+            } else {
+                BTreeMap::new()
+            };
+        let mut retired_hashes = std::collections::HashSet::new();
+        for (id, r) in &retired {
+            r.validate()?;
+            ensure!(
+                id == &r.client_order_id
+                    && retired_hashes.insert(r.order_hash.to_ascii_lowercase()),
+                "Predict retired identity duplicate"
+            );
+        }
+        let journal = active.join("execution-recovery.jsonl");
+        let mut records = BTreeMap::new();
+        if journal.exists() {
+            let data = fs::read(&journal)?;
+            ensure!(
+                data.is_empty() || data.ends_with(b"\n"),
+                "Predict recovery journal has incomplete tail; manual reconciliation required"
+            );
+            for line in data.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+                let record: PredictRecoveryRecord = serde_json::from_slice(line)
+                    .map_err(|_| anyhow::anyhow!("Predict recovery journal invalid"))?;
+                validate_record(&record)?;
+                if let Some(retired) = retired.get(&record.client_order_id) {
+                    retired.check_record(&record)?;
+                    continue;
+                }
+                if let Some(previous) = records.get(&record.client_order_id) {
+                    let previous: &PredictRecoveryRecord = previous;
+                    ensure!(
+                        previous.order_hash == record.order_hash,
+                        "Predict recovery identity changed"
+                    );
+                }
+                records.insert(record.client_order_id.clone(), record);
+            }
+        }
+        let mut transactions = BTreeMap::new();
+        let tx_journal = active.join("approval-transactions.jsonl");
+        if tx_journal.exists() {
+            let bytes = fs::read(tx_journal)?;
+            ensure!(
+                bytes.is_empty() || bytes.ends_with(b"\n"),
+                "Predict approval journal has incomplete tail"
+            );
+            for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+                let record: ChainRecord = serde_json::from_slice(line)
+                    .map_err(|_| anyhow::anyhow!("Predict approval journal invalid"))?;
+                ensure!(
+                    record.chain_id == identity.chain_id && valid_hash(&record.hash),
+                    "Predict approval identity invalid"
+                );
+                transactions.insert(record.hash.clone(), record);
+            }
+        }
+        if let Some(original) = legacy {
+            let backup = state_dir.join("predict-execution.v1.json");
+            if backup.exists() {
+                ensure!(
+                    fs::read(&backup)? == original,
+                    "Predict legacy identity backup mismatch"
+                );
+            } else {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&backup)?;
+                file.write_all(&original)?;
+                file.sync_all()?;
+            }
+            let pending = state_dir.join("predict-execution.upgrade.json");
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&pending)?;
+            serde_json::to_writer(&mut file, identity)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&pending, &marker)?;
+            pm_archive::files::sync_parent(&marker)?;
+        }
+        Ok(Self {
+            session_id: pm_market_data::time::now_ns(),
+            _lock: lock,
+            chain_id: identity.chain_id,
+            journal,
+            sync_on_terminal: false,
+            pending_journal: None,
+            #[cfg(test)]
+            journal_syncs: 0,
+            records,
+            write_failed: false,
+            transactions,
+            audit_records: None,
+            retired,
+        })
+    }
+
+    pub fn records(&self) -> &BTreeMap<String, PredictRecoveryRecord> {
+        &self.records
+    }
+
+    pub(crate) fn enable_audit(&mut self) {
+        self.audit_records = Some(Vec::new());
+    }
+
+    pub(crate) fn drain_audit(&mut self) -> Vec<PredictRecoveryRecord> {
+        self.audit_records
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub fn transactions(&self) -> &BTreeMap<String, ChainRecord> {
+        &self.transactions
+    }
+
+    pub fn append_transaction(&mut self, record: ChainRecord) -> Result<()> {
+        ensure!(
+            !self.write_failed && valid_hash(&record.hash) && record.chain_id == self.chain_id,
+            "Predict approval record invalid"
+        );
+        if let Some(previous) = self.transactions.get(&record.hash) {
+            ensure!(
+                previous.nonce == record.nonce,
+                "Predict approval nonce changed"
+            );
+            ensure!(
+                !matches!(
+                    previous.status,
+                    TransactionStatus::Confirmed | TransactionStatus::Failed
+                ) || previous.status == record.status,
+                "Predict approval terminal status changed"
+            );
+        }
+        self.write_failed = true;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.journal.with_file_name("approval-transactions.jsonl"))?;
+        serde_json::to_writer(&mut file, &record)?;
+        file.write_all(b"\n")?;
+        file.sync_data()?;
+        self.transactions.insert(record.hash.clone(), record);
+        self.write_failed = false;
+        Ok(())
+    }
+
+    pub fn reserve(&mut self, record: &PredictRecoveryRecord) -> Result<()> {
+        ensure!(
+            !self
+                .retired
+                .values()
+                .any(|r| r.client_order_id == record.client_order_id
+                    || Some(&r.order_hash) == record.order_hash.as_ref()),
+            "Predict retired order cannot be reserved again"
+        );
+        ensure!(
+            record.status == RecoveryStatus::Unknown && record.order_hash.is_some(),
+            "Predict reservation requires hash and unknown state"
+        );
+        ensure!(
+            !self.records.contains_key(&record.client_order_id),
+            "Predict client id already reserved"
+        );
+        ensure!(
+            !self
+                .records
+                .values()
+                .any(|r| r.order_hash == record.order_hash),
+            "Predict hash already reserved"
+        );
+        ensure!(
+            !self.records.values().any(|r| r.details.is_none()
+                && matches!(
+                    r.status,
+                    RecoveryStatus::Prepared | RecoveryStatus::Submitted | RecoveryStatus::Unknown
+                )),
+            "Predict unresolved submission blocks new orders"
+        );
+        self.append(record)
+    }
+
+    pub fn append(&mut self, record: &PredictRecoveryRecord) -> Result<()> {
+        self.write_record(record, false)
+    }
+
+    pub(super) fn append_accept(&mut self, record: &PredictRecoveryRecord) -> Result<()> {
+        // 仅已持久化交易所订单号的纯确认可以和本轮撤单合并同步。
+        let previous = self
+            .records
+            .get(&record.client_order_id)
+            .and_then(|r| r.details.as_ref());
+        let defer = record.status == RecoveryStatus::Accepted
+            && record.details.as_ref().is_some_and(|d| {
+                d.order_status == pm_contracts::OrderEventStatus::Accepted
+                    && d.order_id.is_some()
+                    && previous.is_some_and(|old| old.order_id == d.order_id)
+            });
+        self.write_record(record, defer)
+    }
+
+    pub(super) fn flush_accept(&mut self) -> Result<()> {
+        if self.sync_on_terminal {
+            return Ok(());
+        }
+        self.flush_journal()
+    }
+
+    pub(super) fn flush_journal(&mut self) -> Result<()> {
+        ensure!(
+            !self.write_failed,
+            "Predict recovery write failed; restart and reconciliation required"
+        );
+        if let Some(file) = self.pending_journal.take() {
+            self.write_failed = true;
+            self.sync_journal(&file)?;
+            self.write_failed = false;
+        }
+        Ok(())
+    }
+
+    fn sync_journal(&mut self, file: &File) -> Result<()> {
+        file.sync_data()?;
+        #[cfg(test)]
+        {
+            self.journal_syncs += 1;
+        }
+        Ok(())
+    }
+
+    fn write_record(&mut self, record: &PredictRecoveryRecord, defer: bool) -> Result<()> {
+        telemetry::diagnostic("predict_state", &record.client_order_id, "enter");
+        ensure!(
+            !self.write_failed,
+            "Predict recovery write failed; restart and reconciliation required"
+        );
+        validate_record(record)?;
+        if let Some(retired) = self.retired.get(&record.client_order_id) {
+            retired.check_record(record)?;
+            return Ok(());
+        }
+        if let Some(previous) = self.records.get(&record.client_order_id) {
+            ensure!(
+                previous.order_hash == record.order_hash,
+                "Predict recovery identity changed"
+            );
+        }
+        telemetry::diagnostic("predict_state", &record.client_order_id, "validated");
+        self.write_failed = true;
+        let mut file = match self.pending_journal.take() {
+            Some(file) => file,
+            None => OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.journal)?,
+        };
+        telemetry::diagnostic("predict_state", &record.client_order_id, "opened");
+        // 整行追加，避免 JSON 序列化时逐字段调用文件写入。
+        let mut line = serde_json::to_vec(record)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+        telemetry::diagnostic("predict_state", &record.client_order_id, "written");
+        // 全部订单共用一个追加日志，任一终态同步此前所有记录。
+        if defer || (self.sync_on_terminal && !super::account::terminal(record.status)) {
+            self.pending_journal = Some(file);
+            telemetry::diagnostic("predict_state", &record.client_order_id, "sync_deferred");
+        } else {
+            self.sync_journal(&file)?;
+            telemetry::diagnostic("predict_state", &record.client_order_id, "synced");
+        }
+        self.records
+            .insert(record.client_order_id.clone(), record.clone());
+        if let Some(records) = &mut self.audit_records {
+            records.push(record.clone());
+        }
+        self.write_failed = false;
+        telemetry::diagnostic("predict_state", &record.client_order_id, "return");
+        Ok(())
+    }
+}
+
+fn validate_record(record: &PredictRecoveryRecord) -> Result<()> {
+    if let Some(details) = &record.details {
+        use pm_contracts::Validate;
+        details.intent.validate()?;
+        let evidence = &details.execution_evidence;
+        ensure!(
+            evidence.execution_semantics_version.is_none_or(|v| v == 2),
+            "Predict execution semantics version invalid"
+        );
+        ensure!(
+            evidence.accepted_source.as_deref().is_none_or(|s| matches!(
+                s,
+                "execution_fact" | "wallet_order_accepted" | "rest_open"
+            )),
+            "Predict acceptance source invalid"
+        );
+        ensure!(
+            (evidence.cancel_attempts == 0) == evidence.cancel_dispatched_ns.is_none(),
+            "Predict cancel dispatch evidence incomplete"
+        );
+        if let Some(command) = &evidence.last_command {
+            command.validate()?;
+            ensure!(
+                command.venue == pm_contracts::auxiliary::Venue::Predict
+                    && command.client_order_id == record.client_order_id
+                    && command.market_id == details.intent.market_id
+                    && command.instrument_id == details.intent.instrument_id
+                    && command.venue_order_id == details.order_id
+                    && command
+                        .attempt
+                        .is_some_and(|n| n > 0 && n <= evidence.cancel_attempts),
+                "Predict cancel command identity invalid"
+            );
+        }
+        ensure!(
+            details.created_at_ns >= 0 && details.created_at_ns <= record.updated_at_ns,
+            "Predict order creation time invalid"
+        );
+        for value in [
+            &details.token_id,
+            &details.filled_wei,
+            &details.maker_amount,
+            &details.taker_amount,
+        ] {
+            ensure!(
+                value.parse::<alloy_primitives::U256>().is_ok(),
+                "Predict order details amount invalid"
+            );
+        }
+        ensure!(
+            details.net_filled_wei.is_empty()
+                || details
+                    .net_filled_wei
+                    .parse::<alloy_primitives::U256>()
+                    .is_ok(),
+            "Predict order net filled amount invalid"
+        );
+        ensure!(
+            details.fee_rate_bps.is_none_or(|bps| bps <= 10_000),
+            "Predict fee rate invalid"
+        );
+        for (id, entry) in &details.settlements {
+            use super::settlement::Phase;
+            ensure!(!id.is_empty(), "Predict settlement identity missing");
+            ensure!(
+                entry
+                    .evidence
+                    .verified
+                    .is_none_or(|p| entry.evidence.source.authoritative()
+                        && p == entry.phase
+                        && entry.evidence.quarantine.is_none()),
+                "Predict invalid terminal evidence provenance"
+            );
+            if entry.fact.is_none() && entry.evidence.quarantine.is_some() {
+                ensure!(
+                    entry.net == alloy_primitives::U256::ZERO && entry.phase == Phase::Provisional,
+                    "Predict quarantine has unproven economic effect"
+                );
+                continue;
+            }
+            if entry.phase == Phase::Failed {
+                ensure!(
+                    entry.net == alloy_primitives::U256::ZERO,
+                    "Predict failed settlement has exposure"
+                );
+            } else {
+                let fact = entry
+                    .fact
+                    .as_ref()
+                    .context("Predict settlement facts missing")?;
+                let fee = if entry.phase == Phase::Confirmed {
+                    entry.actual_fee
+                } else {
+                    entry.estimated_fee
+                }
+                .context("Predict settlement fee missing")?;
+                ensure!(
+                    fact.gross > alloy_primitives::U256::ZERO
+                        && entry.net
+                            == super::fills::normalize_fill(details.intent.side, fact.gross, fee)?
+                                .net_outcome_shares,
+                    "Predict settlement net inconsistent"
+                );
+            }
+        }
+    }
+    ensure!(
+        record.schema_version == 1,
+        "Unsupported Predict recovery schema"
+    );
+    ensure!(
+        !record.client_order_id.is_empty()
+            && record.client_order_id.len() <= 128
+            && record
+                .client_order_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
+        "Invalid client order id"
+    );
+    ensure!(
+        record
+            .order_hash
+            .as_ref()
+            .is_none_or(|hash| hash.len() == 66
+                && hash.starts_with("0x")
+                && hash[2..].bytes().all(|c| c.is_ascii_hexdigit())),
+        "Invalid order hash"
+    );
+    Ok(())
+}
+
+fn valid_hash(hash: &str) -> bool {
+    hash.len() == 66 && hash.starts_with("0x") && hash[2..].bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> PredictStateIdentity {
+        PredictStateIdentity {
+            schema_version: 2,
+            wallet_mode: super::super::execution_config::PredictWalletMode::Eoa,
+            chain_id: 56,
+            wallet_address: "0x0000000000000000000000000000000000000001".into(),
+            maker_address: "0x0000000000000000000000000000000000000001".into(),
+            trader_id: "TRADER-001".into(),
+        }
+    }
+
+    #[test]
+    fn execution_state_directory_is_exclusive_until_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = PredictExecutionState::open(dir.path(), &identity()).unwrap();
+        assert!(PredictExecutionState::open(dir.path(), &identity()).is_err());
+        assert!(crate::state::lock(dir.path()).is_err());
+        drop(state);
+        let mut wrong_identity = identity();
+        wrong_identity.chain_id = 97;
+        assert!(PredictExecutionState::open(dir.path(), &wrong_identity).is_err());
+        assert!(PredictExecutionState::open(dir.path(), &identity()).is_ok());
+    }
+
+    #[test]
+    fn foreign_state_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("checkpoint.json"), "{}").unwrap();
+        assert!(PredictExecutionState::open(dir.path(), &identity()).is_err());
+    }
+
+    #[test]
+    fn legacy_eoa_upgrade_preserves_unknown_and_rejects_other_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut legacy = serde_json::to_value(identity()).unwrap();
+        legacy["schemaVersion"] = 1.into();
+        legacy.as_object_mut().unwrap().remove("walletMode");
+        let original = serde_json::to_vec(&legacy).unwrap();
+        let marker = dir.path().join("predict-execution.json");
+        fs::write(&marker, &original).unwrap();
+        let record = PredictRecoveryRecord {
+            schema_version: 1,
+            updated_at_ns: 10,
+            client_order_id: "unknown-1".into(),
+            order_hash: Some(format!("0x{}", "ab".repeat(32))),
+            status: RecoveryStatus::Unknown,
+            details: None,
+        };
+        let journal = dir.path().join("execution-recovery.jsonl");
+        let bytes = format!("{}\n", serde_json::to_string(&record).unwrap());
+        fs::write(&journal, &bytes).unwrap();
+        let mut state = PredictExecutionState::open(dir.path(), &identity()).unwrap();
+        assert_eq!(state.records()["unknown-1"], record);
+        assert!(state.reserve(&record).is_err());
+        assert_eq!(fs::read(&journal).unwrap(), bytes.as_bytes());
+        assert_eq!(
+            fs::read(dir.path().join("predict-execution.v1.json")).unwrap(),
+            original
+        );
+        assert_eq!(
+            serde_json::from_slice::<PredictStateIdentity>(&fs::read(&marker).unwrap()).unwrap(),
+            identity()
+        );
+        drop(state);
+        for field in [
+            "walletMode",
+            "walletAddress",
+            "makerAddress",
+            "chainId",
+            "traderId",
+        ] {
+            let mut wrong = serde_json::to_value(identity()).unwrap();
+            wrong[field] = match field {
+                "walletMode" => "predict_account".into(),
+                "chainId" => 97.into(),
+                _ => "different".into(),
+            };
+            assert!(
+                PredictExecutionState::open(dir.path(), &serde_json::from_value(wrong).unwrap())
+                    .is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_order_details_default_to_empty_net_progress() {
+        let value = serde_json::json!({
+            "intent": {"market_id":"123","instrument_id":"yes","outcome":"YES","side":"BUY","order_kind":"LIMIT","time_in_force":"GTC","quantity":1.0,"quantity_unit":"BASE","limit_price":0.4,"post_only":false,"position_effect":"OPEN_OR_INCREASE","valid_until_ns":null,"reason":"fixture"},
+            "tokenId":"123",
+            "makerAmount":"400000000000000000",
+            "takerAmount":"1000000000000000000",
+            "createdAtNs":1,
+            "orderId":"order-1",
+            "filledWei":"0",
+            "orderStatus":"ACCEPTED",
+            "pendingCancel":false
+        });
+        let details: OrderDetails = serde_json::from_value(value).unwrap();
+        assert!(details.net_filled_wei.is_empty());
+        assert!(details.applied_settlement_ids.is_empty());
+        assert!(details.fee_rate_bps.is_none());
+        assert!(details.settlements.is_empty());
+    }
+
+    #[test]
+    fn legacy_upgrade_failures_leave_identity_and_journal_untouched() {
+        for failure in ["non-eoa", "account-request", "bad-journal", "write-failure"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut requested = identity();
+            let mut legacy = serde_json::to_value(&requested).unwrap();
+            legacy["schemaVersion"] = 1.into();
+            legacy.as_object_mut().unwrap().remove("walletMode");
+            if failure == "non-eoa" {
+                legacy["makerAddress"] = "different".into();
+            }
+            if failure == "account-request" {
+                requested.wallet_mode =
+                    super::super::execution_config::PredictWalletMode::PredictAccount;
+            }
+            let marker = dir.path().join("predict-execution.json");
+            let original = serde_json::to_vec(&legacy).unwrap();
+            fs::write(&marker, &original).unwrap();
+            let journal = dir.path().join("execution-recovery.jsonl");
+            let journal_bytes = if failure == "bad-journal" {
+                b"incomplete".as_slice()
+            } else {
+                b"".as_slice()
+            };
+            fs::write(&journal, journal_bytes).unwrap();
+            if failure == "write-failure" {
+                fs::create_dir(dir.path().join("predict-execution.upgrade.json")).unwrap();
+            }
+            assert!(
+                PredictExecutionState::open(dir.path(), &requested).is_err(),
+                "{failure}"
+            );
+            assert_eq!(fs::read(&marker).unwrap(), original);
+            assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+        }
+    }
+
+    #[test]
+    fn v2_identity_cannot_implicitly_default_to_eoa() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut malformed = serde_json::to_value(identity()).unwrap();
+        malformed.as_object_mut().unwrap().remove("walletMode");
+        let bytes = serde_json::to_vec(&malformed).unwrap();
+        let marker = dir.path().join("predict-execution.json");
+        fs::write(&marker, &bytes).unwrap();
+        assert!(PredictExecutionState::open(dir.path(), &identity()).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), bytes);
+    }
+
+    #[test]
+    fn unresolved_submission_survives_restart_and_blocks_duplicate_or_new_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = PredictExecutionState::open(dir.path(), &identity()).unwrap();
+        let first = PredictRecoveryRecord {
+            schema_version: 1,
+            updated_at_ns: 10,
+            client_order_id: "order-1".into(),
+            order_hash: Some(format!("0x{}", "ab".repeat(32))),
+            status: RecoveryStatus::Unknown,
+            details: None,
+        };
+        state.reserve(&first).unwrap();
+        drop(state);
+        let mut state = PredictExecutionState::open(dir.path(), &identity()).unwrap();
+        assert_eq!(state.records()["order-1"], first);
+        assert!(state.reserve(&first).is_err());
+        let next = PredictRecoveryRecord {
+            client_order_id: "order-2".into(),
+            order_hash: Some(format!("0x{}", "cd".repeat(32))),
+            ..first.clone()
+        };
+        assert!(state.reserve(&next).is_err());
+        state
+            .append(&PredictRecoveryRecord {
+                status: RecoveryStatus::Rejected,
+                ..first
+            })
+            .unwrap();
+        state.reserve(&next).unwrap();
+        drop(state);
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("execution-recovery.jsonl"))
+            .unwrap();
+        file.write_all(b"{\"clientOrderId\":").unwrap();
+        drop(file);
+        assert!(PredictExecutionState::open(dir.path(), &identity()).is_err());
+    }
+
+    #[test]
+    fn recovery_record_contains_only_non_secret_fields() {
+        let record = PredictRecoveryRecord {
+            schema_version: 1,
+            updated_at_ns: 10,
+            client_order_id: "client-1".into(),
+            order_hash: Some(format!("0x{}", "ab".repeat(32))),
+            status: RecoveryStatus::Unknown,
+            details: None,
+        };
+        let encoded = serde_json::to_string(&record).unwrap();
+        for secret in ["private_key", "api_key", "jwt", "signature"] {
+            assert!(!encoded.to_ascii_lowercase().contains(secret));
+        }
+        assert!(encoded.contains("clientOrderId"));
+        assert!(encoded.contains("unknown"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = PredictExecutionState::open(dir.path(), &identity()).unwrap();
+        state.append(&record).unwrap();
+        let journal = fs::read_to_string(dir.path().join("execution-recovery.jsonl")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PredictRecoveryRecord>(journal.trim()).unwrap(),
+            record
+        );
+    }
+}

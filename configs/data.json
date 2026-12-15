@@ -1,0 +1,17 @@
+{
+  "dataDir": "../data/predict-observation",
+  "capture": {"enabled": true, "replayJournalEnabled": true},
+  "binance": {
+    "enabled": true,
+    "wsUrls": ["wss://stream.binance.com:9443/stream", "wss://stream.binance.com:443/stream"],
+    "restUrl": "https://api.binance.com",
+    "symbols": ["btcusdt"]
+  },
+  "predictPublic": {
+    "enabled": true,
+    "wsUrls": ["wss://ws.predict.fun/ws", "wss://ws.predict.fun/ws"],
+    "apiBaseUrl": "https://api.predict.fun/v1",
+    "apiKeyEnv": "PREDICT_API_KEY",
+    "discoveryIntervalSeconds": 10
+  }
+}

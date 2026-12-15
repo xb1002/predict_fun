@@ -1,0 +1,1227 @@
+use super::super::{
+    account::{Account, integer},
+    account_stream::{AccountStreamMessage, WalletEvent},
+    recovery::ReadRequest,
+};
+use super::*;
+use alloy_primitives::Address;
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+struct Remote {
+    rest_position: U256,
+    chain_position: U256,
+    collateral: U256,
+    open: Vec<Value>,
+    closed: BTreeMap<String, Value>,
+    reorg: bool,
+    pending: bool,
+    failed: bool,
+    external_visible: bool,
+    matches: Option<Vec<Value>>,
+    rpc_unavailable: bool,
+    absent: bool,
+}
+
+struct Harness {
+    remote: Arc<Mutex<Remote>>,
+    block_reads: Arc<AtomicUsize>,
+    writes: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn harness(session: &mut Session, submitted: Value, success: Option<&Value>) -> Harness {
+    if let Some(success) = success {
+        session
+            .apply_execution_event(&WalletEvent::parse(success.clone()).unwrap())
+            .unwrap();
+    }
+    let net = integer("1298972972972972973").unwrap();
+    let remote = Arc::new(Mutex::new(Remote {
+        rest_position: net,
+        chain_position: net,
+        collateral: integer("3749400000000000000").unwrap(),
+        open: vec![],
+        closed: BTreeMap::new(),
+        reorg: false,
+        pending: false,
+        failed: false,
+        external_visible: true,
+        matches: None,
+        rpc_unavailable: false,
+        absent: false,
+    }));
+    let blocks = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let wallet = session.wallet.trading_account();
+    let order = json!({"id":submitted["orderId"],"marketId":123,"amount":"1300000000000000000","amountFilled":"1300000000000000000","status":"FILLED",
+        "order":{"hash":submitted["orderHash"],"maker":wallet,"signer":wallet,"tokenId":"123","side":0,"makerAmount":"1250600000000000000","takerAmount":"1300000000000000000"}});
+    let matched = json!({"settlementId":submitted["settlementId"],"transactionHash":format!("0x{}","ee".repeat(32)),"priceExecuted":"962000000000000000",
+        "taker":{"hash":submitted["orderHash"],"quoteType":"Bid","amount":"1300000000000000000","fee":{"amount":"1027027027027027","type":"SHARES"}},"makers":[]});
+    let blocks_for_rpc = blocks.clone();
+    let writes_for_rpc = writes.clone();
+    let app = Router::new()
+        .route("/v1/account", get(move || async move { Json(json!({"success":true,"data":{"address":wallet}})) }))
+        .route("/v1/orders/remove", post(|State(s):State<Arc<Mutex<Remote>>>, Json(v):Json<Value>| async move {
+            let noop = s.lock().unwrap().closed.values().any(|o| o["status"] == "OPEN");
+            let mut result = json!({"success":true,"removed":[],"noop":[],"rejected":[]});
+            result[if noop { "noop" } else { "removed" }] = v["data"]["ids"].clone();
+            Json(result)
+        }))
+        .route("/v1/orders", get(|State(s):State<Arc<Mutex<Remote>>>| async move { Json(json!({"success":true,"data":s.lock().unwrap().open})) }).post(|Json(v):Json<Value>| async move {
+            (axum::http::StatusCode::CREATED,Json(json!({"success":true,"data":{"code":"OK","orderId":v["data"]["order"]["salt"],"orderHash":v["data"]["order"]["hash"]}})))
+        }))
+        .route("/v1/orders/{hash}", get(move |Path(hash):Path<String>,State(s):State<Arc<Mutex<Remote>>>| {let order=order.clone();async move {
+            let s=s.lock().unwrap();
+            let data=if s.absent {None} else {s.closed.get(&hash).cloned().or_else(|| (order["order"]["hash"].as_str()==Some(&hash)).then_some(order))};
+            if let Some(data)=data {(axum::http::StatusCode::OK,Json(json!({"success":true,"data":data})))}
+            else {(axum::http::StatusCode::NOT_FOUND,Json(json!({"success":false,"error":"not_found"})))} }}))
+        .route("/v1/positions", get(|State(s):State<Arc<Mutex<Remote>>>| async move {
+            let amount=s.lock().unwrap().rest_position;
+            let rows=if amount.is_zero(){vec![]}else{vec![json!({"id":"p","market":{"id":123},"outcome":{"onChainId":"123"},"amount":amount.to_string()})]};
+            Json(json!({"success":true,"data":rows})) }))
+        .route("/v1/markets/123", get(|| async { Json(json!({"success":true,"data":{"id":123,"tradingStatus":"OPEN","feeRateBps":200,"decimalPrecision":2,"isNegRisk":false,"isYieldBearing":false,"outcomes":[{"indexSet":1,"onChainId":"123"},{"indexSet":2,"onChainId":"456"}]}})) }))
+        .route("/v1/orders/matches", get(move |State(s):State<Arc<Mutex<Remote>>>| {let row=matched.clone();async move{
+            let s=s.lock().unwrap();let mut rows=s.matches.clone().unwrap_or_else(||vec![row]);
+            if s.external_visible {
+                for order in s.open.iter().chain(s.closed.values()).filter(|o|o["id"]=="external") {
+                    let amount=integer(order["amountFilled"].as_str().unwrap()).unwrap();
+                    let first=amount.min(integer("3000000000000000000").unwrap());
+                    for (suffix,quantity) in [("first",first),("second",amount-first)] {
+                        if quantity.is_zero(){continue;}
+                        rows.push(json!({"settlementId":format!("external-{suffix}"),"transactionHash":format!("0x{}","dd".repeat(32)),"priceExecuted":"400000000000000000",
+                            "taker":{"hash":order["order"]["hash"],"quoteType":"Bid","amount":quantity.to_string(),"fee":{"amount":"0","type":"SHARES"}},"makers":[]}));
+                    }
+                }
+            }
+            Json(json!({"success":true,"data":rows}))}}))
+        .route("/rpc",post(move |State(s):State<Arc<Mutex<Remote>>>,Json(v):Json<Value>| {
+            let blocks=blocks_for_rpc.clone();let writes=writes_for_rpc.clone();async move {
+            let s=s.lock().unwrap();
+            if s.rpc_unavailable { return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"offline"}))); }
+            let result=match v["method"].as_str().unwrap() {
+                "eth_chainId"=>json!("0x38"),"eth_blockNumber"=>json!("0x12"),
+                "eth_getBlockByNumber"=> {let n=blocks.fetch_add(1,Ordering::SeqCst);json!({"number":v["params"][0],"hash":format!("0x{}",if s.reorg&&n>0{"bb"}else{"aa"}.repeat(32))})},
+                "eth_getTransactionReceipt"=>if s.pending {Value::Null}else{json!({"transactionHash":v["params"][0],"status":if s.failed { "0x0" } else { "0x1" },"blockNumber":"0x10","blockHash":format!("0x{}","aa".repeat(32))})},
+                "eth_call"=> {
+                    let data=v["params"][0]["data"].as_str().unwrap();
+                    assert!(data.contains(&wallet.to_string().trim_start_matches("0x").to_ascii_lowercase()));
+                    let balance=if data.starts_with("0xe985e9c5") {U256::from(1)} else if data.starts_with("0xdd62ed3e") {U256::MAX} else if data.starts_with("0x00fdd58e") { assert_ne!(v["params"][1],"latest");s.chain_position }else{s.collateral};
+                    json!(format!("0x{balance:064x}"))
+                },
+                _=>{writes.fetch_add(1,Ordering::SeqCst);panic!("recovery must not broadcast")},
+            };(axum::http::StatusCode::OK, Json(json!({"jsonrpc":"2.0","id":1,"result":result})))
+        }})).with_state(remote.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    session.rest = PredictRest::mock(base.clone());
+    session.rpc = PredictRpc::mock(format!("{base}/rpc"), 56);
+    Harness {
+        remote,
+        block_reads: blocks,
+        writes,
+        task,
+    }
+}
+
+fn context() -> MarketContext {
+    serde_json::from_value(json!({"market_id":"123","symbol":"fixture","yes_instrument_id":"yes","no_instrument_id":"no","start_ns":1,"expiry_ns":i64::MAX,"strike":1.0})).unwrap()
+}
+
+#[tokio::test]
+async fn external_inventory_is_proven_persisted_and_never_changes_order_filled() {
+    let (mut session, dir, submitted, success) = tests::capture_fixture();
+    let h = harness(&mut session, submitted, Some(&success)).await;
+    let filled = session.assembly.state.records()["c-1"]
+        .details
+        .as_ref()
+        .unwrap()
+        .net_filled_wei
+        .clone();
+    let initial = session.account.positions["123"];
+    {
+        h.remote.lock().unwrap().rest_position = U256::ZERO;
+    }
+    session.refresh().await.unwrap();
+    assert_eq!(session.account.positions["123"], initial);
+    assert!(!session.account.ready);
+    for target in [
+        integer("2000000000000000000").unwrap(),
+        U256::ZERO,
+        integer("2000000000000000000").unwrap(),
+    ] {
+        {
+            let mut r = h.remote.lock().unwrap();
+            r.rest_position = target;
+            r.chain_position = target;
+        }
+        assert!(session.refresh().await.unwrap().is_empty());
+        assert_eq!(session.account.positions["123"], target);
+        assert_eq!(
+            session.ledgers["123"].snapshot(1).yes_position_qty,
+            super::super::account::units(target).unwrap()
+        );
+        assert_eq!(
+            session.assembly.state.records()["c-1"]
+                .details
+                .as_ref()
+                .unwrap()
+                .net_filled_wei,
+            filled
+        );
+        assert!(session.account.ready);
+        let mut restored = Account::default();
+        restored.restore_baseline(&session.assembly.state).unwrap();
+        assert_eq!(
+            restored.positions.get("123").copied().unwrap_or_default(),
+            target
+        );
+    }
+    let before: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("predict-account-baseline.json")).unwrap(),
+    )
+    .unwrap();
+    session.refresh().await.unwrap();
+    let after: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("predict-account-baseline.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(before["inventory_sequence"], after["inventory_sequence"]);
+    assert_eq!(after["inventory_sequence"], 3);
+    assert_eq!(h.writes.load(Ordering::SeqCst), 0);
+    {
+        h.remote.lock().unwrap().collateral = integer("4000000000000000000").unwrap();
+    }
+    session.refresh().await.unwrap();
+    assert_eq!(
+        session.account.collateral,
+        integer("4000000000000000000").unwrap()
+    );
+}
+
+#[test]
+fn external_orders_in_other_markets_reserve_cash_without_polluting_current_pending() {
+    let (mut session, _dir, _submitted, _) = tests::capture_fixture();
+    let wallet = session.wallet.trading_account();
+    let mut external = external_order(wallet, "0");
+    external["marketId"] = 999.into();
+    external["order"]["tokenId"] = "789".into();
+    external["amount"] = "1000000000000000000".into();
+    external["order"]["makerAmount"] = "400000000000000000".into();
+    external["order"]["takerAmount"] = "1000000000000000000".into();
+    let external = super::super::rest::RemoteOrder::parse(external).unwrap();
+    session
+        .account
+        .orders
+        .insert(external.hash().into(), external);
+    session
+        .account
+        .recompute_available(&session.assembly.state)
+        .unwrap();
+    let snapshot = session
+        .account
+        .snapshot(
+            &context(),
+            [U256::from(123), U256::from(456)],
+            &session.assembly.state,
+            pm_market_data::time::now_ns(),
+        )
+        .unwrap();
+    assert_eq!(snapshot.pending_yes_qty, 1.3);
+    assert_eq!(snapshot.pending_reduce_yes_qty, 0.0);
+    assert!((snapshot.free_collateral - 3.3494).abs() < 1e-10);
+}
+
+#[test]
+fn upgrading_v1_baseline_preserves_backup_and_requires_chain_verification() {
+    let (mut session, dir, submitted, _) = tests::capture_fixture();
+    session
+        .apply_execution_event(&WalletEvent::parse(submitted).unwrap())
+        .unwrap();
+    session
+        .assembly
+        .state
+        .save_account_baseline(&session.account)
+        .unwrap();
+    let path = dir.path().join("predict-account-baseline.json");
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    old.as_object_mut().unwrap().retain(|key, _| {
+        [
+            "schema_version",
+            "timestamp_ns",
+            "positions",
+            "collateral",
+            "orders",
+        ]
+        .contains(&key.as_str())
+    });
+    old["schema_version"] = 1.into();
+    let bytes = serde_json::to_vec(&old).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let mut restored = Account::default();
+    restored.restore_baseline(&session.assembly.state).unwrap();
+    assert!(!restored.baseline_verified);
+    assert!(!restored.ready);
+    session
+        .assembly
+        .state
+        .save_account_baseline(&restored)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("predict-account-baseline.v1.bak")).unwrap(),
+        bytes
+    );
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["schema_version"], 3);
+}
+
+#[tokio::test]
+async fn reorg_pending_and_failed_persistence_do_not_publish_external_inventory() {
+    let (mut session, dir, submitted, success) = tests::capture_fixture();
+    let h = harness(&mut session, submitted, Some(&success)).await;
+    let initial = session.account.positions["123"];
+    {
+        let mut r = h.remote.lock().unwrap();
+        r.rest_position = integer("2000000000000000000").unwrap();
+        r.chain_position = r.rest_position;
+        r.pending = true;
+    }
+    session.refresh().await.unwrap();
+    assert_eq!(session.account.positions["123"], initial);
+    assert!(!session.account.ready);
+    {
+        let mut r = h.remote.lock().unwrap();
+        r.pending = false;
+        r.reorg = true;
+    }
+    h.block_reads.store(0, Ordering::SeqCst);
+    session.refresh().await.unwrap();
+    assert_eq!(session.account.positions["123"], initial);
+    {
+        h.remote.lock().unwrap().reorg = false;
+    }
+    let data = ReadRequest::new(&session.account, &session.assembly.state)
+        .unwrap()
+        .read(
+            session.rest.clone(),
+            session.rpc.clone(),
+            session.wallet.trading_account(),
+        )
+        .await
+        .unwrap();
+    assert!(data.proof.is_some());
+    std::fs::create_dir(dir.path().join("predict-account-baseline.pending")).unwrap();
+    assert!(
+        session
+            .account
+            .apply_refresh(
+                data,
+                session.wallet.trading_account(),
+                &mut session.assembly.state,
+                pm_market_data::time::now_ns()
+            )
+            .is_err()
+    );
+    assert_eq!(session.account.positions["123"], initial);
+    std::fs::remove_dir(dir.path().join("predict-account-baseline.pending")).unwrap();
+    session.refresh().await.unwrap();
+    assert!(session.account.ready);
+}
+
+async fn cancel_harness(session: &mut Session, submitted: &Value, status: &str) -> Harness {
+    let h = harness(session, submitted.clone(), None).await;
+    let wallet = session.wallet.trading_account();
+    {
+        let mut r = h.remote.lock().unwrap();
+        r.rest_position = U256::ZERO;
+        r.chain_position = U256::ZERO;
+        r.collateral = session.account.collateral;
+        r.matches = Some(vec![]);
+        r.closed.insert(submitted["orderHash"].as_str().unwrap().to_ascii_lowercase(), json!({
+            "id":submitted["orderId"],"marketId":123,"amount":"1300000000000000000","amountFilled":"0","status":status,
+            "order":{"hash":submitted["orderHash"],"maker":wallet,"signer":wallet,"tokenId":"123","side":0,
+            "makerAmount":"1250600000000000000","takerAmount":"1300000000000000000"}
+        }));
+    }
+    session.cancel_policy.cancel_retry_interval_ms = 1;
+    session.start_cancel("c-1").unwrap();
+    session.wait_for_activity().await;
+    session.poll_requests().unwrap();
+    h
+}
+
+#[tokio::test]
+async fn noop_waits_for_positive_open_lookup_before_retrying() {
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    let _h = cancel_harness(&mut session, &submitted, "OPEN").await;
+    assert_eq!(
+        session.drain_commands().last().unwrap().reason,
+        "noop_pending_terminal"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    session.start_cancel("c-1").unwrap();
+    assert!(session.requests.is_empty());
+    session.refresh().await.unwrap();
+    session.start_cancel("c-1").unwrap();
+    assert_eq!(session.drain_commands()[0].attempt, Some(2));
+}
+
+#[tokio::test]
+async fn slow_cancel_verification_survives_due_retries_and_ambiguous_ws() {
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    let _h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
+    let event = WalletEvent::parse(
+        json!({"type":"orderCancelled","orderHash":submitted["orderHash"],
+        "orderId":submitted["orderId"],"timestamp":1794050000000i64}),
+    )
+    .unwrap();
+    session.account_stream = Some(AccountStream::mock(vec![AccountStreamMessage::Event(
+        event,
+    )]));
+    assert!(session.poll().await.unwrap().is_empty());
+    assert!(session.recovery_task.is_some());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    for _ in 0..72 {
+        session.start_cancel("c-1").unwrap();
+    }
+    assert_eq!(session.recovery_revision, session.revision);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !terminal(session.assembly.state.records()["c-1"].status) {
+            session.poll().await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let d = session.assembly.state.records()["c-1"]
+        .details
+        .as_ref()
+        .unwrap();
+    assert_eq!(d.order_status, pm_contracts::OrderEventStatus::Canceled);
+    assert!(!d.pending_cancel);
+    assert_eq!(d.filled_wei, "0");
+    assert_eq!(d.execution_evidence.cancel_attempts, 1);
+}
+
+#[tokio::test]
+async fn stale_background_proof_is_discarded_after_local_revision_changes() {
+    let (mut session, _dir, submitted, success) = tests::capture_fixture();
+    let h = harness(&mut session, submitted, Some(&success)).await;
+    let initial = session.account.positions["123"];
+    {
+        let mut r = h.remote.lock().unwrap();
+        r.rest_position = integer("2000000000000000000").unwrap();
+        r.chain_position = r.rest_position;
+    }
+    let data = ReadRequest::new(&session.account, &session.assembly.state)
+        .unwrap()
+        .read(
+            session.rest.clone(),
+            session.rpc.clone(),
+            session.wallet.trading_account(),
+        )
+        .await
+        .unwrap();
+    assert!(data.proof.is_some());
+    session.recovery_revision = session.revision;
+    session.recovery_task = Some(tokio::spawn(async move { Ok(data) }));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    session
+        .apply_execution_event(&WalletEvent::parse(success).unwrap())
+        .unwrap();
+    session.poll().await.unwrap();
+    assert_eq!(session.account.positions["123"], initial);
+}
+
+fn external_order(wallet: alloy_primitives::Address, filled: &str) -> Value {
+    json!({"id":"external","marketId":123,"amount":"10000000000000000000","amountFilled":filled,"status":"OPEN",
+        "order":{"hash":format!("0x{}","cd".repeat(32)),"maker":wallet,"signer":wallet,"tokenId":"123","side":0,"makerAmount":"4000000000000000000","takerAmount":"10000000000000000000"}})
+}
+
+#[tokio::test]
+async fn chain_failure_and_cancel_do_not_authorize_unverified_fill_reversal() {
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    session
+        .apply_execution_event(&WalletEvent::parse(submitted.clone()).unwrap())
+        .unwrap();
+    let quantity = session.account.positions["123"];
+    let mut signal = submitted.clone();
+    signal["type"] = "orderTransactionFailed".into();
+    signal.as_object_mut().unwrap().remove("fill");
+    session
+        .apply_execution_event(&WalletEvent::parse(signal).unwrap())
+        .unwrap();
+    let h = harness(&mut session, submitted.clone(), None).await;
+    {
+        let mut r = h.remote.lock().unwrap();
+        r.rest_position = U256::ZERO;
+        r.chain_position = U256::ZERO;
+        r.collateral = integer("5000000000000000000").unwrap();
+        r.failed = true;
+        r.closed.insert(submitted["orderHash"].as_str().unwrap().into(),json!({"id":submitted["orderId"],"marketId":123,
+            "amount":"1300000000000000000","amountFilled":"0","status":"CANCELLED","order":{"hash":submitted["orderHash"],"maker":session.wallet.trading_account(),"signer":session.wallet.trading_account(),"tokenId":"123","side":0,"makerAmount":"1250600000000000000","takerAmount":"1300000000000000000"}}));
+    }
+    for _ in 0..2 {
+        let updates = session.refresh().await.unwrap();
+        assert!(updates.iter().all(|u| u.fill_correction.is_none()));
+        assert_eq!(session.account.positions["123"], quantity);
+        assert_eq!(
+            session.account.collateral,
+            integer("5000000000000000000").unwrap()
+        );
+        assert_eq!(session.account.free_collateral, 3.7494);
+        assert!(
+            session.assembly.state.records()["c-1"]
+                .details
+                .as_ref()
+                .unwrap()
+                .needs_verification(session.assembly.state.session_id)
+        );
+        assert!(
+            !session
+                .account
+                .snapshot(
+                    &context(),
+                    [U256::from(123), U256::from(456)],
+                    &session.assembly.state,
+                    pm_market_data::time::now_ns()
+                )
+                .unwrap()
+                .opening_allowed
+        );
+    }
+    assert_eq!(
+        session.assembly.state.records()["c-1"].status,
+        super::super::execution_state::RecoveryStatus::Canceled
+    );
+}
+
+#[tokio::test]
+async fn external_orders_reserve_partial_remainders_survive_restart_and_are_not_cancelled() {
+    let (mut session, _dir, submitted, success) = tests::capture_fixture();
+    let h = harness(&mut session, submitted, Some(&success)).await;
+    let own_filled = session.assembly.state.records()["c-1"]
+        .details
+        .as_ref()
+        .unwrap()
+        .net_filled_wei
+        .clone();
+    for (filled, pending, cash) in [
+        ("3000000000000000000", 7., 0.9494),
+        ("4000000000000000000", 6., 1.3494),
+    ] {
+        {
+            h.remote.lock().unwrap().open =
+                vec![external_order(session.wallet.trading_account(), filled)];
+        }
+        session.refresh().await.unwrap();
+        let s = session
+            .account
+            .snapshot(
+                &context(),
+                [U256::from(123), U256::from(456)],
+                &session.assembly.state,
+                pm_market_data::time::now_ns(),
+            )
+            .unwrap();
+        assert_eq!(s.pending_yes_qty, pending);
+        assert!((s.free_collateral - cash).abs() < 1e-10);
+        assert!(s.opening_allowed);
+        let mut restored = Account::default();
+        restored.restore_baseline(&session.assembly.state).unwrap();
+        assert!((restored.free_collateral - cash).abs() < 1e-10);
+    }
+    assert!(session.cancel_all().await.unwrap().is_empty());
+    assert_eq!(h.writes.load(Ordering::SeqCst), 0);
+    let mut closed = h.remote.lock().unwrap().open.pop().unwrap();
+    for _ in 0..2 {
+        session.refresh().await.unwrap();
+        assert!(!session.account.ready);
+        assert!((session.account.free_collateral - 1.3494).abs() < 1e-10);
+    }
+    {
+        let mut r = h.remote.lock().unwrap();
+        closed["status"] = "CANCELLED".into();
+        r.closed
+            .insert(closed["order"]["hash"].as_str().unwrap().into(), closed);
+    }
+    session.refresh().await.unwrap();
+    assert_eq!(session.account.external_orders, 0);
+    assert!((session.account.free_collateral - 3.7494).abs() < 1e-10);
+    assert_eq!(
+        session.assembly.state.records()["c-1"]
+            .details
+            .as_ref()
+            .unwrap()
+            .net_filled_wei,
+        own_filled
+    );
+}
+
+#[tokio::test]
+async fn cancel_network_error_keeps_pending_state_and_shutdown_reports_it() {
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let calls = writes.clone();
+    let app = Router::new().route(
+        "/v1/orders/remove",
+        post(move || {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "<html>temporarily unavailable</html>",
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    session.rest = PredictRest::mock(format!("http://{}", listener.local_addr().unwrap()));
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    session.sync_orders().unwrap();
+    assert!(session.cancel("c-1").await.unwrap().is_none());
+    assert!(session.account.ready);
+    assert!(!session.retry.due());
+    assert!(
+        session.assembly.state.records()["c-1"]
+            .details
+            .as_ref()
+            .unwrap()
+            .pending_cancel
+    );
+    assert!(session.cancel("c-1").await.unwrap().is_none());
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    // 停机不能把尚未确认的撤单包装成成功。
+    assert!(session.cancel_all().await.is_err());
+    session
+        .apply_execution_event(&WalletEvent::parse(submitted).unwrap())
+        .unwrap();
+    assert!(session.account.positions["123"] > U256::ZERO);
+    task.abort();
+}
+
+#[tokio::test]
+async fn external_submitted_waits_for_match_evidence_before_releasing_recovery_protection() {
+    let (mut session, _dir, submitted, success) = tests::capture_fixture();
+    let h = harness(&mut session, submitted.clone(), Some(&success)).await;
+    let mut event = submitted;
+    event["orderHash"] = format!("0x{}", "cd".repeat(32)).into();
+    event["orderId"] = "external".into();
+    event["settlementId"] = "external-first".into();
+    session
+        .apply_execution_event(&WalletEvent::parse(event.clone()).unwrap())
+        .unwrap();
+    {
+        let mut r = h.remote.lock().unwrap();
+        r.open = vec![external_order(
+            session.wallet.trading_account(),
+            "3000000000000000000",
+        )];
+        r.external_visible = false;
+    }
+    session.refresh().await.unwrap();
+    assert!(!session.account.ready);
+    assert!(!session.account.external_signals.is_empty());
+    {
+        h.remote.lock().unwrap().external_visible = true;
+    }
+    session.refresh().await.unwrap();
+    assert!(session.account.ready);
+    assert!(session.account.external_signals.is_empty());
+    let sequence = session
+        .account
+        .last_inventory_adjustment
+        .as_ref()
+        .unwrap()
+        .sequence;
+    session
+        .apply_execution_event(&WalletEvent::parse(event).unwrap())
+        .unwrap();
+    assert_eq!(
+        session
+            .account
+            .last_inventory_adjustment
+            .as_ref()
+            .unwrap()
+            .sequence,
+        sequence
+    );
+    assert!(session.account.ready);
+}
+
+#[tokio::test]
+async fn external_event_does_not_drop_following_local_fill_and_web_cancel_preserves_late_fill() {
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    let mut external = submitted.clone();
+    external["orderHash"] = format!("0x{}", "cd".repeat(32)).into();
+    session.account_stream = Some(AccountStream::mock(vec![
+        AccountStreamMessage::Event(WalletEvent::parse(external).unwrap()),
+        AccountStreamMessage::Event(WalletEvent::parse(submitted.clone()).unwrap()),
+    ]));
+    let updates = session.poll().await.unwrap();
+    assert_eq!(updates.len(), 1);
+    assert!(session.account.positions["123"] > U256::ZERO);
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    let mut cancel = submitted.clone();
+    cancel["type"] = "orderCancelled".into();
+    cancel["reason"] = "selfTradePrevention".into();
+    let update = session
+        .apply_execution_event(&WalletEvent::parse(cancel).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.status, pm_contracts::OrderEventStatus::Canceled);
+    assert_eq!(update.filled_quantity, 0.);
+    session
+        .apply_execution_event(&WalletEvent::parse(submitted).unwrap())
+        .unwrap();
+    assert!(session.account.positions["123"] > U256::ZERO);
+}
+
+#[test]
+fn failed_external_settlement_ignores_late_submitted_after_restart_and_rejects_success() {
+    let (mut session, _dir, mut submitted, success) = tests::capture_fixture();
+    session
+        .apply_execution_event(&WalletEvent::parse(success).unwrap())
+        .unwrap();
+    submitted["orderHash"] = format!("0x{}", "cd".repeat(32)).into();
+    submitted["orderId"] = "external".into();
+    submitted["settlementId"] = "external-failed".into();
+    let mut failed = submitted.clone();
+    failed["type"] = "orderTransactionFailed".into();
+    session
+        .apply_execution_event(&WalletEvent::parse(failed.clone()).unwrap())
+        .unwrap();
+    session
+        .assembly
+        .state
+        .save_account_baseline(&session.account)
+        .unwrap();
+    let mut restored = Account::default();
+    restored.restore_baseline(&session.assembly.state).unwrap();
+    session.account = restored;
+    session.account.ready = true;
+    let before = session.account.positions.clone();
+    for event in [submitted.clone(), failed] {
+        assert!(
+            session
+                .apply_execution_event(&WalletEvent::parse(event).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(session.account.ready);
+        assert_eq!(session.account.positions, before);
+    }
+    submitted["type"] = "orderTransactionSuccess".into();
+    assert!(
+        session
+            .apply_execution_event(&WalletEvent::parse(submitted).unwrap())
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_legacy_cumulative_fill_is_protected_without_reaccounting() {
+    let (mut session, _dir, submitted, success) = tests::capture_fixture();
+    let _h = harness(&mut session, submitted, Some(&success)).await;
+    session
+        .assembly
+        .state
+        .save_account_baseline(&session.account)
+        .unwrap();
+    let mut record = session.assembly.state.records()["c-1"].clone();
+    record.details.as_mut().unwrap().settlements.clear();
+    session.assembly.state.append(&record).unwrap();
+    let before = session.account.positions.clone();
+    let cash = session.account.collateral;
+    assert!(
+        session
+            .refresh()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("explicit coverage reconciliation required")
+    );
+    assert_eq!(session.account.positions, before);
+    assert_eq!(session.account.collateral, cash);
+    assert!(session.account.last_inventory_adjustment.is_none());
+    assert_eq!(
+        session.assembly.state.records()["c-1"]
+            .details
+            .as_ref()
+            .unwrap()
+            .net_filled_wei,
+        record.details.as_ref().unwrap().net_filled_wei
+    );
+    assert!(!session.account.ready);
+}
+
+#[tokio::test]
+async fn external_recovery_rejects_foreign_account_before_publishing_inventory() {
+    let (mut session, _dir, submitted, success) = tests::capture_fixture();
+    let h = harness(&mut session, submitted.clone(), Some(&success)).await;
+    let mut event = submitted;
+    let hash = format!("0x{}", "cd".repeat(32));
+    event["orderHash"] = hash.clone().into();
+    event["orderId"] = "external".into();
+    event["settlementId"] = "external-first".into();
+    session
+        .apply_execution_event(&WalletEvent::parse(event).unwrap())
+        .unwrap();
+    let mut foreign = external_order(Address::repeat_byte(0x99), "0");
+    foreign["status"] = "CANCELLED".into();
+    h.remote.lock().unwrap().closed.insert(hash, foreign);
+    let before = session.account.positions.clone();
+    let error = session.refresh().await.unwrap_err();
+    assert!(error.to_string().contains("account mismatch"), "{error:#}");
+    assert_eq!(session.account.positions, before);
+    assert!(session.account.last_inventory_adjustment.is_none());
+    assert!(!session.account.ready);
+}
+
+#[tokio::test]
+async fn provisional_buy_can_be_sold_once_with_pending_sales_preserved() {
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    session
+        .apply_execution_event(&WalletEvent::parse(submitted.clone()).unwrap())
+        .unwrap();
+    let _h = harness(&mut session, submitted, None).await;
+    let mut intent = session.assembly.state.records()["c-1"]
+        .details
+        .as_ref()
+        .unwrap()
+        .intent
+        .clone();
+    intent.side = OrderSide::Sell;
+    intent.limit_price = Some(0.96);
+    intent.quantity = 1.;
+    let (id, _) = session.submit(&intent, &context()).await.unwrap();
+    assert_eq!(
+        session.assembly.state.records()[&id].status,
+        super::super::execution_state::RecoveryStatus::Unknown
+    );
+    intent.quantity = 0.3;
+    assert!(
+        session
+            .submit(&intent, &context())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("sell exceeds")
+    );
+    intent.quantity = 0.29;
+    session.submit(&intent, &context()).await.unwrap();
+    let view = session
+        .account
+        .snapshot(
+            &context(),
+            [U256::from(123), U256::from(456)],
+            &session.assembly.state,
+            pm_market_data::time::now_ns(),
+        )
+        .unwrap();
+    assert!((view.pending_reduce_yes_qty - 1.29).abs() < 1e-10);
+    assert!((view.yes_position_qty - 1.298972972972973).abs() < 1e-10);
+    assert_eq!(view.free_collateral, 3.7494);
+}
+
+#[tokio::test]
+async fn reconnect_and_quarantine_require_fresh_venue_evidence_and_keep_independent_market_open() {
+    let (mut session, _dir, submitted, success) = tests::capture_fixture();
+    session
+        .apply_execution_event(&WalletEvent::parse(submitted.clone()).unwrap())
+        .unwrap();
+    let quantity = session.account.positions["123"];
+    session.assembly.state.session_id += 1;
+    let replay = session
+        .apply_execution_event(&WalletEvent::parse(submitted.clone()).unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(!replay.reason.is_empty());
+    let mut incomplete_success = success.clone();
+    incomplete_success.as_object_mut().unwrap().remove("fill");
+    session
+        .apply_execution_event(&WalletEvent::parse(incomplete_success).unwrap())
+        .unwrap();
+    assert_eq!(
+        session.account.collateral,
+        integer("5000000000000000000").unwrap()
+    );
+    assert_eq!(session.account.positions["123"], quantity);
+    let h = harness(&mut session, submitted.clone(), None).await;
+    h.remote.lock().unwrap().absent = true;
+    session.refresh().await.unwrap();
+    let view = |session: &Session, market: &str| {
+        let mut c = context();
+        c.market_id = market.into();
+        session
+            .account
+            .snapshot(
+                &c,
+                [U256::from(123), U256::from(456)],
+                &session.assembly.state,
+                pm_market_data::time::now_ns(),
+            )
+            .unwrap()
+    };
+    assert!(!view(&session, "123").opening_allowed);
+    assert!(view(&session, "456").opening_allowed);
+    h.remote.lock().unwrap().absent = false;
+    session.refresh().await.unwrap();
+    let d = session.assembly.state.records()["c-1"]
+        .details
+        .as_ref()
+        .unwrap();
+    assert!(!d.needs_verification(session.assembly.state.session_id));
+    assert_eq!(
+        d.settlements.values().next().unwrap().evidence.verified,
+        Some(super::super::settlement::Phase::Confirmed)
+    );
+    assert!(view(&session, "123").opening_allowed);
+    assert_eq!(session.account.positions["123"], quantity);
+    assert_eq!(session.account.free_collateral, 3.7494);
+    assert!(
+        session
+            .apply_execution_event(&WalletEvent::parse(success).unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn rpc_outage_defers_reconciliation_only_after_a_trusted_baseline() {
+    let (mut session, _dir, submitted, success) = tests::capture_fixture();
+    let h = harness(&mut session, submitted, Some(&success)).await;
+    h.remote.lock().unwrap().rpc_unavailable = true;
+    session.account.updated_at_ns -= 121_000_000_000;
+    session.refresh().await.unwrap();
+    assert!(session.ready(pm_market_data::time::now_ns()));
+    assert_eq!(session.account.free_collateral, 3.7494);
+    session.account.baseline_verified = false;
+    let initial = ReadRequest::new(&session.account, &session.assembly.state).unwrap();
+    assert!(
+        initial
+            .read(
+                session.rest.clone(),
+                session.rpc.clone(),
+                session.wallet.trading_account()
+            )
+            .await
+            .is_err()
+    );
+    session.account.baseline_verified = true;
+    {
+        let mut remote = h.remote.lock().unwrap();
+        remote.open.push(external_order(
+            session.wallet.trading_account(),
+            "3000000000000000000",
+        ));
+        remote.rest_position += integer("3000000000000000000").unwrap();
+    }
+    session.refresh().await.unwrap();
+    assert!(!session.ready(pm_market_data::time::now_ns()));
+    assert_eq!(
+        session.account.positions["123"],
+        integer("1298972972972972973").unwrap()
+    );
+}
+
+#[tokio::test]
+async fn malformed_venue_coverage_is_quarantined_without_inventing_a_fill() {
+    for missing in [false, true] {
+        let (mut session, _dir, submitted, _) = tests::capture_fixture();
+        session
+            .apply_execution_event(&WalletEvent::parse(submitted.clone()).unwrap())
+            .unwrap();
+        let h = harness(&mut session, submitted, None).await;
+        let mut data = ReadRequest::new(&session.account, &session.assembly.state)
+            .unwrap()
+            .read(
+                session.rest.clone(),
+                session.rpc.clone(),
+                session.wallet.trading_account(),
+            )
+            .await
+            .unwrap();
+        if missing {
+            data.matches.clear();
+        } else {
+            let mut conflicting = data.matches[0].clone();
+            conflicting["taker"]["fee"]["amount"] = "1".into();
+            data.matches.push(conflicting);
+        }
+        h.remote.lock().unwrap().matches = Some(data.matches.clone());
+        session
+            .account
+            .apply_refresh(
+                data,
+                session.wallet.trading_account(),
+                &mut session.assembly.state,
+                pm_market_data::time::now_ns(),
+            )
+            .unwrap();
+        let journal = _dir.path().join("execution-recovery.jsonl");
+        let bytes = std::fs::read(&journal).unwrap();
+        session.refresh().await.unwrap();
+        assert_eq!(std::fs::read(journal).unwrap(), bytes);
+        assert!(
+            session.assembly.state.records()["c-1"]
+                .details
+                .as_ref()
+                .unwrap()
+                .needs_verification(session.assembly.state.session_id)
+        );
+        assert_eq!(
+            session.account.collateral,
+            integer("5000000000000000000").unwrap()
+        );
+        assert_eq!(
+            session.account.positions["123"],
+            integer("1298972972972972973").unwrap()
+        );
+        assert_eq!(h.writes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn first_venue_verification_can_correct_stream_facts_but_second_conflict_is_fatal() {
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    session
+        .apply_execution_event(&WalletEvent::parse(submitted.clone()).unwrap())
+        .unwrap();
+    let h = harness(&mut session, submitted, None).await;
+    let mut data = ReadRequest::new(&session.account, &session.assembly.state)
+        .unwrap()
+        .read(
+            session.rest.clone(),
+            session.rpc.clone(),
+            session.wallet.trading_account(),
+        )
+        .await
+        .unwrap();
+    data.matches[0]["priceExecuted"] = "960000000000000000".into();
+    data.collateral = integer("3752000000000000000").unwrap();
+    session
+        .account
+        .apply_refresh(
+            data,
+            session.wallet.trading_account(),
+            &mut session.assembly.state,
+            pm_market_data::time::now_ns(),
+        )
+        .unwrap();
+    assert_eq!(
+        session.account.collateral,
+        integer("3752000000000000000").unwrap()
+    );
+    // 强制一次定向核实，使已有权威结果与不同价格的新权威结果相遇。
+    let mut record = session.assembly.state.records()["c-1"].clone();
+    record.details.as_mut().unwrap().verification_required = Some("verify again".into());
+    session.assembly.state.append(&record).unwrap();
+    assert!(
+        session
+            .refresh()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting venue")
+    );
+    assert_eq!(
+        session.account.collateral,
+        integer("3752000000000000000").unwrap()
+    );
+    assert!(session.account.projection_invalid || !session.account.ready);
+    assert_eq!(h.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn provisional_buy_sell_quarantine_and_venue_confirmation_survive_process_restart() {
+    let mut reference = None;
+    for restart in [false, true] {
+        let (mut session, dir, submitted, success) = tests::capture_fixture();
+        session
+            .apply_execution_event(&WalletEvent::parse(submitted.clone()).unwrap())
+            .unwrap();
+        let h = harness(&mut session, submitted.clone(), None).await;
+        let mut intent = session.assembly.state.records()["c-1"]
+            .details
+            .as_ref()
+            .unwrap()
+            .intent
+            .clone();
+        intent.side = OrderSide::Sell;
+        intent.quantity = 1.;
+        intent.limit_price = Some(0.96);
+        let (sale_id, _) = session.submit(&intent, &context()).await.unwrap();
+        let sale = session.assembly.state.records()[&sale_id].clone();
+        let d = sale.details.as_ref().unwrap();
+        let mut sale_event = submitted.clone();
+        sale_event["orderHash"] = sale.order_hash.clone().unwrap().into();
+        sale_event["orderId"] = d.order_id.clone().unwrap().into();
+        sale_event["settlementId"] = "sale-settlement".into();
+        sale_event["details"]["quoteType"] = "ASK".into();
+        sale_event["isMaker"] = true.into();
+        sale_event["fill"] = json!({"executedSizeWei":"1000000000000000000","executedPriceWei":"960000000000000000","executedValueWei":"960000000000000000"});
+        session
+            .apply_execution_event(&WalletEvent::parse(sale_event.clone()).unwrap())
+            .unwrap();
+        assert_eq!(session.account.free_collateral, 3.7494);
+        let mut failed = submitted.clone();
+        failed["type"] = "orderTransactionFailed".into();
+        failed.as_object_mut().unwrap().remove("fill");
+        session
+            .apply_execution_event(&WalletEvent::parse(failed).unwrap())
+            .unwrap();
+        session
+            .apply_execution_event(&WalletEvent::parse(success).unwrap())
+            .unwrap();
+        assert_eq!(session.account.free_collateral, 3.7494);
+        let mut data = ReadRequest::new(&session.account, &session.assembly.state)
+            .unwrap()
+            .read(
+                session.rest.clone(),
+                session.rpc.clone(),
+                session.wallet.trading_account(),
+            )
+            .await
+            .unwrap();
+        data.matches.push(json!({"settlementId":"sale-settlement","transactionHash":format!("0x{}","fe".repeat(32)),"priceExecuted":"960000000000000000",
+            "taker":{"hash":format!("0x{}","ff".repeat(32)),"quoteType":"Bid","amount":"1000000000000000000","fee":{"amount":"0","type":"SHARES"}},
+            "makers":[{"hash":sale.order_hash,"quoteType":"Ask","amount":"1000000000000000000","fee":{"amount":"0","type":"COLLATERAL"}}]}));
+        data.remote.insert(sale.order_hash.clone().unwrap(),Some(serde_json::from_value(json!({"id":d.order_id,"marketId":123,"amount":d.maker_amount,"amountFilled":d.maker_amount,"status":"FILLED",
+            "order":{"hash":sale.order_hash,"maker":session.wallet.trading_account(),"signer":session.wallet.trading_account(),"tokenId":"123","side":1,"makerAmount":d.maker_amount,"takerAmount":d.taker_amount}})).unwrap()));
+        data.positions
+            .insert("123".into(), integer("298972972972972973").unwrap());
+        data.collateral = integer("4709400000000000000").unwrap();
+        if restart {
+            let identity = serde_json::from_slice(
+                &std::fs::read(dir.path().join("predict-execution.json")).unwrap(),
+            )
+            .unwrap();
+            let (placeholder, placeholder_dir, _, _) = tests::capture_fixture();
+            drop(std::mem::replace(
+                &mut session.assembly.state,
+                placeholder.assembly.state,
+            ));
+            session.assembly.state =
+                super::super::execution_state::PredictExecutionState::open(dir.path(), &identity)
+                    .unwrap();
+            drop(placeholder_dir);
+            session.account = Account::default();
+            session
+                .account
+                .restore_baseline(&session.assembly.state)
+                .unwrap();
+            assert_eq!(
+                session.account.positions["123"],
+                integer("298972972972972973").unwrap()
+            );
+            assert_eq!(session.account.free_collateral, 3.7494);
+            session.sync_orders().unwrap();
+        }
+        let updates = session
+            .account
+            .apply_refresh(
+                data,
+                session.wallet.trading_account(),
+                &mut session.assembly.state,
+                pm_market_data::time::now_ns(),
+            )
+            .unwrap();
+        session.finish_refresh(updates).unwrap();
+        assert!(session.assembly.state.records().values().all(|r| {
+            !r.details
+                .as_ref()
+                .unwrap()
+                .needs_verification(session.assembly.state.session_id)
+        }));
+        let result = (
+            session.account.positions.clone(),
+            session.account.collateral,
+            session.account.free_collateral,
+        );
+        assert_eq!(result.1, integer("4709400000000000000").unwrap());
+        assert_eq!(result.2, 4.7094);
+        if let Some(expected) = &reference {
+            assert_eq!(&result, expected);
+        } else {
+            reference = Some(result);
+        }
+        session
+            .assembly
+            .state
+            .save_account_baseline(&session.account)
+            .unwrap();
+        let mut restored = Account::default();
+        restored.restore_baseline(&session.assembly.state).unwrap();
+        assert_eq!(restored.positions, session.account.positions);
+        assert_eq!(restored.collateral, session.account.collateral);
+        assert_eq!(h.writes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn first_fill_from_prior_session_waits_for_rest_and_retains_its_original_time() {
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    session.assembly.state.session_id += 1;
+    session
+        .apply_execution_event(&WalletEvent::parse(submitted.clone()).unwrap())
+        .unwrap();
+    assert!(session.account.positions.is_empty());
+    let d = session.assembly.state.records()["c-1"]
+        .details
+        .as_ref()
+        .unwrap();
+    let entry = d.settlements.values().next().unwrap();
+    assert_eq!(entry.net, U256::ZERO);
+    assert_eq!(entry.economic_at_ns, Some(1_793_509_392_765_000_000));
+    let _h = harness(&mut session, submitted.clone(), None).await;
+    session.refresh().await.unwrap();
+    assert_eq!(
+        session.account.positions["123"],
+        integer("1298972972972972973").unwrap()
+    );
+    assert_eq!(
+        session.account.collateral,
+        integer("3749400000000000000").unwrap()
+    );
+    assert!(
+        !session.assembly.state.records()["c-1"]
+            .details
+            .as_ref()
+            .unwrap()
+            .needs_verification(session.assembly.state.session_id)
+    );
+    // 非法迟到消息只能要求重新核实，不能抹掉已有权威来源或再次入账。
+    let mut invalid = submitted;
+    invalid.as_object_mut().unwrap().remove("isMaker");
+    session
+        .apply_execution_event(&WalletEvent::parse(invalid).unwrap())
+        .unwrap();
+    session.refresh().await.unwrap();
+    assert_eq!(
+        session.account.positions["123"],
+        integer("1298972972972972973").unwrap()
+    );
+    assert!(
+        !session.assembly.state.records()["c-1"]
+            .details
+            .as_ref()
+            .unwrap()
+            .needs_verification(session.assembly.state.session_id)
+    );
+}

@@ -1,0 +1,1 @@
+{"type":"orderTransactionSuccess","settlementId":"settlement-1","orderId":"order-1","details":{"quoteType":"BID","quantity":"10","quantityFilled":"10"},"fill":{"executedSizeWei":"10","executedPriceWei":"0.5"},"fee":{"amountWei":"1","type":"SHARES"}}

@@ -1,0 +1,43 @@
+[package]
+name = "pm-runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version = "1.100.1"
+
+[features]
+perf-hotpath = ["dep:hotpath", "hotpath/hotpath"]
+
+[dependencies]
+hotpath = { workspace = true, optional = true }
+pm-pricing = { path = "../pm-pricing" }
+pm-control = { path = "../pm-control" }
+pm-live-evaluation = { path = "../pm-live-evaluation" }
+axum = { version = "0.8", features = ["ws"] }
+pm-contracts = { path = "../pm-contracts", features = ["predict-fee-integer"] }
+pm-models = { path = "../pm-models" }
+pm-strategies = { path = "../pm-strategies" }
+pm-market-data = { path = "../pm-market-data" }
+pm-factors = { path = "../pm-factors" }
+pm-archive = { path = "../pm-archive" }
+pm-nautilus = { path = "../pm-nautilus" }
+nautilus-core = "=0.70.0"
+nautilus-model = { version = "=0.70.0", features = ["high-precision"] }
+anyhow = "1"
+alloy-primitives = { version = "=1.7.3", default-features = false, features = ["std", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "sync", "signal"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+chrono = "0.4"
+sysinfo = { version = "=0.39.6", default-features = false, features = ["system", "disk"] }
+
+[dev-dependencies]
+tempfile = "3"
+futures-util = "0.3"

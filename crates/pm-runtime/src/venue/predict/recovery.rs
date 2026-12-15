@@ -1,0 +1,406 @@
+use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+pub(crate) struct Retryable {
+    pub retry_after: Option<Duration>,
+}
+impl std::fmt::Display for Retryable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Predict service temporarily unavailable")
+    }
+}
+impl std::error::Error for Retryable {}
+
+pub(crate) fn transport(error: reqwest::Error) -> anyhow::Error {
+    if error.is_timeout() || error.is_connect() || error.is_body() || error.is_request() {
+        Retryable { retry_after: None }.into()
+    } else {
+        anyhow::anyhow!("Predict HTTP protocol failed")
+    }
+}
+
+pub(crate) fn response(error: reqwest::Error) -> anyhow::Error {
+    if error.is_timeout() || error.is_body() {
+        transport(error)
+    } else {
+        anyhow::anyhow!("Predict HTTP response schema invalid")
+    }
+}
+
+pub(crate) fn check_status(response: &reqwest::Response) -> anyhow::Result<()> {
+    let code = response.status().as_u16();
+    if code == 429 || matches!(code, 500 | 502 | 503 | 504) {
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                v.parse::<u64>().ok().or_else(|| {
+                    chrono::DateTime::parse_from_rfc2822(v).ok().map(|date| {
+                        date.timestamp()
+                            .saturating_sub(chrono::Utc::now().timestamp())
+                            .max(0) as u64
+                    })
+                })
+            })
+            .map(Duration::from_secs)
+            .filter(|delay| Instant::now().checked_add(*delay).is_some());
+        return Err(Retryable { retry_after }.into());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct Backoff {
+    failures: u32,
+    next: Option<Instant>,
+}
+impl Backoff {
+    pub fn due(&self) -> bool {
+        self.next.is_none_or(|next| Instant::now() >= next)
+    }
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+    pub fn fail(&mut self, error: &Retryable) {
+        let delay = Duration::from_secs((2u64 << self.failures.min(4)).min(30))
+            .max(error.retry_after.unwrap_or_default());
+        self.next = Instant::now().checked_add(delay);
+        self.failures = self.failures.saturating_add(1);
+    }
+}
+
+use super::{
+    account::{Account, integer, parse_positions, terminal},
+    execution_state::{ChainRecord, PredictExecutionState, TransactionStatus},
+    rest::{Lookup, PredictRest, RemoteOrder},
+    rpc::PredictRpc,
+};
+use alloy_primitives::{Address, U256};
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub(crate) struct ReadRequest {
+    after_ms: Option<i64>,
+    baseline_collateral: Option<U256>,
+    hashes: HashSet<String>,
+    known: HashSet<String>,
+    transactions: Vec<ChainRecord>,
+    inventory: super::inventory::InventoryRequest,
+    observed: BTreeMap<String, RemoteOrder>,
+}
+pub(crate) struct ReadSnapshot {
+    pub open: Vec<RemoteOrder>,
+    pub positions: HashMap<String, U256>,
+    pub matches: Vec<Value>,
+    pub remote: BTreeMap<String, Option<RemoteOrder>>,
+    pub approvals: Vec<ChainRecord>,
+    pub collateral: U256,
+    pub pending: bool,
+    pub proof: Option<super::inventory::InventoryProof>,
+    pub failed: Vec<(String, String)>,
+    pub external_gross: BTreeMap<String, U256>,
+    pub external_unverified: bool,
+}
+impl ReadRequest {
+    pub fn new(account: &Account, state: &PredictExecutionState) -> Result<Self> {
+        let mut hashes = HashSet::new();
+        let mut known = HashSet::new();
+        for r in state.records().values() {
+            let Some(hash) = &r.order_hash else { continue };
+            known.insert(hash.to_ascii_lowercase());
+            let needs = r.details.as_ref().is_some_and(|d| {
+                (integer(&d.filled_wei).is_ok_and(|v| v > U256::ZERO)
+                    && d.applied_settlement_ids.is_empty())
+                    || d.settlements
+                        .values()
+                        .any(|e| e.phase == super::settlement::Phase::Provisional)
+                    || d.needs_verification(state.session_id)
+            });
+            if account.updated_at_ns == 0
+                || account.stream_fill_recovery_required
+                || !terminal(r.status)
+                || needs
+            {
+                hashes.insert(hash.to_ascii_lowercase());
+            }
+        }
+        known.extend(
+            state
+                .retired
+                .values()
+                .map(|r| r.order_hash.to_ascii_lowercase()),
+        );
+        let observed: BTreeMap<_, _> = account
+            .orders
+            .iter()
+            .filter(|(hash, _)| !known.contains(*hash))
+            .map(|(hash, order)| (hash.clone(), order.clone()))
+            .collect();
+        hashes.extend(observed.keys().cloned());
+        hashes.extend(account.external_signals.keys().cloned());
+        Ok(Self {
+            after_ms: account.matches_after_ms(state),
+            baseline_collateral: account.baseline_verified.then_some(account.collateral),
+            hashes,
+            known,
+            transactions: state
+                .transactions()
+                .values()
+                .filter(|r| {
+                    matches!(
+                        r.status,
+                        TransactionStatus::Unknown | TransactionStatus::Submitted
+                    )
+                })
+                .cloned()
+                .collect(),
+            inventory: super::inventory::InventoryRequest::new(account, state)?,
+            observed,
+        })
+    }
+
+    pub async fn read(
+        mut self,
+        rest: PredictRest,
+        rpc: PredictRpc,
+        wallet: Address,
+    ) -> Result<ReadSnapshot> {
+        ensure!(
+            rest.account_address()
+                .await?
+                .eq_ignore_ascii_case(&wallet.to_string()),
+            "Predict authenticated account mismatch"
+        );
+        let mut open = rest.open_orders().await?;
+        let raw_positions = rest.positions().await?;
+        let positions = parse_positions(&raw_positions)?;
+        let matches = rest
+            .matches(&wallet.to_checksum(None), self.after_ms)
+            .await?;
+        let mut pending = false;
+        for row in &matches {
+            for party in row["makers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(std::iter::once(&row["taker"]))
+            {
+                if let Some(hash) = party["hash"].as_str() {
+                    let hash = hash.to_ascii_lowercase();
+                    if self.known.contains(&hash) {
+                        self.hashes.insert(hash);
+                    }
+                }
+            }
+        }
+        // matches 本身是交易所已结算证据；回执不裁定逐笔经济终态。
+        let failed = Vec::new();
+        let mut remote = BTreeMap::new();
+        for hash in self.hashes {
+            let found =
+                if let Some(order) = open.iter().find(|o| o.hash().eq_ignore_ascii_case(&hash)) {
+                    Some(order.clone())
+                } else {
+                    match rest.order(&hash).await? {
+                        Lookup::Found(order) => {
+                            if self.known.contains(&hash) && order.status == "OPEN" {
+                                open.push(order.clone());
+                            }
+                            Some(order)
+                        }
+                        Lookup::Absent => None,
+                    }
+                };
+            remote.insert(hash, found);
+        }
+        for order in open
+            .iter()
+            .chain(remote.values().filter_map(Option::as_ref))
+        {
+            ensure!(
+                order.maker().eq_ignore_ascii_case(&wallet.to_string()),
+                "Predict recovered order account mismatch"
+            );
+        }
+        for (hash, old) in self.observed {
+            if let Some(order) = remote.get(&hash).and_then(Option::as_ref) {
+                ensure!(
+                    order.id == old.id
+                        && order.maker() == old.maker()
+                        && order.signer() == old.signer()
+                        && order.token_id() == old.token_id()
+                        && order.side() == old.side()
+                        && order.market_id == old.market_id
+                        && order.amount == old.amount
+                        && order.maker_amount() == old.maker_amount()
+                        && order.taker_amount() == old.taker_amount(),
+                    "Predict observed external order identity changed"
+                );
+            }
+            if open.iter().any(|o| o.hash().eq_ignore_ascii_case(&hash)) {
+                continue;
+            }
+            match remote.get(&hash).and_then(Option::as_ref) {
+                Some(order) if order.status == "OPEN" => open.push(order.clone()),
+                Some(_) => {}
+                None => {
+                    open.push(old);
+                    pending = true;
+                }
+            }
+        }
+        for hash in self.inventory.signal_hashes() {
+            if remote.get(hash).is_none_or(Option::is_none) {
+                pending = true;
+            }
+        }
+        let mut external_gross = BTreeMap::new();
+        for order in open
+            .iter()
+            .chain(remote.values().filter_map(Option::as_ref))
+        {
+            let hash = order.hash().to_ascii_lowercase();
+            if !self.known.contains(&hash) {
+                external_gross.insert(hash, integer(&order.amount_filled)?);
+            }
+        }
+        let external_unverified = self.inventory.needs_external_proof(&external_gross);
+        let mut approvals = Vec::new();
+        for mut record in self.transactions {
+            record.status = rpc.transaction_status(&record.hash).await?;
+            approvals.push(record);
+        }
+        let collateral = match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rpc.collateral_balance(wallet),
+        )
+        .await
+        {
+            Ok(Ok(balance)) => balance,
+            Ok(Err(error)) if error.downcast_ref::<Retryable>().is_none() => return Err(error),
+            _ => {
+                let balance = self
+                    .baseline_collateral
+                    .context("Predict initial collateral baseline unavailable")?;
+                tracing::warn!(target: "predict_execution", rpc_pending = true, "collateral reconciliation deferred");
+                balance
+            }
+        };
+        let mut snapshot = ReadSnapshot {
+            open,
+            positions,
+            matches,
+            remote,
+            approvals,
+            collateral,
+            pending,
+            proof: None,
+            failed,
+            external_gross,
+            external_unverified,
+        };
+        let proof = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.inventory
+                .read(&snapshot, &raw_positions, &rest, &rpc, wallet),
+        )
+        .await;
+        snapshot.proof = match proof {
+            Ok(Ok(proof)) => proof,
+            Ok(Err(ref error))
+                if self.baseline_collateral.is_some()
+                    && error.downcast_ref::<Retryable>().is_some() =>
+            {
+                tracing::warn!(target: "predict_execution", rpc_pending = true, "inventory reconciliation deferred");
+                None
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) if self.baseline_collateral.is_some() => {
+                tracing::warn!(target: "predict_execution", rpc_pending = true, "inventory reconciliation timed out");
+                None
+            }
+            Err(_) => return Err(Retryable { retry_after: None }.into()),
+        };
+        if snapshot.external_unverified && snapshot.proof.is_none() {
+            snapshot.pending = true;
+        }
+        Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn backoff_caps_and_honors_retry_after() {
+        let mut b = Backoff::default();
+        for _ in 0..20 {
+            b.fail(&Retryable { retry_after: None });
+        }
+        assert!(b.next.unwrap().duration_since(Instant::now()) <= Duration::from_secs(30));
+        b.fail(&Retryable {
+            retry_after: Some(Duration::from_secs(90)),
+        });
+        assert!(b.next.unwrap().duration_since(Instant::now()) > Duration::from_secs(89));
+        assert!(!b.due());
+        b.reset();
+        assert!(b.due());
+    }
+
+    #[tokio::test]
+    async fn interrupted_response_headers_are_retryable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rest = PredictRest::mock(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let mut used = 0;
+            while !request[..used].windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut request[used..]).await.unwrap();
+                assert!(n > 0, "incomplete HTTP request headers");
+                used += n;
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let error = rest.account_address().await.unwrap_err();
+        server.await.unwrap();
+        assert!(error.downcast_ref::<Retryable>().is_some(), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn html_error_status_is_retryable_but_success_schema_is_fatal() {
+        use axum::{Router, http::StatusCode, routing::get};
+        for code in [429, 503, 200] {
+            let app = Router::new().route(
+                "/v1/account",
+                get(move || async move {
+                    (
+                        StatusCode::from_u16(code).unwrap(),
+                        [("Retry-After", "75")],
+                        "<html>unavailable</html>",
+                    )
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let rest = PredictRest::mock(format!("http://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = rest.account_address().await.unwrap_err();
+            if code == 200 {
+                assert!(error.downcast_ref::<Retryable>().is_none());
+            } else {
+                assert_eq!(
+                    error.downcast_ref::<Retryable>().unwrap().retry_after,
+                    Some(Duration::from_secs(75))
+                );
+            }
+            server.abort();
+        }
+    }
+}

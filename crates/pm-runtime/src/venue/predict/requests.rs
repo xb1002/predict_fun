@@ -1,0 +1,841 @@
+use super::*;
+use pm_contracts::{ExecutionCommandUpdate, OrderEventStatus, Validate};
+use pm_nautilus::venue::predict::orders::{MarketBook, PreparedOrder};
+use std::sync::Arc;
+
+const MAX_REQUESTS: usize = 32;
+
+pub(super) enum CancelGate {
+    InFlight,
+    Verifying(Instant),
+    RetryAt(Instant),
+}
+
+fn retry_at(interval_ms: u64, attempt: u64) -> Instant {
+    let delay = interval_ms.saturating_mul(1 << attempt.saturating_sub(1).min(6));
+    Instant::now() + Duration::from_millis(delay.min(interval_ms.max(5_000)))
+}
+
+#[cfg(test)]
+#[path = "requests_tests.rs"]
+mod tests;
+
+pub(super) struct Prepared {
+    instrument: Option<Arc<PredictMarket>>,
+    metadata: ExecutionMarket,
+    order: PreparedOrder,
+    steps: Vec<chain::Approval>,
+    capacities: Vec<(chain::Approval, U256)>,
+    book: Option<MarketBook>,
+    input_received: Option<u64>,
+}
+
+pub(super) enum Response {
+    AuthMessage(Result<String>),
+    Authenticated(Result<PredictRest>),
+    Prepared {
+        id: String,
+        intent: TradeIntent,
+        context: MarketContext,
+        result: Result<Prepared>,
+    },
+    Submitted {
+        identity: OrderIdentity,
+        result: Result<super::super::rest::Submission>,
+    },
+    Cancelled {
+        command: ExecutionCommandUpdate,
+        result: Result<super::super::rest::Removal>,
+    },
+    Market {
+        instrument: Arc<PredictMarket>,
+        result: Result<ExecutionMarket>,
+    },
+    ApprovalReady {
+        id: String,
+        intent: TradeIntent,
+        step: chain::Approval,
+        required: U256,
+        result: Result<(u64, u128, u64)>,
+    },
+    ApprovalSent {
+        id: String,
+        intent: TradeIntent,
+        record: super::super::execution_state::ChainRecord,
+        result: Result<super::super::execution_state::TransactionStatus>,
+    },
+}
+
+impl Session {
+    pub(super) fn start_reauthentication(&mut self) {
+        if self.reauth_attempted || self.requests.len() >= MAX_REQUESTS {
+            return;
+        }
+        self.reauth_attempted = true;
+        self.account.freeze();
+        let rest = self.rest.clone();
+        self.requests
+            .spawn(async move { Response::AuthMessage(rest.auth_message().await) });
+    }
+
+    fn chain_id(&self) -> u64 {
+        self.rpc.chain_id()
+    }
+
+    fn deny(&mut self, id: &str, intent: &TradeIntent, reason: &str) -> Result<OrderUpdate> {
+        let now = pm_market_data::time::now_ns();
+        let update = OrderUpdate {
+            market_id: intent.market_id.clone(),
+            instrument_id: intent.instrument_id.clone(),
+            client_order_id: id.into(),
+            status: OrderEventStatus::Denied,
+            ts_event_ns: now,
+            ts_init_ns: now,
+            filled_quantity: 0.,
+            fill_correction: None,
+            average_fill_price: None,
+            reason: reason.into(),
+        };
+        self.assembly
+            .state
+            .append(&super::super::execution_state::PredictRecoveryRecord {
+                schema_version: 1,
+                updated_at_ns: now,
+                client_order_id: id.into(),
+                order_hash: None,
+                status: super::super::execution_state::RecoveryStatus::Rejected,
+                details: Some(super::super::execution_state::OrderDetails {
+                    execution_evidence: Default::default(),
+                    submitted_session: self.assembly.state.session_id,
+                    approval_scope: vec![],
+                    verification_required: None,
+                    intent: intent.clone(),
+                    token_id: "0".into(),
+                    maker_amount: "0".into(),
+                    taker_amount: "0".into(),
+                    created_at_ns: now,
+                    order_id: None,
+                    filled_wei: "0".into(),
+                    net_filled_wei: "0".into(),
+                    applied_settlement_ids: vec![],
+                    fee_rate_bps: None,
+                    settlements: Default::default(),
+                    order_status: OrderEventStatus::Denied,
+                    pending_cancel: false,
+                    rejection_reason: Some(reason.into()),
+                }),
+            })?;
+        Ok(update)
+    }
+
+    /// 返回本地 ticket；业务 ACK 与 HTTP 结果由 poll 消费。
+    pub fn start_submit(
+        &mut self,
+        intent: &TradeIntent,
+        context: &MarketContext,
+    ) -> Result<(String, Option<OrderUpdate>)> {
+        intent.validate()?;
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .context("Predict client sequence overflow")?;
+        let id = format!("predict-{}-{}", self.chain_id(), self.sequence);
+        telemetry::diagnostic("predict_submit", &id, "enter");
+        let capability = pm_contracts::order_capability(
+            pm_contracts::auxiliary::Venue::Predict,
+            intent.order_kind,
+            intent.time_in_force,
+            intent.post_only,
+        );
+        let reason = if capability == pm_contracts::OrderCapability::NotImplemented {
+            Some("not_implemented")
+        } else if capability != pm_contracts::OrderCapability::Implemented {
+            Some("unsupported_combination")
+        } else if self.closing {
+            Some("session_closing")
+        } else if self.preparing.contains(&intent.market_id) {
+            Some("market_refresh_pending")
+        } else if self.instruments.get(&intent.market_id).is_some_and(|m| {
+            m.yes_id != context.yes_instrument_id
+                || m.no_id != context.no_instrument_id
+                || m.expiry_ns != context.expiry_ns
+        }) {
+            Some("instrument_changed")
+        } else if self.requests.len() >= MAX_REQUESTS {
+            Some("request_queue_full")
+        } else if !self.ready(pm_market_data::time::now_ns()) {
+            Some("account_not_ready")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Ok((id.clone(), Some(self.deny(&id, intent, reason)?)));
+        }
+        let chain_id = self.chain_id();
+        let slippage_bps = self.config.slippage_bps;
+        let instrument = self.instruments.get(&intent.market_id).cloned();
+        let cached = self.markets.get(&intent.market_id).cloned();
+        let permissions = self.wallet.permission_snapshot(&self.assembly.state)?;
+        let (rest, rpc, account) = (
+            self.rest.clone(),
+            self.rpc.clone(),
+            self.wallet.trading_account(),
+        );
+        let (intent, context, response_id) = (intent.clone(), context.clone(), id.clone());
+        let sequence = self.sequence;
+        let input_received = super::super::rest::input_received();
+        telemetry::diagnostic("predict_submit", &id, "validated");
+        self.requests.spawn(async move {
+            telemetry::diagnostic("predict_submit", &response_id, "prepare_start");
+            let result = async {
+                let market_id = intent.market_id.parse::<u64>()?;
+                let metadata = match cached.filter(|m| {
+                    m.matches_instruments(
+                        &context.yes_instrument_id,
+                        &context.no_instrument_id,
+                        context.expiry_ns,
+                    ) && m
+                        .validate(&intent.market_id, chain_id, pm_market_data::time::now_ns())
+                        .is_ok()
+                }) {
+                    Some(m) => m,
+                    None => {
+                        telemetry::diagnostic("predict_submit", &response_id, "market_start");
+                        let data = rest.market(market_id).await?;
+                        telemetry::diagnostic("predict_submit", &response_id, "market_received");
+                        ExecutionMarket::from_response(
+                            &data,
+                            market_id,
+                            chain_id,
+                            [
+                                context.yes_instrument_id.clone(),
+                                context.no_instrument_id.clone(),
+                            ],
+                            pm_market_data::time::now_ns(),
+                            context.expiry_ns,
+                        )?
+                    }
+                };
+                telemetry::diagnostic("predict_submit", &response_id, "metadata_ready");
+                let book: Option<MarketBook> = if intent.order_kind == OrderKind::Market {
+                    telemetry::diagnostic("predict_submit", &response_id, "book_start");
+                    Some(rest.book(market_id, chain_id, intent.outcome).await?)
+                } else {
+                    None
+                };
+                telemetry::diagnostic("predict_submit", &response_id, "book_ready");
+                let order = metadata.build_order(
+                    &intent,
+                    account,
+                    U256::from(sequence),
+                    U256::ZERO,
+                    pm_market_data::time::now_ns(),
+                    book.as_ref(),
+                    slippage_bps,
+                )?;
+                let (neg, yield_bearing) = metadata.flags();
+                let steps = chain::approvals(chain_id, neg, yield_bearing, intent.side)?;
+                let mut capacities = Vec::new();
+                telemetry::diagnostic("predict_submit", &response_id, "approvals_start");
+                for step in &steps {
+                    if !permissions
+                        .iter()
+                        .any(|(s, cap)| s == step && *cap >= order.order.makerAmount)
+                    {
+                        capacities
+                            .push((step.clone(), rpc.approval_capacity(step, account).await?));
+                    }
+                }
+                telemetry::diagnostic("predict_submit", &response_id, "approvals_received");
+                Ok(Prepared {
+                    instrument,
+                    metadata,
+                    order,
+                    steps,
+                    capacities,
+                    book,
+                    input_received,
+                })
+            }
+            .await;
+            telemetry::diagnostic("predict_submit", &response_id, "preparation_done");
+            Response::Prepared {
+                id: response_id,
+                intent,
+                context,
+                result,
+            }
+        });
+        telemetry::diagnostic("predict_submit", &id, "return");
+        Ok((id, None))
+    }
+
+    fn dispatch_prepared(
+        &mut self,
+        id: &str,
+        intent: &TradeIntent,
+        context: &MarketContext,
+        mut p: Prepared,
+    ) -> Result<Option<OrderUpdate>> {
+        let now = pm_market_data::time::now_ns();
+        telemetry::diagnostic("predict_submit", id, "owner_start");
+        let current = match (self.instruments.get(&intent.market_id), &p.instrument) {
+            (Some(latest), Some(prepared)) => Arc::ptr_eq(latest, prepared),
+            (None, None) => true,
+            _ => false,
+        };
+        if !current {
+            return Ok(Some(self.deny(id, intent, "instrument_changed")?));
+        }
+        match p.metadata.build_order(
+            intent,
+            self.wallet.trading_account(),
+            p.order.order.salt,
+            U256::ZERO,
+            now,
+            p.book.as_ref(),
+            self.config.slippage_bps,
+        ) {
+            Ok(order) => p.order = order,
+            Err(_) => {
+                return Ok(Some(self.deny(
+                    id,
+                    intent,
+                    "preparation_expired_or_invalid",
+                )?));
+            }
+        }
+        telemetry::diagnostic("predict_submit", id, "order_built");
+        let checked = (|| -> Result<()> {
+            ensure!(!self.closing, "session_closing");
+            ensure!(self.ready(now), "account_not_ready");
+            ensure!(
+                !self.assembly.state.records().values().any(|r| r
+                    .details
+                    .as_ref()
+                    .is_some_and(|d| d.intent.market_id == intent.market_id
+                        && d.needs_verification(self.assembly.state.session_id))),
+                "market_requires_verification"
+            );
+            let snapshot = self.account.snapshot(
+                context,
+                [
+                    p.metadata.token(Outcome::Yes),
+                    p.metadata.token(Outcome::No),
+                ],
+                &self.assembly.state,
+                now,
+            )?;
+            if intent.side == OrderSide::Buy {
+                ensure!(
+                    super::super::account::units(p.order.order.makerAmount)?
+                        <= snapshot.free_collateral,
+                    "insufficient_free_collateral"
+                );
+            } else {
+                let (qty, pending) = if intent.outcome == Outcome::Yes {
+                    (snapshot.yes_position_qty, snapshot.pending_reduce_yes_qty)
+                } else {
+                    (snapshot.no_position_qty, snapshot.pending_reduce_no_qty)
+                };
+                ensure!(
+                    intent.quantity <= qty - pending + 1e-8,
+                    "sell_exceeds_available_position"
+                );
+            }
+            ensure!(
+                intent.position_effect != PositionEffect::ReduceOnly
+                    || intent.side == OrderSide::Sell,
+                "unsupported_reduce_only_buy"
+            );
+            self.wallet
+                .apply_capacities(&p.capacities, &self.assembly.state)?;
+            Ok(())
+        })();
+        if let Err(error) = checked {
+            let reason = match error.to_string().as_str() {
+                "account_not_ready" => "account_not_ready",
+                "market_requires_verification" => "market_requires_verification",
+                "insufficient_free_collateral" => "insufficient_free_collateral",
+                "sell_exceeds_available_position" => "sell_exceeds_available_position",
+                _ => "local_validation_failed",
+            };
+            return Ok(Some(self.deny(id, intent, reason)?));
+        }
+        telemetry::diagnostic("predict_submit", id, "snapshot_checked");
+        if self
+            .wallet
+            .check_cached(&p.steps, p.order.order.makerAmount, &self.assembly.state)
+            .is_err()
+        {
+            use super::super::execution_state::TransactionStatus;
+            if self.config.allow_approval_transactions
+                && self.wallet.can_auto_approve()
+                && !self.assembly.state.transactions().values().any(|r| {
+                    matches!(
+                        r.status,
+                        TransactionStatus::Unknown | TransactionStatus::Submitted
+                    )
+                })
+            {
+                let permissions = self.wallet.permission_snapshot(&self.assembly.state)?;
+                let step = p
+                    .steps
+                    .iter()
+                    .find(|step| {
+                        !permissions
+                            .iter()
+                            .any(|(s, cap)| s == *step && *cap >= p.order.order.makerAmount)
+                    })
+                    .context("Predict missing permission step")?
+                    .clone();
+                let (id, intent, rpc, account, required) = (
+                    id.to_owned(),
+                    intent.clone(),
+                    self.rpc.clone(),
+                    self.wallet.trading_account(),
+                    p.order.order.makerAmount,
+                );
+                self.requests.spawn(async move {
+                    let result = rpc.approval_parameters(&step, required, account).await;
+                    Response::ApprovalReady {
+                        id,
+                        intent,
+                        step,
+                        required,
+                        result,
+                    }
+                });
+                return Ok(None);
+            }
+            return Ok(Some(self.deny(
+                id,
+                intent,
+                "permission_missing_or_pending",
+            )?));
+        }
+        telemetry::diagnostic("predict_submit", id, "approvals_checked");
+        if self.config.dry_run {
+            return Ok(None);
+        }
+        let signing = Instant::now();
+        let signed = self.wallet.sign_order(&p.order)?;
+        let identity = OrderIdentity {
+            client_order_id: id.into(),
+            order_hash: signed.hash.to_string(),
+        };
+        crate::telemetry::ready(id);
+        crate::telemetry::link(
+            id,
+            &identity.order_hash,
+            Some(signing.elapsed().as_nanos() as u64),
+        );
+        // reserve 完成日志追加和内存预留后才创建网络任务，是否同步由执行配置决定。
+        if let Err(error) = self.rest.reserve_submission(
+            &mut self.assembly.state,
+            &identity,
+            &signed,
+            &p.steps,
+            intent,
+            now,
+        ) {
+            self.account.freeze();
+            return Err(error);
+        }
+        self.account.recompute_available(&self.assembly.state)?;
+        telemetry::diagnostic("predict_submit", id, "account_recomputed");
+        self.install_market(intent.market_id.clone(), p.metadata)?;
+        self.sync_orders()?;
+        self.revision = self.revision.wrapping_add(1);
+        let dispatched_ns = pm_market_data::time::now_ns();
+        let rest = self.rest.clone();
+        self.requests.spawn(async move {
+            let result =
+                super::super::rest::with_input(p.input_received, rest.submit(&identity, &signed))
+                    .await;
+            Response::Submitted { identity, result }
+        });
+        Ok(Some(OrderUpdate {
+            market_id: intent.market_id.clone(),
+            instrument_id: intent.instrument_id.clone(),
+            client_order_id: id.into(),
+            status: OrderEventStatus::Submitted,
+            ts_event_ns: dispatched_ns,
+            ts_init_ns: dispatched_ns,
+            filled_quantity: 0.,
+            fill_correction: None,
+            average_fill_price: None,
+            reason: "local_dispatched".into(),
+        }))
+    }
+
+    fn install_market(&mut self, id: String, market: ExecutionMarket) -> Result<()> {
+        let (neg, yield_bearing) = market.flags();
+        let contract = chain::conditional_tokens(self.chain_id(), neg, yield_bearing)?;
+        for outcome in [Outcome::Yes, Outcome::No] {
+            self.account
+                .token_contracts
+                .insert(market.token(outcome).to_string(), contract);
+        }
+        self.markets.insert(id, market);
+        Ok(())
+    }
+
+    pub fn market_ready(&self, id: &str) -> bool {
+        self.markets.contains_key(id) && !self.preparing.contains(id)
+    }
+
+    pub fn start_prepare_market(&mut self, m: &PredictMarket) -> Result<()> {
+        let now = pm_market_data::time::now_ns();
+        // 同版本尚未返回，或缓存仍可用时，不重复发送 GET。
+        if self
+            .instruments
+            .get(&m.market_id)
+            .is_some_and(|v| **v == *m)
+            && (self.preparing.contains(&m.market_id)
+                || self.markets.get(&m.market_id).is_some_and(|cached| {
+                    cached.validate(&m.market_id, self.chain_id(), now).is_ok()
+                }))
+        {
+            return Ok(());
+        }
+        ensure!(
+            self.requests.len() < MAX_REQUESTS,
+            "Predict request queue full"
+        );
+        let (rest, m, chain_id) = (self.rest.clone(), Arc::new(m.clone()), self.chain_id());
+        self.preparing.insert(m.market_id.clone());
+        self.instruments.insert(m.market_id.clone(), m.clone());
+        self.requests.spawn(async move {
+            let result = async {
+                Ok(ExecutionMarket::from_response(
+                    &rest.market(m.market_id.parse()?).await?,
+                    m.market_id.parse()?,
+                    chain_id,
+                    [m.yes_id.clone(), m.no_id.clone()],
+                    pm_market_data::time::now_ns(),
+                    m.expiry_ns,
+                )?)
+            }
+            .await;
+            Response::Market {
+                instrument: m,
+                result,
+            }
+        });
+        Ok(())
+    }
+
+    pub fn drain_commands(&mut self) -> Vec<ExecutionCommandUpdate> {
+        self.command_updates.drain(..).collect()
+    }
+
+    fn publish_command(&mut self, command: ExecutionCommandUpdate) -> Result<()> {
+        command.validate()?;
+        ensure!(
+            self.command_updates.len() < 128,
+            "Predict command observation queue full"
+        );
+        if let Some(ledger) = self.ledgers.get_mut(&command.market_id) {
+            ledger.apply_command(&command)?;
+        }
+        self.command_updates.push_back(command);
+        Ok(())
+    }
+
+    fn refresh_deadlines(&mut self) {
+        for (id, r) in self.assembly.state.records() {
+            let Some(d) = &r.details else { continue };
+            let e = &d.execution_evidence;
+            if e.cancel_attempts > 0 && !terminal(r.status) {
+                self.cancel_backoff.entry(id.clone()).or_insert_with(|| {
+                    CancelGate::RetryAt(retry_at(
+                        self.cancel_policy.cancel_retry_interval_ms,
+                        e.cancel_attempts,
+                    ))
+                });
+            }
+            if let (Some(received), Some(delay)) = (e.lock_received_ns, e.lock_delay_ns) {
+                if self
+                    .lock_deadlines
+                    .get(id)
+                    .is_none_or(|(old, _)| *old != received)
+                {
+                    if let Some(at) = Instant::now().checked_add(Duration::from_nanos(delay)) {
+                        self.lock_deadlines.insert(id.clone(), (received, at));
+                    }
+                }
+            }
+        }
+    }
+
+    /// 显式撤单、策略、恢复与关闭都只添加意图，发送共享计划中已到期的请求。
+    pub fn start_cancel(&mut self, id: &str) -> Result<()> {
+        if self.config.dry_run {
+            return Ok(());
+        }
+        if matches!(
+            self.cancel_backoff.get(id),
+            Some(CancelGate::InFlight | CancelGate::Verifying(_))
+        ) {
+            return Ok(());
+        }
+        self.sync_orders()?;
+        let record = self
+            .assembly
+            .state
+            .records()
+            .get(id)
+            .context("Predict cancel order missing")?;
+        if terminal(record.status) {
+            return Ok(());
+        }
+        let details = record
+            .details
+            .as_ref()
+            .context("Predict cancel details missing")?;
+        let ledger = self
+            .ledgers
+            .get_mut(&details.intent.market_id)
+            .context("Predict cancel ledger missing")?;
+        // 先在内存中排期。能发送时由 begin_cancel 在同一条恢复记录中保存意图和派发证据。
+        ledger.plan_cancel(id, pm_market_data::time::now_ns())?;
+        self.refresh_deadlines();
+        let now = pm_market_data::time::now_ns();
+        // 每个在途请求预留结果观察槽，禁止记下派发后因观察队列已满而未发送。
+        if self.requests.len() >= MAX_REQUESTS
+            || self.command_updates.len() + self.requests.len() + 2 > 128
+            || !self.retry.due()
+            || self
+                .lock_deadlines
+                .get(id)
+                .is_some_and(|(_, at)| *at > Instant::now())
+            || self.cancel_backoff.get(id).is_some_and(
+                |gate| !matches!(gate, CancelGate::RetryAt(at) if *at <= Instant::now()),
+            )
+            || !self
+                .ledgers
+                .values()
+                .any(|l| l.due_cancels(now).iter().any(|i| i == id))
+        {
+            return self.mark_cancel_pending(id);
+        }
+        let Some(command) = self
+            .account
+            .begin_cancel(&mut self.assembly.state, id, now)?
+        else {
+            // 尚无交易所订单号时 begin_cancel 只保存待撤意图。
+            self.revision = self.revision.wrapping_add(1);
+            return Ok(());
+        };
+        self.publish_command(command.clone())?;
+        self.cancel_backoff.insert(id.into(), CancelGate::InFlight);
+        self.revision = self.revision.wrapping_add(1);
+        let rest = self.rest.clone();
+        self.requests.spawn(async move {
+            let result = rest
+                .remove(command.venue_order_id.as_deref().expect("cancel venue id"))
+                .await;
+            Response::Cancelled { command, result }
+        });
+        Ok(())
+    }
+
+    pub(super) fn poll_requests(&mut self) -> Result<Vec<OrderUpdate>> {
+        let mut updates = Vec::new();
+        // 一个轮次最多消费有界任务快照，给行情和控制请求保留调度机会。
+        for _ in 0..MAX_REQUESTS {
+            let Some(response) = self
+                .ready_request
+                .take()
+                .or_else(|| self.requests.try_join_next())
+            else {
+                break;
+            };
+            match response.context("Predict request task failed; journal retained")? {
+                Response::AuthMessage(result) => {
+                    match result.and_then(|message| self.wallet.auth_proof(&message)) {
+                        Ok(payload) => {
+                            let mut rest = self.rest.clone();
+                            self.requests.spawn(async move {
+                                let result = rest.authenticate_proof(payload).await.map(|()| rest);
+                                Response::Authenticated(result)
+                            });
+                        }
+                        Err(error) => {
+                            self.reauth_attempted = false;
+                            self.defer_read_error(error)?;
+                        }
+                    }
+                }
+                Response::Authenticated(result) => match result {
+                    Ok(rest) => {
+                        self.rest = rest;
+                        self.revision = self.revision.wrapping_add(1);
+                        self.restart_account_stream();
+                        self.last_refresh = Instant::now() - Duration::from_secs(61);
+                        self.reauth_attempted = false;
+                    }
+                    Err(error) => {
+                        self.reauth_attempted = false;
+                        self.defer_read_error(error)?;
+                    }
+                },
+                Response::Prepared {
+                    id,
+                    intent,
+                    context,
+                    result,
+                } => match result {
+                    Ok(prepared) => {
+                        if let Some(u) = self.dispatch_prepared(&id, &intent, &context, prepared)? {
+                            updates.push(u);
+                        }
+                    }
+                    Err(_) => updates.push(self.deny(&id, &intent, "preparation_failed")?),
+                },
+                Response::Submitted { identity, result } => {
+                    let result = result.unwrap_or(super::super::rest::Submission::Unknown);
+                    self.rest.apply_submission(
+                        &mut self.assembly.state,
+                        &identity,
+                        &result,
+                        pm_market_data::time::now_ns(),
+                    )?;
+                    self.revision = self.revision.wrapping_add(1);
+                    self.account.recompute_available(&self.assembly.state)?;
+                    self.refresh_deadlines();
+                    self.sync_orders()?;
+                    let record = &self.assembly.state.records()[&identity.client_order_id];
+                    if record
+                        .details
+                        .as_ref()
+                        .is_some_and(|d| d.verification_required.is_some())
+                    {
+                        self.last_refresh = Instant::now() - Duration::from_secs(61);
+                    }
+                    let mut update = super::super::settlement::order_update(
+                        record,
+                        pm_market_data::time::now_ns(),
+                    )?;
+                    update.reason = record
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.rejection_reason.clone())
+                        .unwrap_or_default();
+                    updates.push(update);
+                }
+                Response::Cancelled { command, result } => {
+                    if let Err(error) = &result {
+                        if let Some(retry) =
+                            error.downcast_ref::<super::super::recovery::Retryable>()
+                        {
+                            self.retry.fail(retry);
+                        }
+                        if error
+                            .downcast_ref::<super::super::rest::SessionExpired>()
+                            .is_some()
+                        {
+                            self.last_refresh = Instant::now() - Duration::from_secs(61);
+                        }
+                    }
+                    let update = self.account.finish_cancel(
+                        &mut self.assembly.state,
+                        command,
+                        &result,
+                        pm_market_data::time::now_ns(),
+                    )?;
+                    let at = retry_at(
+                        self.cancel_policy.cancel_retry_interval_ms,
+                        update.attempt.unwrap_or(1),
+                    );
+                    use super::super::rest::Removal;
+                    let gate = if matches!(result, Ok(Removal::Removed | Removal::Noop)) {
+                        // 重发会推进 revision，导致较慢的账户核对永远过期。
+                        // 普通 WS 撤单事件会立即触发核对；丢失时由 pending_cancel 定时补查。
+                        CancelGate::Verifying(at)
+                    } else {
+                        CancelGate::RetryAt(at)
+                    };
+                    self.cancel_backoff
+                        .insert(update.client_order_id.clone(), gate);
+                    self.publish_command(update)?;
+                    self.revision = self.revision.wrapping_add(1);
+                    // 无可信终态的请求保留占用，后台补查由已有恢复节流负责。
+                }
+                Response::Market { instrument, result } => {
+                    let id = &instrument.market_id;
+                    if self
+                        .instruments
+                        .get(id)
+                        .is_some_and(|latest| Arc::ptr_eq(latest, &instrument))
+                    {
+                        self.preparing.remove(id);
+                        self.install_market(
+                            id.clone(),
+                            result.context("Predict market preparation failed")?,
+                        )?;
+                    }
+                }
+                Response::ApprovalReady {
+                    id,
+                    intent,
+                    step,
+                    required,
+                    result,
+                } => {
+                    use super::super::execution_state::{ChainRecord, TransactionStatus};
+                    match result {
+                        Ok(parameters)
+                            if !self.closing
+                                && !self.assembly.state.transactions().values().any(|r| {
+                                    matches!(
+                                        r.status,
+                                        TransactionStatus::Unknown | TransactionStatus::Submitted
+                                    )
+                                }) =>
+                        {
+                            let signed = self.wallet.sign_approval(&step, required, parameters)?;
+                            let record = ChainRecord {
+                                hash: signed.hash.to_string(),
+                                chain_id: self.chain_id(),
+                                nonce: parameters.0,
+                                status: TransactionStatus::Unknown,
+                            };
+                            self.assembly.state.append_transaction(record.clone())?;
+                            let rpc = self.rpc.clone();
+                            self.requests.spawn(async move {
+                                let result =
+                                    rpc.send_approval(signed.hash, signed.rpc_params()).await;
+                                Response::ApprovalSent {
+                                    id,
+                                    intent,
+                                    record,
+                                    result,
+                                }
+                            });
+                        }
+                        _ => updates.push(self.deny(
+                            &id,
+                            &intent,
+                            "approval_preparation_failed_or_pending",
+                        )?),
+                    }
+                }
+                Response::ApprovalSent {
+                    id,
+                    intent,
+                    mut record,
+                    result,
+                } => {
+                    if let Ok(status) = result {
+                        record.status = status;
+                    }
+                    self.assembly.state.append_transaction(record)?;
+                    updates.push(self.deny(&id, &intent, "approval_pending")?);
+                }
+            }
+        }
+        Ok(updates)
+    }
+}

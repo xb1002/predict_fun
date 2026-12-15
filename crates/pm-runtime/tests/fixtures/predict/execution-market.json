@@ -1,0 +1,17 @@
+{
+  "success": true,
+  "data": [{
+    "id": 437,
+    "tradingStatus": "OPEN",
+    "isNegRisk": true,
+    "isYieldBearing": false,
+    "feeRateBps": 200,
+    "makerFeeBps": 0,
+    "decimalPrecision": 2,
+    "conditionId": "0xfbc814b46d9ebb059860c87111255d0df03a84d2412cd4b41eb4aaea5a722983",
+    "outcomes": [
+      {"indexSet": 1, "onChainId": "52942861133159413416948390056898167822481351386047208865817464542237738901784"},
+      {"indexSet": 2, "onChainId": "114777899781313736153277647439696256630388368316924294685715953438441134897814"}
+    ]
+  }]
+}

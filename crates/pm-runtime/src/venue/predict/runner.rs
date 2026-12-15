@@ -1,0 +1,689 @@
+use super::{PredictPriceToBeatSource, instruments::instrument_map, observation};
+use crate::{
+    config::RuntimeConfig,
+    models::{SnapshotPrice, price_on_tick},
+    price_to_beat::{PriceToBeatManager, PriceToBeatSource, PriceToBeatState},
+    recording::Recorder,
+};
+use anyhow::{Context, Result, ensure};
+use pm_contracts::{CanonicalEvent, DecisionContext, ManagedStrategy, PriceToBeatKey};
+use pm_nautilus::{pricing_input::PricingPriceStream, snapshot::SnapshotAssembler};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+
+enum Input {
+    Events(Vec<(CanonicalEvent, u64)>),
+    Book(pm_contracts::BookFreshness),
+}
+struct Market {
+    snapshots: SnapshotAssembler,
+    strategy: pm_strategies::SelectedStrategy,
+    decisions: u64,
+    candidates: u64,
+    initial_recorded: bool,
+}
+
+pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> {
+    ensure!(
+        config.venue == crate::config::Venue::Predict,
+        "expected Predict venue"
+    );
+    config.validate_venue(false)?;
+    let restored = crate::control::restore(&mut config)?;
+    config.validate_venue(false)?;
+    ensure!(
+        config.log_dir.is_some() && config.strategy_recording.enabled,
+        "Predict observation requires enabled recording and logDir"
+    );
+    let crate::live::RuntimeInputs {
+        data,
+        mut pricing,
+        sources: assembly,
+    } = crate::live::RuntimeInputs::load(&config)?;
+    let mut input_health = crate::health::InputHealth::from_config(&data);
+    let _state_lock = observation::initialize_state(&config)?;
+    super::maintenance::begin(&config)?;
+    // 先接流，再预热：模型等待期间不能错过开盘样本和价格历史。
+    let factor_feed = pm_market_data::factor_feed::FactorFeed::default();
+    let factor_service = crate::factors::FactorService::start(&config.factors, &factor_feed)?;
+    let mut model_service = crate::factor_models::ModelService::start_for_runtime(
+        &config,
+        factor_service
+            .as_ref()
+            .map(|s| s.handle.cache.clone())
+            .unwrap_or_default(),
+    )?;
+    let predictions = model_service.as_ref().and_then(|s| {
+        crate::factor_models::PricingModels::new(s.reader.clone(), &config.factor_models)
+    });
+    let app = pm_market_data::MarketDataApplication::start_with_factors(
+        data,
+        HashMap::new(),
+        config.factors.sources()?,
+        factor_feed,
+    )
+    .await?;
+    let (tx, mut rx) = mpsc::channel(50_000);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let (single, batch, book) = (tx.clone(), tx.clone(), tx);
+    let (o1, o2, o3) = (overflow.clone(), overflow.clone(), overflow.clone());
+    app.feed.subscribe_callbacks(
+        move |e| {
+            // publish_batch 还会把最后一条发给 single；Predict 深度和派生报价只消费批次。
+            if e.envelope().stream == "orderbook" || e.envelope().source == "predict_public_bbo" {
+                return;
+            }
+            if single
+                .try_send(Input::Events(vec![(
+                    e.clone(),
+                    crate::telemetry::Stamp::now().mono_ns,
+                )]))
+                .is_err()
+            {
+                o1.store(true, Ordering::Relaxed);
+            }
+        },
+        move |e| {
+            if batch
+                .try_send(Input::Events(
+                    e.iter()
+                        .cloned()
+                        .map(|event| (event, crate::telemetry::Stamp::now().mono_ns))
+                        .collect(),
+                ))
+                .is_err()
+            {
+                o2.store(true, Ordering::Relaxed);
+            }
+        },
+        move |f| {
+            if book.try_send(Input::Book(f.clone())).is_err() {
+                o3.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+    let mut execution = match super::session::Session::start(&config).await {
+        Ok(session) => session,
+        Err(error) => {
+            if let Some(service) = &mut model_service {
+                service.close();
+            }
+            if let Some(service) = factor_service {
+                service.close().await;
+            }
+            app.close().await?;
+            return Err(error);
+        }
+    };
+    let mut completed_run = None;
+    let mut dispatch_contexts = BTreeMap::<String, serde_json::Value>::new();
+    let result=async {
+        crate::warmup::prepare(&mut pricing,&config,pm_market_data::time::now_ns()).await?;
+        if factor_service.is_some(){crate::warmup::prepare_factor_history(&config,&app,pm_market_data::time::now_ns()).await?;}
+        let run_id=format!("predict-{}-{}",config.trader_id,pm_market_data::time::now_ns());
+        let mut settings=restored.unwrap_or(pm_control::Settings {schema_version:1,revision:0,trader_id:config.trader_id.clone(),symbol:config.symbol.clone(),strategy_name:config.strategy_name.clone(),strategy:pm_control::canonical(&config.strategy_name,config.strategy.clone())?,gtc:Some(pm_control::GtcSettings{cancel_mode:config.gtc_cancel_mode,cancel_after_ms:config.gtc_cancel_after_ms,cancel_retry_interval_ms:config.gtc_cancel_retry_interval_ms}),order_submission_enabled:config.order_submission_enabled && execution.as_ref().is_some_and(|s|!s.dry_run()),applied_at_ns:pm_market_data::time::now_ns(),request:None,restart_source:None});
+        settings.order_submission_enabled &= execution.as_ref().is_some_and(|s| !s.dry_run());
+        settings.gtc.get_or_insert(pm_control::GtcSettings{cancel_mode:config.gtc_cancel_mode,cancel_after_ms:config.gtc_cancel_after_ms,cancel_retry_interval_ms:config.gtc_cancel_retry_interval_ms});
+        let (control_tx,mut control_rx)=tokio::sync::mpsc::channel(256);
+        let (_stop,stop_rx)=tokio::sync::watch::channel(false);
+        let control_config=config.control.clone();
+        let controlling=async {if let Some(c)=&control_config {crate::control::serve(c,control_tx,stop_rx).await} else {std::future::pending::<Result<()>>().await}};
+        tokio::pin!(controlling);
+        let mut recorder=config.log_dir.as_ref().map(|d|Recorder::start_with_config(d.join("runtime.jsonl"),config.strategy_recording.clone())).transpose()?;
+        if let Some(r)=&recorder {super::auxiliary::record_run(r,&config,&run_id,&pricing,execution.is_some(),&settings)?;}
+        let mut transport=recorder.as_ref().map(|r| crate::order_telemetry::TransportRecording::start(r,run_id.clone(),256)).transpose()?;
+        let mut public_recording=super::auxiliary::PublicRecording::default();
+        let baseline=PredictPriceToBeatSource::default();let mut manager=PriceToBeatManager::default();
+        let mut history=PricingPriceStream::new("btc".into(),"BTCUSDT.BINANCE".into(),assembly.snapshot_config().clone())?;
+        let mut markets=BTreeMap::<String,Market>::new();let mut statuses=HashMap::<String,String>::new();
+        let mut economics=super::economic_recording::EconomicRecording::default();
+        if let Some(s)=&mut execution {s.assembly.state.enable_audit();s.account.inventory_events=Some(Vec::new());}
+        let started=Instant::now();let mut tick=tokio::time::interval(Duration::from_millis(100));
+        let mut last_model_tick=Instant::now()-Duration::from_secs(1);let mut decisions=0_u64;let mut candidates=0_u64;
+        let mut metrics=pm_nautilus::metrics::Metrics::new(config.observability.enabled);
+        let mut health_window_start=pm_market_data::time::now_ns();
+        let mut last_health=Instant::now()-Duration::from_secs(config.observability.window_seconds);
+        // 保留订阅，避免处理行情或维护回复期间到达的 SIGINT 被下一轮订阅遗漏。
+        let stop_request=tokio::signal::ctrl_c();
+        tokio::pin!(stop_request);
+        loop {
+            if seconds.is_some_and(|s|started.elapsed()>=Duration::from_secs(s)){break;}
+            tokio::select! {
+                result=&mut controlling=>{result?;anyhow::bail!("Predict control service stopped");},
+                result=&mut stop_request=>{result?;break;},
+                _=tick.tick()=>{},
+                _=async { if let Some(session)=&mut execution { session.wait_for_activity().await; } }, if execution.is_some()=>{},
+                input=rx.recv()=>{
+                    let Some(input)=input else {anyhow::bail!("Predict feed closed")};
+                    match input {
+                        Input::Events(events)=>{
+                            for (event, received_mono_ns) in events {
+                                input_health.observe(&event,&mut metrics);
+                                match &event {
+                                    CanonicalEvent::OraclePrice(o) if o.envelope.source=="predict_public"=>{baseline.observe(o)?;}
+                                    CanonicalEvent::Quote(q) if q.envelope.source=="binance"=>{history.receive_quote(q,q.envelope.ts_init_ns)?;}
+                                    CanonicalEvent::Bar(b)=>{
+                                        if pricing.latest_bar_timestamp_ns().is_some_and(|t|b.envelope.ts_event_ns>t+1_000_000_000) {
+                                            // WS 握手与 REST 预热之间也可能缺柱，沿用真实历史补齐，不能合成价格。
+                                            crate::warmup::prepare(&mut pricing,&config,pm_market_data::time::now_ns()).await?;
+                                            if factor_service.is_some(){crate::warmup::prepare_factor_history(&config,&app,pm_market_data::time::now_ns()).await?;}
+                                        }
+                                        if pricing.latest_bar_timestamp_ns().is_none_or(|t|b.envelope.ts_event_ns>t){pricing.update_bar(pm_models::data::Bar::from(b))?;}
+                                    }
+                                    _=>{}
+                                }
+                                for child in markets.values_mut(){if child.snapshots.instruments.accepts(&event){child.snapshots.ingest_with_received_mono(event.clone(),Some(received_mono_ns))?;}}
+                            }
+                        }
+                        Input::Book(f)=>{for child in markets.values_mut(){if f.instrument_id==child.snapshots.instruments.context.yes_instrument_id {child.snapshots.ingest_book_freshness(f.clone())?;
+                            if !f.valid && config.evaluation_recording_enabled {if let Some(r)=&recorder {public_recording.gap(r,&run_id,&child.snapshots.instruments.context.market_id,f.received_ns,"book_transport_or_snapshot_unavailable")?;}}
+                        }}}
+                    }
+                }
+            }
+            ensure!(!overflow.load(Ordering::Relaxed),"Predict observation input overflow");
+            if let Some(error)=app.failed(){anyhow::bail!(error);}
+            let now=pm_market_data::time::now_ns();
+            if last_health.elapsed()>=Duration::from_secs(config.observability.window_seconds) {
+                if let Some(r)=&recorder {r.record_metrics(crate::recording::MetricsRecord {
+                    schema_version:2,kind:"metrics_window",run_id:run_id.clone(),timestamp_ns:now,
+                    window_start_ns:health_window_start,runtime:None,
+                    interval:Some(crate::recording::MetricsIntervalRecord {start_ns:health_window_start,end_ns:now,
+                        runtime:metrics.window(),inputs:input_health.window(),bridge:pm_nautilus::metrics::Metrics::new(false).window(),markets:vec![]}),
+                    bridge_metrics:None,bridge_health:serde_json::Value::Null,
+                    input_health:input_health.snapshot(now),transport:app.health(),rv_worker:None,
+                    model:pricing.rv_runtime.diagnostic_state(now),recorder:Some(r.health()),markets:vec![],audit_sequence:None,
+                },false)?;}
+                metrics.reset_window();input_health.reset_window();health_window_start=now;
+                last_health=Instant::now();
+            }
+            let discovered=app.predict_market_updates.borrow().clone();
+            if let Some(session)=&mut execution {
+                for m in discovered.iter().filter(|m|m.active_at(now) && markets.contains_key(&m.market_id)) {
+                    session.start_prepare_market(m)?;
+                }
+                let updates=session.poll().await?;
+                for command in session.drain_commands() { if let Some(r)=&recorder { r.record_critical(serde_json::json!({"kind":"execution_command_update","run_id":run_id,"update":command}))?; } }
+                if let Some(r)=&recorder {economics.record(r,&config,&run_id,&mut session.account,&mut session.assembly.state,now)?;}
+                for update in updates {
+                    if update.reason == "local_dispatched" || update.status == pm_contracts::OrderEventStatus::Denied {
+                        if let Some(mut row)=dispatch_contexts.remove(&update.client_order_id) {
+                            row["kind"]=serde_json::json!("order_dispatch");
+                            row["timestamp_ns"]=serde_json::json!(update.ts_init_ns);
+                            row["dispatched"]=serde_json::json!(update.reason == "local_dispatched");
+                            row["stage"]=serde_json::json!(if update.reason == "local_dispatched" { "request_dispatched" } else { "denied_before_dispatch" });
+                            row["reason"]=serde_json::json!(update.reason);
+                            if let Some(r)=&recorder {r.record_critical(row)?;}
+                        }
+                    }
+                    if let Some(child)=markets.get_mut(&update.market_id){child.strategy.on_order_update(&update)?;}
+                    if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"predict_order_update","execution_semantics_version":2,"accepted_source":session.assembly.state.records().get(&update.client_order_id).and_then(|r|r.details.as_ref()).and_then(|d|d.execution_evidence.accepted_source.as_deref()),"run_id":run_id,"update":update}))?;}}
+            }
+            if let Some(session)=&mut execution {session.assembly.state.flush_accept()?;}
+            while let Ok(command)=control_rx.try_recv(){
+
+                match command {
+                    crate::control::Command::Status(reply)=>{let _=reply.send(control_snapshot(&settings,&run_id,now,execution.as_ref()));}
+                    crate::control::Command::Maintenance(reply)=>{let _=reply.send(maintenance_snapshot(&settings,&run_id,now,execution.as_ref(),&markets)?);}
+                    crate::control::Command::Update(update,reply)=>{
+                        let result=apply_control(&mut config,&mut settings,&mut markets,&update,now,&recorder,&run_id,execution.as_ref().is_some_and(|s| !s.dry_run()));
+                        let _=reply.send(pm_control::Reply {applied:result.is_ok(),error:result.err().map(|e|e.to_string()),state:control_snapshot(&settings,&run_id,now,execution.as_ref())});
+                    }
+                }
+            }
+            statuses.retain(|id,_|discovered.iter().any(|m|m.market_id==*id));
+            let retired: Vec<_> = markets.iter().filter(|(id,m)| m.snapshots.instruments.context.expiry_ns<=now || !discovered.iter().any(|v|v.market_id==**id && v.active_at(now)) || baseline.conflicted(m.snapshots.instruments.context.start_ns)).map(|(id,_)|id.clone()).collect();
+            for id in retired {
+                if let Some(session)=&mut execution {for update in session.cancel_market(&id).await? {
+                    if let Some(child)=markets.get_mut(&id){child.strategy.on_order_update(&update)?;}
+                    if let Some(r)=&recorder{r.record_critical(serde_json::json!({"kind":"predict_order_update","execution_semantics_version":2,"accepted_source":session.assembly.state.records().get(&update.client_order_id).and_then(|r|r.details.as_ref()).and_then(|d|d.execution_evidence.accepted_source.as_deref()),"run_id":run_id,"update":update}))?;}
+                }}
+                if let Some(child)=markets.remove(&id) {if let Some(r)=&recorder {
+                    let context=&child.snapshots.instruments.context;
+                    super::auxiliary::record_final(r,&run_id,context,super::auxiliary::snapshot(&config,execution.as_ref(),context,now)?,now,child.decisions,child.candidates)?;
+                }}
+                public_recording.retire(&id);
+            }
+            manager.retire_before(now-300_000_000_000);
+            for m in discovered.iter().filter(|m|m.active_at(now)) {
+                if baseline.conflicted(m.start_ns){record_status(&recorder,&run_id,&m.market_id,"opening_publish_time_conflicting",now,&mut statuses)?;continue;}
+                if let Some(child)=markets.get_mut(&m.market_id) {
+                    let context=&child.snapshots.instruments.context;
+                    if context.yes_instrument_id!=m.yes_id || context.no_instrument_id!=m.no_id
+                        || context.start_ns!=m.start_ns || context.expiry_ns!=m.expiry_ns || context.tick_size!=Some(m.tick_size()) {
+                        let mut snapshots=assembly.assembler(instrument_map(m,context.strike,now)?)?;
+                        snapshots.inherit_price_stream(&history)?;
+                        child.snapshots=snapshots;
+                    }
+                    continue;
+                }
+                let key=PriceToBeatKey{venue:"predict".into(),market_id:m.market_id.clone(),start_ns:m.start_ns,expiry_ns:m.expiry_ns};
+                if manager.begin(&key,now)? {
+                    match baseline.candidate(&key).await {
+                        Ok(value)=>{manager.confirm(&key,value,now)?;}
+                        Err(_)=>{manager.failed(&key,now,&[100,250,1000])?;record_status(&recorder,&run_id,&m.market_id,"opening_publish_time_missing_or_conflicting",now,&mut statuses)?;}
+                    }
+                }
+                if let PriceToBeatState::Confirmed(value)=manager.state(&key) {
+                    let mut snapshots=assembly.assembler(instrument_map(m,value.price,now)?)?;snapshots.inherit_price_stream(&history)?;
+                    if let Some(r)=&recorder {r.record_critical(serde_json::json!({"schema_version":1,"kind":"evaluation_market","run_id":run_id,"venue":"predict","context":snapshots.instruments.context,"definition":super::auxiliary::market_definition(&config,m)?,"price_to_beat_confirmation":{"value":value,"confirmed_ns":now}}))?;}
+                    if let Some(r)=&recorder{r.record_critical(serde_json::json!({"kind":"predict_market","run_id":run_id,"venue":"predict","metadata":m,"price_to_beat":{"price":value.price,"source":value.source,"observed_ns":value.observed_ns,"received_ns":value.received_ns},"price_to_beat_confirmation":{"value":value,"confirmed_ns":now},"pricing_source":"binance_spot_bbo_direct"}))?;}
+                    let mut strategy=pm_strategies::create_strategy(&config.strategy_name,Some(config.strategy_config()?))?;
+                    if let Some(session)=&mut execution {
+                        session.start_prepare_market(m)?;
+                        for (intent,update) in session.replay(&m.market_id)? {strategy.register_order(&update.client_order_id,&intent)?;strategy.on_order_update(&update)?;}
+                    }
+                    markets.insert(m.market_id.clone(),Market{snapshots,strategy,decisions:0,candidates:0,initial_recorded:false});
+                }
+            }
+            let refresh=last_model_tick.elapsed()>=Duration::from_millis(100);if refresh{last_model_tick=Instant::now();}
+            for (id,child) in &mut markets {
+                if execution.as_ref().is_some_and(|s| !s.market_ready(id)) {continue;}
+                child.snapshots.advance(now)?;child.snapshots.drain_model_events();
+                if let Some(r)=&recorder {public_recording.quote(r,&config,&run_id,&child.snapshots,now)?;}
+                if !child.snapshots.take_trigger(){continue;}
+                metrics.increment("decision_attempts");
+                let decision_started=metrics.start();
+                let Some(snapshot)=child.snapshots.snapshot(now)? else {let reason=child.snapshots.last_unavailable_reason.unwrap_or("snapshot_unavailable");metrics.increment(reason);record_status(&recorder,&run_id,id,reason,now,&mut statuses)?;continue;};
+                let fair = match price_on_tick(
+                    &mut pricing, predictions.as_ref(), &child.snapshots.instruments.context,
+                    &snapshot, now, refresh,
+                )? {
+                    SnapshotPrice::Ready(fair) => fair,
+                    SnapshotPrice::Unavailable(reason) => {
+                        metrics.increment(reason);
+                        record_status(&recorder, &run_id, id, reason, now, &mut statuses)?;
+                        continue;
+                    }
+                };
+                let account=super::auxiliary::snapshot(&config,execution.as_ref(),&child.snapshots.instruments.context,snapshot.timestamp_ns)?;
+                if !child.initial_recorded && execution.as_ref().is_none_or(|s|s.ready(now)) {
+                    if let Some(r)=&recorder {
+                        r.record_critical(serde_json::json!({"schema_version":1,"kind":"trading_initial_position","run_id":run_id,"market_id":id,"timestamp_ns":now,
+                            "position":{"timestamp_ns":now,"yes_quantity":account.yes_position_qty,"no_quantity":account.no_position_qty,
+                            "yes_cost":(account.yes_position_qty==0.).then_some(0.),"no_cost":(account.no_position_qty==0.).then_some(0.)}}))?;
+                    }
+                    child.initial_recorded=true;
+                }
+                let context=DecisionContext{market:snapshot,pricing:fair,execution:account};
+                let (intents,reason)=observation::decide_for_mode(&mut child.strategy,&context,execution.is_some(),settings.order_submission_enabled)?;decisions+=1;candidates+=intents.len() as u64;
+                child.decisions+=1;child.candidates+=intents.len() as u64;
+                metrics.increment("valid_decisions");
+                metrics.add("candidates",intents.len() as u64);
+                if let Some(r)=&recorder {
+                    super::auxiliary::record_decision(r,&run_id,decisions,now,context.clone(),intents.clone(),reason,settings.order_submission_enabled,settings.revision,child.snapshots.notification_bbo())?;
+                }
+                metrics.finish("decision_total",decision_started);
+                if let Some(age)=child.snapshots.last_trigger_received_ns().and_then(|received|pm_nautilus::metrics::timestamp_age(pm_market_data::time::now_ns(),received)){metrics.observe("trigger_to_decision",age);}
+                if !intents.is_empty() && (!settings.order_submission_enabled || execution.as_ref().is_none_or(|s|s.dry_run() || !s.ready(now))) {
+                    if let Some(r)=&recorder {r.record_critical(serde_json::json!({"schema_version":1,"kind":"signal_gate","run_id":run_id,"market_id":id,"decision_id":format!("{run_id}:{decisions}"),"timestamp_ns":now,"intent_count":intents.len(),"reason":if !settings.order_submission_enabled {"submission_disabled"} else {"execution_not_ready"}}))?;}
+                }
+                if let Some(session)=&mut execution {
+                    for cancel_id in child.strategy.cancel_orders() {if let Some(update)={session.start_cancel(&cancel_id)?; None::<pm_contracts::OrderUpdate>}{child.strategy.on_order_update(&update)?;}}
+                    if settings.order_submission_enabled && !session.dry_run() {
+                        for intent in &intents {
+                            match super::rest::with_input(child.snapshots.last_trigger_received_mono_ns(),async {session.start_submit(intent,&child.snapshots.instruments.context)}).await {
+                                Ok((client_id,update))=>{
+                                    let mut row=serde_json::json!({"schema_version":1,"kind":"order_ticket","run_id":run_id,"decision_id":format!("{run_id}:{decisions}"),"market_id":id,"timestamp_ns":pm_market_data::time::now_ns(),"trigger_received_ns":child.snapshots.last_trigger_received_ns(),"input_received_ns":child.snapshots.last_trigger_received_ns(),"submission_enabled":settings.order_submission_enabled,"parameter_revision":settings.revision,"client_order_id":client_id,"intent":intent,"execution_semantics_version":2,"stage":"local_ticket","queued":update.is_none(),"dispatched":false});
+                                    if let Some(denied)=&update {row["kind"]=serde_json::json!("order_dispatch");row["reason"]=serde_json::json!(denied.reason);}
+                                    else if recorder.is_some() {dispatch_contexts.insert(client_id.clone(),row.clone());}
+                                    if let Some(r)=&recorder {r.record_critical(row)?;}
+                                    child.strategy.register_order(&client_id,intent)?;
+                                    if let Some(update)=update {child.strategy.on_order_update(&update)?;
+                                        if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"predict_order_update","execution_semantics_version":2,"accepted_source":session.assembly.state.records().get(&update.client_order_id).and_then(|r|r.details.as_ref()).and_then(|d|d.execution_evidence.accepted_source.as_deref()),"run_id":run_id,"update":update}))?;}}
+                                    else {child.strategy.on_order_update(&pm_contracts::OrderUpdate{market_id:intent.market_id.clone(),instrument_id:intent.instrument_id.clone(),client_order_id:client_id,status:pm_contracts::OrderEventStatus::Submitted,ts_event_ns:now,ts_init_ns:now,filled_quantity:0.,fill_correction: None, average_fill_price:None,reason:"predict_unknown_submission".into()})?;}
+                                }
+                                Err(error)=>{if let Some(r)=&recorder{r.record_critical(serde_json::json!({"schema_version":1,"kind":"signal_gate","run_id":run_id,"decision_id":format!("{run_id}:{decisions}"),"market_id":id,"timestamp_ns":pm_market_data::time::now_ns(),"parameter_revision":settings.revision,"intent_count":1,"reason":"predict_submit_failed","detail":error.to_string()}))?;}}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"run_stopped","run_id":run_id,"timestamp_ns":pm_market_data::time::now_ns(),"cancel_open_orders":true}))?;}
+        if let (Some(r),Some(s))=(&recorder,&mut execution) {s.cancel_all().await?;economics.record(r,&config,&run_id,&mut s.account,&mut s.assembly.state,pm_market_data::time::now_ns())?;}
+        if let Some(t)=&mut transport {t.close()?;}
+        if let Some(r)=&mut recorder {r.close()?;}
+        completed_run=Some(run_id.clone());
+        println!("{}",serde_json::json!({"venue":"predict","run_id":run_id,"decisions":decisions,"candidates":candidates,"execution_available":execution.is_some(),"health":app.health()}));
+        Ok(())
+    }.await;
+    let cancel = if let Some(session) = &mut execution {
+        session.cancel_all().await.map(|_| ())
+    } else {
+        Ok(())
+    };
+    if let Some(service) = &mut model_service {
+        service.close();
+    }
+    let close = app.close().await;
+    if let Some(service) = factor_service {
+        service.close().await;
+    }
+    if let Err(error) = &cancel {
+        eprintln!("Predict shutdown cancellation incomplete: {error}; retained recovery state");
+    }
+    result?;
+    cancel?;
+    close?;
+    if let Some(s) = &execution {
+        if !s.dry_run() {
+            s.assembly.state.save_account_baseline(&s.account)?;
+        }
+    }
+    super::maintenance::stopped(
+        &config,
+        completed_run
+            .as_deref()
+            .context("Predict正常停止缺少run_id")?,
+        execution.as_ref(),
+    )?;
+    Ok(())
+}
+
+fn maintenance_snapshot(
+    settings: &pm_control::Settings,
+    run: &str,
+    now: i64,
+    execution: Option<&super::session::Session>,
+    markets: &BTreeMap<String, Market>,
+) -> Result<pm_control::MaintenanceSnapshot> {
+    let mut risks = Vec::new();
+    let mut tokens = std::collections::HashSet::new();
+    let mut unknown = execution.is_some_and(|s| !s.ready(now));
+    if let Some(session) = execution {
+        for (id, market) in markets {
+            let context = &market.snapshots.instruments.context;
+            let snapshot = session.snapshot(context, now)?;
+            if let Some(metadata) = session.markets.get(id) {
+                tokens.insert(metadata.token(pm_contracts::Outcome::Yes).to_string());
+                tokens.insert(metadata.token(pm_contracts::Outcome::No).to_string());
+            }
+            let nonterminal_orders = session
+                .assembly
+                .state
+                .records()
+                .values()
+                .filter(|r| {
+                    !super::account::terminal(r.status)
+                        && r.details
+                            .as_ref()
+                            .is_some_and(|d| d.intent.market_id == *id)
+                })
+                .count();
+            if nonterminal_orders > 0
+                || snapshot.yes_position_qty > 0.
+                || snapshot.no_position_qty > 0.
+            {
+                risks.push(pm_control::MaintenanceRisk {
+                    market_id: id.clone(),
+                    expiry_ns: context.expiry_ns,
+                    nonterminal_orders,
+                    has_position: snapshot.yes_position_qty > 0. || snapshot.no_position_qty > 0.,
+                });
+            }
+        }
+        unknown |=
+            session.account.external_orders > 0
+                || session.account.positions.iter().any(|(token, qty)| {
+                    *qty > alloy_primitives::U256::ZERO && !tokens.contains(token)
+                });
+        unknown |= session.assembly.state.records().values().any(|r| {
+            !super::account::terminal(r.status)
+                && r.details
+                    .as_ref()
+                    .is_none_or(|d| !markets.contains_key(&d.intent.market_id))
+        });
+        unknown |= session.assembly.state.records().values().any(|r| {
+            !super::account::terminal(r.status)
+                || r.details.as_ref().is_some_and(|d| {
+                    d.pending_cancel
+                        || d.settlements
+                            .values()
+                            .any(|e| e.phase == super::settlement::Phase::Provisional)
+                })
+        });
+        unknown |= session.assembly.state.transactions().values().any(|t| {
+            !matches!(
+                t.status,
+                super::execution_state::TransactionStatus::Confirmed
+                    | super::execution_state::TransactionStatus::Failed
+            )
+        });
+    }
+    Ok(pm_control::MaintenanceSnapshot {
+        state: control_snapshot(settings, run, now, execution),
+        next_boundary_ns: markets
+            .values()
+            .map(|m| m.snapshots.instruments.context.expiry_ns)
+            .min(),
+        risks,
+        unknown_risk: unknown,
+        account_ready: execution.is_some_and(|s| s.ready(now)),
+    })
+}
+
+fn control_snapshot(
+    settings: &pm_control::Settings,
+    run: &str,
+    now: i64,
+    execution: Option<&super::session::Session>,
+) -> pm_control::Snapshot {
+    pm_control::Snapshot {
+        settings: settings.clone(),
+        run_id: run.into(),
+        timestamp_ns: now,
+        execution_available: execution.is_some(),
+        execution_ready: execution.is_some_and(|s| !s.dry_run() && s.ready(now)),
+        healthy: true,
+        reason: if execution.is_none() {
+            Some("execution_state_unavailable: Predict observation only".into())
+        } else if execution.is_some_and(|s| s.dry_run()) {
+            Some("Predict dry run".into())
+        } else if !execution.is_some_and(|s| s.ready(now)) {
+            Some("Predict account not ready or stale".into())
+        } else {
+            None
+        },
+    }
+}
+fn apply_control(
+    config: &mut RuntimeConfig,
+    settings: &mut pm_control::Settings,
+    markets: &mut BTreeMap<String, Market>,
+    update: &pm_control::Update,
+    now: i64,
+    recorder: &Option<Recorder>,
+    run: &str,
+    execution_available: bool,
+) -> Result<()> {
+    config.validate_venue(false)?;
+    ensure!(
+        update.order_submission_enabled != Some(true)
+            || (execution_available
+                && config.predict_execution.enabled
+                && !config.predict_execution.dry_run),
+        "Predict submission requires available live execution"
+    );
+    ensure!(
+        update.gtc_patch.is_none(),
+        "Predict GTC timing hot updates are not supported"
+    );
+    if let Some(previous) = &settings.request {
+        if previous.request_id == update.request_id {
+            ensure!(previous == update, "request_id already used");
+            return Ok(());
+        }
+    }
+    ensure!(
+        recorder.as_ref().is_none_or(Recorder::audit_healthy),
+        "audit unavailable"
+    );
+    let next = settings.candidate(update, now, execution_available)?;
+    let mut domains = BTreeMap::new();
+    for (id, market) in markets.iter() {
+        let mut strategy = pm_strategies::create_strategy(
+            &next.strategy_name,
+            Some(pm_control::strategy(
+                &next.strategy_name,
+                next.strategy.clone(),
+            )?),
+        )?;
+        strategy.restore_state(market.strategy.snapshot_state())?;
+        domains.insert(id.clone(), strategy);
+    }
+    let directory = config
+        .state_dir
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("control updates require stateDir"))?;
+    pm_control::save(&directory.join("control"), &next)?;
+    for (id, strategy) in domains {
+        markets.get_mut(&id).unwrap().strategy = strategy;
+    }
+    config.strategy = next.strategy.clone();
+    *settings = next;
+    config.order_submission_enabled = settings.order_submission_enabled;
+    if let Some(r) = recorder {
+        r.record_critical(settings.applied_record("control_applied", run, now)?)?;
+    }
+    Ok(())
+}
+fn record_status(
+    recorder: &Option<Recorder>,
+    run: &str,
+    market: &str,
+    reason: &str,
+    now: i64,
+    previous: &mut HashMap<String, String>,
+) -> Result<()> {
+    if previous.get(market).is_none_or(|p| p != reason) {
+        if let Some(r) = recorder {
+            r.record(serde_json::json!({"kind":"decision_status","run_id":run,"venue":"predict","market_id":market,"timestamp_ns":now,"reason":reason,"observation_assumed":true}))?;
+        }
+        previous.insert(market.into(), reason.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn control_cannot_enable_execution_or_mutate_on_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config:RuntimeConfig=serde_json::from_value(serde_json::json!({"venue":"predict","dataConfig":"unused","rvArtifact":"unused","pricingArtifact":"unused","modelKind":"har_fhs"})).unwrap();
+        config.state_dir = Some(dir.path().into());
+        std::fs::write(
+            dir.path().join("predict-observation.json"),
+            serde_json::to_vec(&serde_json::json!({"venue":"predict","traderId":config.trader_id}))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut settings = pm_control::Settings {
+            schema_version: 1,
+            revision: 0,
+            trader_id: config.trader_id.clone(),
+            symbol: config.symbol.clone(),
+            strategy_name: config.strategy_name.clone(),
+            strategy: pm_control::canonical(&config.strategy_name, config.strategy.clone())
+                .unwrap(),
+            gtc: None,
+            order_submission_enabled: false,
+            applied_at_ns: 1,
+            request: None,
+            restart_source: None,
+        };
+        let before = settings.clone();
+        let mut markets = BTreeMap::new();
+        let mut update = pm_control::Update {
+            request_id: "predict-control".into(),
+            expected_revision: 0,
+            strategy_patch: None,
+            gtc_patch: None,
+            order_submission_enabled: Some(true),
+        };
+        assert!(
+            apply_control(
+                &mut config,
+                &mut settings,
+                &mut markets,
+                &update,
+                2,
+                &None,
+                "test",
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(settings, before);
+        assert!(!dir.path().join("control").exists());
+        assert!(!config.execution_available());
+        update.order_submission_enabled = Some(false);
+        apply_control(
+            &mut config,
+            &mut settings,
+            &mut markets,
+            &update,
+            3,
+            &None,
+            "test",
+            false,
+        )
+        .unwrap();
+        assert_eq!(settings.revision, 1);
+        assert!(!control_snapshot(&settings, "test", 3, None).execution_available);
+        let mut saved = settings;
+        saved.revision += 1;
+        saved.order_submission_enabled = true;
+        pm_control::save(&dir.path().join("control"), &saved).unwrap();
+        assert!(crate::control::restore(&mut config).is_err());
+        assert!(!config.order_submission_enabled);
+
+        config.predict_execution = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "dryRun": false,
+            "network": "mainnet",
+            "chainId": 56,
+            "apiBaseUrl": "https://api.predict.fun",
+            "walletAddress": "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf",
+            "stateDir": dir.path().join("execution")
+        }))
+        .unwrap();
+        let mut settings = saved;
+        for enabled in [true, false] {
+            let update = pm_control::Update {
+                request_id: format!("submission-{enabled}"),
+                expected_revision: settings.revision,
+                strategy_patch: None,
+                gtc_patch: None,
+                order_submission_enabled: Some(enabled),
+            };
+            apply_control(
+                &mut config,
+                &mut settings,
+                &mut markets,
+                &update,
+                4,
+                &None,
+                "test",
+                true,
+            )
+            .unwrap();
+            assert_eq!(settings.order_submission_enabled, enabled);
+            assert_eq!(config.order_submission_enabled, enabled);
+            let applied = settings
+                .applied_record("control_applied", "test", 4)
+                .unwrap();
+            let decoded = pm_contracts::monitoring::AppliedSettings::from_record(&applied).unwrap();
+            assert_eq!(decoded.timestamp_ns, Some(4));
+            assert_eq!(decoded.submission_enabled, enabled);
+        }
+    }
+}

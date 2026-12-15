@@ -1,0 +1,33 @@
+{
+  "venue": "predict",
+  "dataConfig": "data.json",
+  "symbol": "btc",
+  "pricingArtifact": "../models/v1/shape",
+  "modelKind": "har_fhs",
+  "factorModels": {
+    "rvMode": "factor",
+    "rvRun": "rv",
+    "runs": [
+      {
+        "id": "rv",
+        "group": "rv",
+        "artifact": "../models/v1/width",
+        "kind": "rv",
+        "maxInputAgeMs": 3000
+      }
+    ]
+  },
+  "strategyName": "taker_ioc_v1",
+  "strategy": {
+    "start_edge": 0.15
+  },
+  "signalCollateral": 1000,
+  "traderId": "PREDICT-V1",
+  "executionClientEnabled": false,
+  "orderSubmissionEnabled": false,
+  "strategyRecording": {
+    "enabled": true
+  },
+  "logDir": "../logs/v1",
+  "stateDir": "../state/v1"
+}

@@ -1,0 +1,366 @@
+use super::{
+    account::{Account, integer},
+    execution_state::{PredictExecutionState, RecoveryStatus},
+    recovery::ReadSnapshot,
+    rest::PredictRest,
+    rpc::{ConfirmedBlock, PredictRpc},
+    settlement::Phase,
+};
+use alloy_primitives::{Address, U256};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+const DUST_WEI: u64 = 10_000_000_000_000_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct InventoryAdjustment {
+    pub sequence: u64,
+    pub account: Address,
+    pub block: ConfirmedBlock,
+    pub previous: HashMap<String, U256>,
+    pub target: HashMap<String, U256>,
+    pub previous_collateral: U256,
+    pub target_collateral: U256,
+    pub reason: String,
+    #[serde(default)]
+    pub covered_settlements: HashSet<(String, String)>,
+    #[serde(default)]
+    pub covered_external_fills: BTreeMap<String, U256>,
+}
+
+pub(crate) struct InventoryProof {
+    pub account: Address,
+    pub block: ConfirmedBlock,
+    pub positions: HashMap<String, U256>,
+    pub collateral: U256,
+    pub contracts: BTreeMap<String, Address>,
+    pub covered_settlements: HashSet<(String, String)>,
+    pub covered_external_fills: BTreeMap<String, U256>,
+}
+
+pub(crate) struct InventoryRequest {
+    positions: HashMap<String, U256>,
+    collateral: U256,
+    contracts: BTreeMap<String, Address>,
+    token_markets: BTreeMap<String, u64>,
+    gross: BTreeMap<String, U256>,
+    confirmed: HashSet<(String, String)>,
+    unresolved: bool,
+    bootstrap: bool,
+    initialized: bool,
+    previous_proof: Option<(ConfirmedBlock, HashSet<(String, String)>)>,
+    created: BTreeMap<String, i64>,
+    external_covered: BTreeMap<String, U256>,
+    signals: HashSet<(String, String)>,
+    observed_hashes: HashSet<String>,
+}
+
+impl InventoryRequest {
+    pub fn signal_hashes(&self) -> impl Iterator<Item = &String> {
+        self.observed_hashes.iter()
+    }
+
+    pub fn needs_external_proof(&self, gross: &BTreeMap<String, U256>) -> bool {
+        !self.signals.is_empty()
+            || gross.iter().any(|(hash, value)| {
+                *value != self.external_covered.get(hash).copied().unwrap_or_default()
+            })
+    }
+
+    pub fn new(account: &Account, state: &PredictExecutionState) -> Result<Self> {
+        let mut request = Self {
+            positions: account.positions.clone(),
+            collateral: account.collateral,
+            contracts: account.token_contracts.clone(),
+            token_markets: BTreeMap::new(),
+            gross: BTreeMap::new(),
+            confirmed: HashSet::new(),
+            unresolved: false,
+            bootstrap: !account.baseline_verified,
+            initialized: account.updated_at_ns > 0,
+            previous_proof: account
+                .last_inventory_adjustment
+                .as_ref()
+                .map(|a| (a.block.clone(), a.covered_settlements.clone())),
+            created: BTreeMap::new(),
+            external_covered: account
+                .last_inventory_adjustment
+                .as_ref()
+                .map(|a| a.covered_external_fills.clone())
+                .unwrap_or_default(),
+            signals: account
+                .external_signals
+                .iter()
+                .flat_map(|(hash, ids)| ids.iter().map(move |id| (hash.clone(), id.clone())))
+                .collect(),
+            observed_hashes: account.external_signals.keys().cloned().collect(),
+        };
+        for r in state.records().values() {
+            let (Some(d), Some(hash)) = (&r.details, &r.order_hash) else {
+                continue;
+            };
+            let hash = hash.to_ascii_lowercase();
+            request.created.insert(hash.clone(), d.created_at_ns);
+            request
+                .token_markets
+                .insert(d.token_id.clone(), d.intent.market_id.parse()?);
+            request.gross.insert(hash.clone(), integer(&d.filled_wei)?);
+            request.unresolved |= matches!(
+                r.status,
+                RecoveryStatus::Unknown | RecoveryStatus::Prepared | RecoveryStatus::Submitted
+            ) || d
+                .settlements
+                .values()
+                .any(|e| e.phase == Phase::Provisional)
+                || (d.settlements.is_empty() && !d.applied_settlement_ids.is_empty());
+            for (id, entry) in &d.settlements {
+                if entry.phase == Phase::Confirmed {
+                    request.confirmed.insert((hash.clone(), id.clone()));
+                }
+            }
+        }
+        for old in state.retired.values() {
+            let hash = old.order_hash.to_ascii_lowercase();
+            request
+                .token_markets
+                .insert(old.token_id.clone(), old.market_id.parse()?);
+            request.gross.insert(hash.clone(), integer(&old.gross)?);
+            for (id, entry) in &old.settlements {
+                if entry.phase == Phase::Confirmed {
+                    request.confirmed.insert((hash.clone(), id.clone()));
+                }
+            }
+        }
+        Ok(request)
+    }
+
+    pub async fn read(
+        mut self,
+        snapshot: &ReadSnapshot,
+        raw_positions: &[serde_json::Value],
+        rest: &PredictRest,
+        rpc: &PredictRpc,
+        wallet: Address,
+    ) -> Result<Option<InventoryProof>> {
+        if self.unresolved || snapshot.pending {
+            return Ok(None);
+        }
+        if snapshot
+            .remote
+            .iter()
+            .filter(|(hash, _)| self.gross.contains_key(*hash))
+            .any(|(hash, remote)| {
+                remote
+                    .as_ref()
+                    .is_none_or(|r| integer(&r.amount_filled).ok() != self.gross.get(hash).copied())
+            })
+        {
+            return Ok(None);
+        }
+        let mut tokens: HashSet<_> = self
+            .positions
+            .keys()
+            .chain(snapshot.positions.keys())
+            .cloned()
+            .collect();
+        let differs = tokens.iter().any(|token| {
+            self.positions
+                .get(token)
+                .copied()
+                .unwrap_or_default()
+                .abs_diff(snapshot.positions.get(token).copied().unwrap_or_default())
+                >= U256::from(DUST_WEI)
+        });
+        for order in snapshot
+            .open
+            .iter()
+            .chain(snapshot.remote.values().filter_map(Option::as_ref))
+        {
+            if self.gross.contains_key(&order.hash().to_ascii_lowercase()) {
+                continue;
+            }
+            self.token_markets
+                .insert(order.token_id().into(), order.market_id);
+            tokens.insert(order.token_id().to_owned());
+        }
+        if !self.bootstrap
+            && !differs
+            && (!self.initialized || self.collateral == snapshot.collateral)
+            && !snapshot.external_unverified
+        {
+            return Ok(None);
+        }
+        for row in raw_positions {
+            if let (Some(token), Some(market)) = (
+                row["outcome"]["onChainId"].as_str(),
+                row["market"]["id"]
+                    .as_u64()
+                    .or_else(|| row["marketId"].as_u64()),
+            ) {
+                self.token_markets.insert(token.into(), market);
+            }
+        }
+        for token in &tokens {
+            if self.contracts.contains_key(token) {
+                continue;
+            }
+            let Some(market) = self.token_markets.get(token) else {
+                return Ok(None);
+            };
+            let Some(metadata) = rest.inventory_market(*market).await? else {
+                return Ok(None);
+            };
+            ensure!(
+                metadata["id"].as_u64() == Some(*market),
+                "Predict inventory market identity mismatch"
+            );
+            let neg = metadata["isNegRisk"]
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("Predict inventory risk metadata missing"))?;
+            let yield_bearing = metadata["isYieldBearing"]
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("Predict inventory yield metadata missing"))?;
+            let outcomes = metadata["outcomes"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("Predict inventory outcomes missing"))?;
+            ensure!(
+                outcomes
+                    .iter()
+                    .filter(|o| o["onChainId"].as_str() == Some(token))
+                    .count()
+                    == 1,
+                "Predict inventory token mapping mismatch"
+            );
+            self.contracts.insert(
+                token.clone(),
+                pm_nautilus::venue::predict::chain::conditional_tokens(
+                    rpc.chain_id(),
+                    neg,
+                    yield_bearing,
+                )?,
+            );
+        }
+        let block = rpc.confirmed_block().await?;
+        let mut required = self.confirmed.clone();
+        let mut coverage = self.confirmed.clone();
+        if let Some((previous, covered)) = &self.previous_proof {
+            if previous.number <= block.number && rpc.canonical(previous).await? {
+                required.retain(|key| !covered.contains(key));
+                coverage.extend(covered.iter().cloned());
+            } else {
+                self.external_covered.clear();
+            }
+        }
+        required.extend(self.signals.iter().cloned());
+        let external_targets: BTreeMap<_, _> = snapshot
+            .external_gross
+            .iter()
+            .filter(|(hash, value)| {
+                **value
+                    != self
+                        .external_covered
+                        .get(*hash)
+                        .copied()
+                        .unwrap_or_default()
+                    || self.signals.iter().any(|(h, _)| h == *hash)
+            })
+            .map(|(hash, value)| (hash.clone(), *value))
+            .collect();
+        if !required.is_empty() || !external_targets.is_empty() {
+            let since = required
+                .iter()
+                .filter_map(|(hash, _)| self.created.get(hash))
+                .min()
+                .map(|ns| (ns / 1_000_000 - 60_000).max(0));
+            let rows = rest
+                .matches(
+                    &wallet.to_checksum(None),
+                    if external_targets.is_empty() {
+                        since
+                    } else {
+                        None
+                    },
+                )
+                .await?;
+            let mut covered = HashSet::new();
+            let mut verified = HashSet::new();
+            let mut external_totals = BTreeMap::<String, U256>::new();
+            let mut external_ids = HashSet::new();
+            for row in &rows {
+                let (Some(id), Some(tx)) = (
+                    row["settlementId"].as_str(),
+                    row["transactionHash"].as_str(),
+                ) else {
+                    continue;
+                };
+                for party in row["makers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(std::iter::once(&row["taker"]))
+                {
+                    let Some(hash) = party["hash"].as_str() else {
+                        continue;
+                    };
+                    let key = (hash.to_ascii_lowercase(), id.to_owned());
+                    if !required.contains(&key) && !external_targets.contains_key(&key.0) {
+                        continue;
+                    }
+                    if !verified.contains(tx) {
+                        if !rpc.included(tx, &block).await? {
+                            return Ok(None);
+                        }
+                        verified.insert(tx.to_owned());
+                    }
+                    coverage.insert(key.clone());
+                    if required.contains(&key) {
+                        covered.insert(key.clone());
+                    }
+                    if external_targets.contains_key(&key.0) && external_ids.insert(key.clone()) {
+                        let value = party["amount"].as_str().ok_or_else(|| {
+                            anyhow::anyhow!("Predict external match amount missing")
+                        })?;
+                        let total = external_totals.entry(key.0).or_default();
+                        *total = total.checked_add(integer(value)?).ok_or_else(|| {
+                            anyhow::anyhow!("Predict external match total overflow")
+                        })?;
+                    }
+                }
+            }
+            if covered != required {
+                return Ok(None);
+            }
+            if external_targets.iter().any(|(hash, value)| {
+                *value != external_totals.get(hash).copied().unwrap_or_default()
+            }) {
+                return Ok(None);
+            }
+        }
+        let mut positions = HashMap::new();
+        for token in tokens {
+            let balance = rpc
+                .outcome_at(self.contracts[&token], wallet, integer(&token)?, &block)
+                .await?;
+            if balance != snapshot.positions.get(&token).copied().unwrap_or_default() {
+                return Ok(None);
+            }
+            positions.insert(token, balance);
+        }
+        let collateral = rpc.collateral_at(wallet, &block).await?;
+        if collateral != snapshot.collateral || !rpc.canonical(&block).await? {
+            return Ok(None);
+        }
+        self.external_covered
+            .extend(snapshot.external_gross.clone());
+        Ok(Some(InventoryProof {
+            account: wallet,
+            block,
+            positions,
+            collateral,
+            contracts: self.contracts,
+            covered_settlements: coverage,
+            covered_external_fills: self.external_covered,
+        }))
+    }
+}

@@ -1,0 +1,1448 @@
+use super::super::super::{
+    account_stream::{AccountStreamMessage, WalletEvent},
+    execution_state::RecoveryStatus,
+};
+use super::*;
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use tokio::sync::Semaphore;
+
+#[derive(Default)]
+struct Http {
+    submit_blocked: AtomicBool,
+    submit_unknown: AtomicBool,
+    cancel_blocked: AtomicBool,
+    get_blocked: AtomicBool,
+    submits: AtomicUsize,
+    cancels: AtomicUsize,
+    gets: AtomicUsize,
+    books: AtomicUsize,
+    matching_disabled: AtomicBool,
+    approval: Mutex<Option<U256>>,
+    removal: Mutex<String>,
+    identities: Mutex<Vec<(String, String)>>,
+    payloads: Mutex<Vec<Value>>,
+}
+
+struct Server {
+    state: Arc<Http>,
+    submit_gate: Arc<Semaphore>,
+    cancel_gate: Arc<Semaphore>,
+    get_gate: Arc<Semaphore>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn server(session: &mut Session) -> Server {
+    let state = Arc::new(Http::default());
+    *state.removal.lock().unwrap() = "rejected".into();
+    let submit_gate = Arc::new(Semaphore::new(0));
+    let cancel_gate = Arc::new(Semaphore::new(0));
+    let get_gate = Arc::new(Semaphore::new(0));
+    let sg = submit_gate.clone();
+    let cg = cancel_gate.clone();
+    let gg = get_gate.clone();
+    let auth_gate = get_gate.clone();
+    let app = Router::new()
+        .route("/v1/auth/message", get(move |State(s): State<Arc<Http>>| {
+            let gate = auth_gate.clone(); async move {
+                s.gets.fetch_add(1, Ordering::SeqCst);
+                if s.get_blocked.load(Ordering::SeqCst) { gate.acquire().await.unwrap().forget(); }
+                Json(json!({"success":true,"data":{"message":"Please sign this message to log in. Fixture"}}))
+            }
+        }))
+        .route("/v1/auth", post(|| async { Json(json!({"success":true,"data":{"token":"local-fixture-token"}})) }))
+        .route("/v1/markets/{id}", get(move |Path(id): Path<u64>, State(s): State<Arc<Http>>| {
+            let gate = gg.clone(); async move {
+                s.gets.fetch_add(1, Ordering::SeqCst);
+                if s.get_blocked.load(Ordering::SeqCst) { gate.acquire().await.unwrap().forget(); }
+                Json(json!({"success":true,"data":{"id":id,"tradingStatus":if s.matching_disabled.load(Ordering::SeqCst) {"MATCHING_NOT_ENABLED"} else {"OPEN"},"feeRateBps":200,"decimalPrecision":2,
+                    "isNegRisk":false,"isYieldBearing":false,"outcomes":[{"indexSet":1,"onChainId":(id*10+1).to_string()},
+                    {"indexSet":2,"onChainId":(id*10+2).to_string()}]}}))
+            }
+        }))
+        .route("/v1/markets/{id}/orderbook", get(|Path(id): Path<u64>, State(s): State<Arc<Http>>| async move {
+            s.books.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"success":true,"data":{"marketId":id,"updateTimestampMs":pm_market_data::time::now_ns()/1_000_000,
+                "asks":[[0.4,0.1]],"bids":[[0.35,0.1]]}}))
+        }))
+        .route("/v1/orders", post(move |State(s): State<Arc<Http>>, Json(body): Json<Value>| {
+            let gate = sg.clone(); async move {
+                let hash = body["data"]["order"]["hash"].as_str().unwrap().to_owned();
+                let id = body["data"]["order"]["salt"].as_str().unwrap().to_owned();
+                s.identities.lock().unwrap().push((id.clone(), hash.clone()));
+                s.payloads.lock().unwrap().push(body);
+                s.submits.fetch_add(1, Ordering::SeqCst);
+                if s.submit_blocked.load(Ordering::SeqCst) { gate.acquire().await.unwrap().forget(); }
+                if s.submit_unknown.load(Ordering::SeqCst) {
+                    return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({"success":false})));
+                }
+                (axum::http::StatusCode::CREATED, Json(json!({"success":true,"data":{"code":"OK","orderId":id,"orderHash":hash}})))
+            }
+        }))
+        .route("/v1/orders/remove", post(move |State(s): State<Arc<Http>>, Json(body): Json<Value>| {
+            let gate = cg.clone(); async move {
+                s.cancels.fetch_add(1, Ordering::SeqCst);
+                if s.cancel_blocked.load(Ordering::SeqCst) { gate.acquire().await.unwrap().forget(); }
+                let mut value = json!({"success":true,"removed":[],"noop":[],"rejected":[]});
+                value[s.removal.lock().unwrap().as_str()] = body["data"]["ids"].clone();
+                Json(value)
+            }
+        }))
+        .route("/rpc", post(|State(s): State<Arc<Http>>, Json(body): Json<Value>| async move {
+            assert_eq!(body["method"], "eth_call", "fixtures must not broadcast");
+            let cap = s.approval.lock().unwrap().unwrap_or(U256::MAX);
+            Json(json!({"jsonrpc":"2.0","id":1,"result":format!("0x{cap:064x}")}))
+        })).with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    session.rest = PredictRest::mock(url.clone());
+    session.rpc = PredictRpc::mock(format!("{url}/rpc"), 56);
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Server {
+        state,
+        submit_gate,
+        cancel_gate,
+        get_gate,
+        task,
+    }
+}
+
+fn intent(session: &Session, market: &str, quantity: f64) -> (TradeIntent, MarketContext) {
+    let mut intent = session.assembly.state.records()["c-1"]
+        .details
+        .as_ref()
+        .unwrap()
+        .intent
+        .clone();
+    intent.market_id = market.into();
+    intent.instrument_id = format!("yes-{market}");
+    intent.limit_price = Some(0.4);
+    intent.quantity = quantity;
+    let now = pm_market_data::time::now_ns();
+    let context = MarketContext {
+        market_id: market.into(),
+        symbol: "BTC".into(),
+        yes_instrument_id: intent.instrument_id.clone(),
+        no_instrument_id: format!("no-{market}"),
+        start_ns: now - 1_000_000_000,
+        expiry_ns: now + 600_000_000_000,
+        strike: 100.,
+        tick_size: Some(0.01),
+        quantity_increment: Some(0.1),
+        min_order_quantity: None,
+    };
+    (intent, context)
+}
+
+async fn until(session: &mut Session, condition: impl Fn(&Session) -> bool) -> Vec<OrderUpdate> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut updates = Vec::new();
+        while !condition(session) {
+            updates.extend(session.poll_requests().unwrap());
+            tokio::task::yield_now().await;
+        }
+        updates
+    })
+    .await
+    .expect("fixture progress blocked")
+}
+
+#[tokio::test]
+async fn actual_start_submit_waits_for_business_ack_and_merges_fill_before_http() {
+    let (mut session, _dir, mut submitted, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    server.state.submit_blocked.store(true, Ordering::SeqCst);
+    let (intent, context) = intent(&session, "456", 2.6);
+    let (id, update) = session.start_submit(&intent, &context).unwrap();
+    assert!(update.is_none());
+    until(&mut session, |_| {
+        server.state.submits.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(
+        session.ledgers["456"].orders()[&id]
+            .acknowledged_ns
+            .is_none()
+    );
+    assert_eq!(
+        session.ledgers["456"].orders()[&id].status,
+        OrderEventStatus::Submitted
+    );
+    let (venue_id, hash) = server.state.identities.lock().unwrap()[0].clone();
+    submitted["orderHash"] = hash.into();
+    submitted["orderId"] = venue_id.into();
+    submitted["settlementId"] = "before-http".into();
+    submitted["fill"] = json!({"executedSizeWei":"1300000000000000000","executedPriceWei":"400000000000000000","executedValueWei":"520000000000000000"});
+    session.account_stream = Some(AccountStream::mock(vec![AccountStreamMessage::Event(
+        WalletEvent::parse(submitted).unwrap(),
+    )]));
+    let events = session.poll().await.unwrap();
+    assert_eq!(events[0].status, OrderEventStatus::PartiallyFilled);
+    assert!(
+        session.ledgers["456"].orders()[&id]
+            .acknowledged_ns
+            .is_some()
+    );
+    assert_eq!(server.submit_gate.available_permits(), 0);
+    server.submit_gate.add_permits(1);
+    until(&mut session, |s| s.requests.is_empty()).await;
+    let record = &session.assembly.state.records()[&id];
+    assert_eq!(
+        record.details.as_ref().unwrap().order_status,
+        OrderEventStatus::PartiallyFilled
+    );
+    assert_eq!(
+        session.ledgers["456"].orders()[&id].filled,
+        super::super::super::account::units(session.account.positions["4561"]).unwrap()
+    );
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn receipt_alone_is_not_ack_and_rejection_is_separate() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let _server = server(&mut session).await;
+    let (intent, context) = intent(&session, "456", 1.3);
+    let (id, _) = session.start_submit(&intent, &context).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    let d = session.assembly.state.records()[&id]
+        .details
+        .as_ref()
+        .unwrap();
+    assert!(d.order_id.is_some());
+    assert!(d.execution_evidence.accepted_source.is_none());
+    assert!(
+        session.ledgers["456"].orders()[&id]
+            .acknowledged_ns
+            .is_none()
+    );
+    let event = json!({"type":"orderNotAccepted","orderHash":session.assembly.state.records()[&id].order_hash,
+        "orderId":d.order_id,"timestamp":1794050000000i64,"reason":"rejectedPostOnly"});
+    let update = session
+        .apply_execution_event(&WalletEvent::parse(event).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.status, OrderEventStatus::Rejected);
+    assert_eq!(update.reason, "rejectedPostOnly");
+    assert!(
+        session.ledgers["456"].orders()[&id]
+            .acknowledged_ns
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn slow_cancel_and_dense_poll_keep_other_market_and_fills_live() {
+    let (mut session, _dir, submitted, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    server.state.cancel_blocked.store(true, Ordering::SeqCst);
+    session.cancel_policy.cancel_retry_interval_ms = 1;
+    session.assembly.state.enable_audit();
+    session.start_cancel("c-1").unwrap();
+    let writes = session.assembly.state.drain_audit();
+    assert_eq!(writes.len(), 1);
+    let saved = writes[0].details.as_ref().unwrap();
+    assert!(saved.pending_cancel);
+    assert_eq!(saved.execution_evidence.cancel_attempts, 1);
+    until(&mut session, |_| {
+        server.state.cancels.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    for _ in 0..100 {
+        session.poll().await.unwrap();
+        session.start_cancel("c-1").unwrap();
+    }
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(session.ledgers["123"].orders()["c-1"].cancel_attempts, 1);
+    let (intent, context) = intent(&session, "456", 1.3);
+    let (id, _) = session.start_submit(&intent, &context).unwrap();
+    until(&mut session, |s| {
+        s.assembly
+            .state
+            .records()
+            .get(&id)
+            .and_then(|r| r.details.as_ref())
+            .is_some_and(|d| d.order_id.is_some())
+    })
+    .await;
+    session.account_stream = Some(AccountStream::mock(vec![AccountStreamMessage::Event(
+        WalletEvent::parse(submitted).unwrap(),
+    )]));
+    session.poll().await.unwrap();
+    assert!(session.account.positions["123"] > U256::ZERO);
+    assert!(session.ready(pm_market_data::time::now_ns()));
+    assert_eq!(server.cancel_gate.available_permits(), 0);
+    server.cancel_gate.add_permits(1);
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(
+        session.assembly.state.records()["c-1"].status,
+        RecoveryStatus::Filled
+    );
+    assert!(session.ledgers["123"].due_cancels(i64::MAX).is_empty());
+    let events = session.drain_commands();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].reason, "locked");
+}
+
+#[tokio::test]
+async fn slow_get_and_bounded_queue_do_not_block_account_events() {
+    let (mut session, _dir, submitted, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    server.state.get_blocked.store(true, Ordering::SeqCst);
+    let (intent, context) = intent(&session, "456", 1.3);
+    for _ in 0..MAX_REQUESTS {
+        assert!(session.start_submit(&intent, &context).unwrap().1.is_none());
+    }
+    let (denied_id, denied) = session.start_submit(&intent, &context).unwrap();
+    assert_eq!(denied.unwrap().reason, "request_queue_full");
+    assert_eq!(session.requests.len(), MAX_REQUESTS);
+    assert_eq!(
+        session.assembly.state.records()[&denied_id]
+            .details
+            .as_ref()
+            .unwrap()
+            .order_status,
+        OrderEventStatus::Denied
+    );
+    session.account_stream = Some(AccountStream::mock(vec![AccountStreamMessage::Event(
+        WalletEvent::parse(submitted).unwrap(),
+    )]));
+    session.poll().await.unwrap();
+    assert!(session.account.positions["123"] > U256::ZERO);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+    assert_eq!(server.get_gate.available_permits(), 0);
+    session.closing = true;
+    server.get_gate.add_permits(MAX_REQUESTS);
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn competing_preparations_recheck_balance_and_finite_permission_before_send() {
+    for finite_permission in [false, true] {
+        let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+        let server = server(&mut session).await;
+        if finite_permission {
+            *server.state.approval.lock().unwrap() = Some(U256::from(4_000_000_000_000_000_000u64));
+        }
+        let (intent, context) = intent(&session, "456", 6.0);
+        if finite_permission {
+            session.account.collateral = U256::from(100u64) * U256::from(10u64).pow(U256::from(18));
+            session
+                .account
+                .recompute_available(&session.assembly.state)
+                .unwrap();
+        }
+        let (first, _) = session.start_submit(&intent, &context).unwrap();
+        let (second, _) = session.start_submit(&intent, &context).unwrap();
+        let updates = until(&mut session, |s| s.requests.is_empty()).await;
+        assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            updates
+                .iter()
+                .filter(|u| u.status == OrderEventStatus::Denied)
+                .count(),
+            1
+        );
+        assert!(session.account.free_collateral >= 0.);
+        assert_ne!(
+            session.assembly.state.records()[&first].status == RecoveryStatus::Unknown,
+            session.assembly.state.records()[&second].status == RecoveryStatus::Unknown
+        );
+    }
+}
+
+#[tokio::test]
+async fn instrument_refresh_reuses_unchanged_metadata_and_discards_late_response() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let now = pm_market_data::time::now_ns();
+    let mut m: PredictMarket = serde_json::from_value(json!({
+        "market_id":"456", "slug":"btc", "category_id":"1", "start_ns":now,
+        "expiry_ns":now+300_000_000_000i64, "yes_id":"yes-456", "no_id":"no-456",
+        "price_feed_id":1,"symbol":"btc", "decimal_precision":2, "trading_enabled":true
+    }))
+    .unwrap();
+    server.state.get_blocked.store(true, Ordering::SeqCst);
+    session.start_prepare_market(&m).unwrap();
+    session.start_prepare_market(&m).unwrap();
+    until(&mut session, |_| {
+        server.state.gets.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    m.yes_id = "new-yes".into();
+    server.state.get_blocked.store(false, Ordering::SeqCst);
+    session.start_prepare_market(&m).unwrap();
+    until(&mut session, |s| s.markets.contains_key("456")).await;
+    server.get_gate.add_permits(1);
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert!(session.markets["456"].matches_instruments("new-yes", "no-456", m.expiry_ns));
+    session.prepare_probe_buy("456").await.unwrap();
+    assert!(
+        !session
+            .wallet
+            .permission_snapshot(&session.assembly.state)
+            .unwrap()
+            .is_empty()
+    );
+    session.start_prepare_market(&m).unwrap();
+    assert!(session.requests.is_empty());
+    assert_eq!(server.state.gets.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn accepted_and_immediate_cancel_share_one_sync_and_reopen_with_both_facts() {
+    use super::super::super::execution_state::PredictExecutionState;
+    let (mut session, dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    session.use_external_cancel_trigger();
+    let (intent, context) = intent(&session, "456", 1.3);
+    let (id, _) = session.start_submit(&intent, &context).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    let record = &session.assembly.state.records()[&id];
+    let event = json!({"type":"orderAccepted","orderHash":record.order_hash,
+        "orderId":record.details.as_ref().unwrap().order_id,"timestamp":pm_market_data::time::now_ns()/1_000_000});
+    let before = session.assembly.state.journal_syncs;
+    assert_eq!(
+        deliver(&mut session, event)[0].status,
+        OrderEventStatus::Accepted
+    );
+    assert_eq!(session.assembly.state.journal_syncs, before);
+    session.start_cancel(&id).unwrap();
+    assert_eq!(session.assembly.state.journal_syncs, before + 1);
+    let identity =
+        serde_json::from_slice(&std::fs::read(dir.path().join("predict-execution.json")).unwrap())
+            .unwrap();
+    drop(session);
+    let reopened = PredictExecutionState::open(dir.path(), &identity).unwrap();
+    let d = reopened.records()[&id].details.as_ref().unwrap();
+    assert_eq!(
+        d.execution_evidence.accepted_source.as_deref(),
+        Some("wallet_order_accepted")
+    );
+    assert!(d.pending_cancel);
+    assert_eq!(d.execution_evidence.cancel_attempts, 1);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn terminal_sync_skips_submit_ack_and_cancel_until_confirmed() {
+    use super::super::super::execution_state::PredictExecutionState;
+    let (mut session, dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    session.use_external_cancel_trigger();
+    session.assembly.state.sync_on_terminal = true;
+    let before = session.assembly.state.journal_syncs;
+    let (intent, context) = intent(&session, "456", 1.3);
+    let (id, _) = session.start_submit(&intent, &context).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    let record = &session.assembly.state.records()[&id];
+    let mut event = json!({"type":"orderAccepted","orderHash":record.order_hash,
+        "orderId":record.details.as_ref().unwrap().order_id,"timestamp":pm_market_data::time::now_ns()/1_000_000});
+    assert_eq!(
+        deliver(&mut session, event.clone())[0].status,
+        OrderEventStatus::Accepted
+    );
+    session.assembly.state.flush_accept().unwrap();
+    session.start_cancel(&id).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+    event["type"] = "orderCancelled".into();
+    assert!(deliver(&mut session, event.clone()).is_empty());
+    assert_eq!(session.assembly.state.journal_syncs, before);
+    event["reason"] = "selfTradePrevention".into();
+    assert_eq!(
+        deliver(&mut session, event)[0].status,
+        OrderEventStatus::Canceled
+    );
+    assert_eq!(session.assembly.state.journal_syncs, before + 1);
+    let identity =
+        serde_json::from_slice(&std::fs::read(dir.path().join("predict-execution.json")).unwrap())
+            .unwrap();
+    drop(session);
+    let reopened = PredictExecutionState::open(dir.path(), &identity).unwrap();
+    assert_eq!(reopened.records()[&id].status, RecoveryStatus::Canceled);
+    let d = reopened.records()[&id].details.as_ref().unwrap();
+    assert_eq!(d.execution_evidence.cancel_attempts, 1);
+    assert!(d.execution_evidence.accepted_source.is_some());
+}
+
+#[tokio::test]
+async fn journal_failure_is_a_send_barrier() {
+    let (mut session, dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let (intent, context) = intent(&session, "456", 1.3);
+    session.start_submit(&intent, &context).unwrap();
+    let journal = dir.path().join("execution-recovery.jsonl");
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if session.poll_requests().is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+    assert!(!session.ready(pm_market_data::time::now_ns()));
+}
+
+#[test]
+fn lock_deadline_requires_server_clock_and_uses_raw_rfc3339() {
+    let details = |until: Value, date: Value| {
+        std::collections::BTreeMap::from([
+            ("removalLockedUntil".into(), until),
+            ("httpDate".into(), date),
+        ])
+    };
+    let date = json!("Sat, 07 Nov 2026 12:00:00 GMT");
+    assert_eq!(
+        super::super::super::rest::removal_delay_ns(&details(
+            json!("2026-11-07T12:00:00.150Z"),
+            date.clone()
+        )),
+        Some(150_000_000)
+    );
+    for until in [Value::Null, json!("nonsense"), json!("1794052800")] {
+        assert_eq!(
+            super::super::super::rest::removal_delay_ns(&details(until, date.clone())),
+            None
+        );
+    }
+    assert_eq!(
+        super::super::super::rest::removal_delay_ns(&details(
+            json!("2026-11-07T12:00:00.150Z"),
+            Value::Null
+        )),
+        None
+    );
+}
+
+#[tokio::test]
+async fn known_lock_survives_ack_and_manual_cancel_but_not_other_market() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let mut record = session.assembly.state.records()["c-1"].clone();
+    let e = &mut record.details.as_mut().unwrap().execution_evidence;
+    e.lock_received_ns = Some(pm_market_data::time::now_ns());
+    e.lock_delay_ns = Some(300_000_000_000);
+    e.venue_details
+        .insert("removalLockedUntil".into(), json!("2026-11-07T12:05:00Z"));
+    session.assembly.state.append(&record).unwrap();
+    session.start_cancel("c-1").unwrap();
+    session
+        .ledgers
+        .get_mut("123")
+        .unwrap()
+        .arm_ack_cancel("c-1", i64::MAX - 1)
+        .unwrap();
+    for _ in 0..10 {
+        session.start_cancel("c-1").unwrap();
+        session.poll().await.unwrap();
+    }
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 0);
+    assert_eq!(session.ledgers["123"].orders()["c-1"].cancel_attempts, 0);
+    let (intent, context) = intent(&session, "456", 1.3);
+    session.start_submit(&intent, &context).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+    session.lock_deadlines.clear();
+    session.refresh_deadlines();
+    assert!(session.lock_deadlines["c-1"].1 > Instant::now());
+}
+
+fn deliver(session: &mut Session, event: Value) -> Vec<OrderUpdate> {
+    session.account_stream = Some(AccountStream::mock(vec![AccountStreamMessage::Event(
+        WalletEvent::parse(event).unwrap(),
+    )]));
+    session.apply_stream_messages().unwrap()
+}
+
+#[tokio::test]
+async fn authenticated_failure_reverses_only_its_settlement_and_is_restart_idempotent() {
+    use super::super::super::{
+        account::Account,
+        settlement::{Phase, Source},
+    };
+    let (mut session, _dir, first, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let mut record = session.assembly.state.records()["c-1"].clone();
+    let d = record.details.as_mut().unwrap();
+    d.intent.quantity = 2.6;
+    d.taker_amount = "2600000000000000000".into();
+    d.maker_amount = "2501200000000000000".into();
+    session.assembly.state.append(&record).unwrap();
+    deliver(&mut session, first.clone());
+    let one = session.account.positions["123"];
+    let mut second = first.clone();
+    second["settlementId"] = "second".into();
+    deliver(&mut session, second);
+    assert_eq!(session.account.positions["123"], one * U256::from(2));
+    let mut failed = first;
+    failed["type"] = "orderTransactionFailed".into();
+    failed.as_object_mut().unwrap().remove("isMaker");
+    let updates = deliver(&mut session, failed.clone());
+    assert_eq!(updates.len(), 1);
+    assert!(updates[0].fill_correction.is_some());
+    assert_eq!(session.account.positions["123"], one);
+    let d = session.assembly.state.records()["c-1"]
+        .details
+        .as_ref()
+        .unwrap();
+    let failed_entry = d
+        .settlements
+        .values()
+        .find(|e| e.phase == Phase::Failed)
+        .unwrap();
+    assert_eq!(failed_entry.evidence.source, Source::Wallet);
+    assert_eq!(failed_entry.evidence.verified, Some(Phase::Failed));
+    assert!(!d.needs_verification(session.assembly.state.session_id));
+    assert_eq!(d.order_status, OrderEventStatus::PartiallyFilled);
+    assert!(deliver(&mut session, failed).is_empty());
+    let mut restored = Account::default();
+    restored.restore_baseline(&session.assembly.state).unwrap();
+    assert_eq!(restored.positions, session.account.positions);
+    assert_eq!(restored.free_collateral, session.account.free_collateral);
+    assert_eq!(server.state.gets.load(Ordering::SeqCst), 0);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn failure_first_keeps_tombstone_allows_rematch_and_quarantines_terminal_conflict() {
+    use super::super::super::settlement::Phase;
+    let (mut session, _dir, first, success) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let mut failed = first.clone();
+    failed["type"] = "orderTransactionFailed".into();
+    failed.as_object_mut().unwrap().remove("isMaker");
+    deliver(&mut session, failed.clone());
+    assert_eq!(
+        session
+            .account
+            .positions
+            .get("123")
+            .copied()
+            .unwrap_or_default(),
+        U256::ZERO
+    );
+    assert!(deliver(&mut session, first.clone()).is_empty());
+    assert!(deliver(&mut session, failed).is_empty());
+    let mut rematch = first;
+    rematch["settlementId"] = "rematched".into();
+    deliver(&mut session, rematch);
+    let quantity = session.account.positions["123"];
+    let conflict = deliver(&mut session, success);
+    assert!(!conflict[0].reason.is_empty());
+    assert_eq!(session.account.positions["123"], quantity);
+    let d = session.assembly.state.records()["c-1"]
+        .details
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        d.settlements
+            .values()
+            .filter(|e| e.phase == Phase::Failed)
+            .count(),
+        1
+    );
+    assert!(d.needs_verification(session.assembly.state.session_id));
+    assert_eq!(server.state.gets.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn success_is_authoritative_once_and_conflicting_failure_never_rolls_it_back() {
+    let (mut session, _dir, first, success) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    deliver(&mut session, success.clone());
+    let before = (
+        session.account.positions.clone(),
+        session.account.collateral,
+        session.account.free_collateral,
+    );
+    assert!(deliver(&mut session, success).is_empty());
+    let mut failed = first;
+    failed["type"] = "orderTransactionFailed".into();
+    assert!(!deliver(&mut session, failed)[0].reason.is_empty());
+    assert_eq!(
+        before,
+        (
+            session.account.positions.clone(),
+            session.account.collateral,
+            session.account.free_collateral
+        )
+    );
+    assert_eq!(server.state.gets.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn legacy_ack_and_market_plan_never_invent_acceptance_or_economic_effects() {
+    let (mut session, _dir, mut plan, _) = super::super::tests::capture_fixture();
+    let _server = server(&mut session).await;
+    let mut record = session.assembly.state.records()["c-1"].clone();
+    record.details.as_mut().unwrap().execution_evidence = Default::default();
+    session.assembly.state.append(&record).unwrap();
+    session.sync_orders().unwrap();
+    let replay = session.replay("123").unwrap();
+    assert_eq!(replay[0].1.status, OrderEventStatus::Submitted);
+    assert!(
+        session.ledgers["123"].orders()["c-1"]
+            .acknowledged_ns
+            .is_none()
+    );
+    assert!(
+        session.assembly.state.records()["c-1"]
+            .details
+            .as_ref()
+            .unwrap()
+            .needs_verification(session.assembly.state.session_id)
+    );
+    plan["type"] = "orderMarketMatchPlan".into();
+    assert!(deliver(&mut session, plan).is_empty());
+    assert!(session.account.positions.is_empty());
+    assert!(session.account.ready);
+}
+
+#[tokio::test]
+async fn removal_results_preserve_order_and_reopen_command_evidence_in_both_modes() {
+    use super::super::super::execution_state::{PredictExecutionState, PredictStateIdentity};
+    for account_mode in [false, true] {
+        for (response, reason) in [
+            ("removed", "removed_pending_terminal"),
+            ("noop", "noop_pending_terminal"),
+            ("rejected", "locked"),
+            ("unknown", "unknown"),
+        ] {
+            for deadline in [None, Some(Value::Null), Some(json!("2026-11-07T12:00:00Z"))] {
+                let (mut session, dir, _, _) =
+                    super::super::tests::capture_fixture_mode(account_mode);
+                let server = server(&mut session).await;
+                *server.state.removal.lock().unwrap() = response.into();
+                let mut record = session.assembly.state.records()["c-1"].clone();
+                if let Some(raw) = &deadline {
+                    record
+                        .details
+                        .as_mut()
+                        .unwrap()
+                        .execution_evidence
+                        .venue_details
+                        .insert("removalLockedUntil".into(), raw.clone());
+                }
+                session.assembly.state.append(&record).unwrap();
+                let before = (
+                    session.account.free_collateral,
+                    session.account.positions.clone(),
+                );
+                session.start_cancel("c-1").unwrap();
+                until(&mut session, |s| s.requests.is_empty()).await;
+                let commands = session.drain_commands();
+                assert_eq!(commands.len(), 2);
+                assert_eq!(commands[1].reason, reason);
+                assert_eq!(
+                    commands[1].venue_details.get("removalLockedUntil"),
+                    deadline.as_ref()
+                );
+                assert_eq!(
+                    session.assembly.state.records()["c-1"].status,
+                    RecoveryStatus::Accepted
+                );
+                assert_eq!(
+                    before,
+                    (
+                        session.account.free_collateral,
+                        session.account.positions.clone()
+                    )
+                );
+                assert!(session.ready(pm_market_data::time::now_ns()));
+                assert_eq!(server.state.gets.load(Ordering::SeqCst), 0);
+                let identity: PredictStateIdentity = serde_json::from_slice(
+                    &std::fs::read(dir.path().join("predict-execution.json")).unwrap(),
+                )
+                .unwrap();
+                let saved = session.assembly.state.records()["c-1"].clone();
+                drop(session);
+                let state = PredictExecutionState::open(dir.path(), &identity).unwrap();
+                assert_eq!(state.records()["c-1"], saved);
+                assert_eq!(
+                    state.records()["c-1"]
+                        .details
+                        .as_ref()
+                        .unwrap()
+                        .execution_evidence
+                        .cancel_attempts,
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_cancel_waits_for_authoritative_terminal_and_late_fill_is_retained() {
+    let (mut session, _dir, submitted, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    session.start_cancel("c-1").unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    let record = session.assembly.state.records()["c-1"].clone();
+    let control = json!({"type":"orderCancelled","orderHash":record.order_hash,
+        "orderId":record.details.as_ref().unwrap().order_id,"timestamp":1794050000000i64});
+    assert!(deliver(&mut session, control.clone()).is_empty());
+    assert_eq!(
+        session.assembly.state.records()["c-1"].status,
+        RecoveryStatus::Accepted
+    );
+    let mut cancelled = control;
+    cancelled["reason"] = "selfTradePrevention".into();
+    assert_eq!(
+        deliver(&mut session, cancelled.clone())[0].status,
+        OrderEventStatus::Canceled
+    );
+    assert!(deliver(&mut session, cancelled).is_empty());
+    deliver(&mut session, submitted);
+    assert!(session.account.positions["123"] > U256::ZERO);
+    assert_eq!(server.state.gets.load(Ordering::SeqCst), 0);
+    assert!(session.ledgers["123"].due_cancels(i64::MAX).is_empty());
+}
+
+#[tokio::test]
+async fn deferred_cancel_persists_intent_without_dispatch() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    session.cancel_backoff.insert(
+        "c-1".into(),
+        CancelGate::RetryAt(Instant::now() + Duration::from_secs(60)),
+    );
+    session.start_cancel("c-1").unwrap();
+    let saved = session.assembly.state.records()["c-1"]
+        .details
+        .as_ref()
+        .unwrap();
+    assert!(saved.pending_cancel);
+    assert_eq!(saved.execution_evidence.cancel_attempts, 0);
+    assert!(session.requests.is_empty());
+}
+
+#[tokio::test]
+async fn cancel_observation_capacity_never_counts_an_unsent_request() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let command = session
+        .account
+        .begin_cancel(&mut session.assembly.state, "c-1", 1)
+        .unwrap()
+        .unwrap();
+    for _ in 0..128 {
+        session.command_updates.push_back(command.clone());
+    }
+    session.start_cancel("c-1").unwrap();
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        session.assembly.state.records()["c-1"]
+            .details
+            .as_ref()
+            .unwrap()
+            .execution_evidence
+            .cancel_attempts,
+        1
+    );
+    assert!(session.requests.is_empty());
+}
+
+#[tokio::test]
+async fn legacy_state_reopens_without_inventing_ack_or_reusing_another_account() {
+    use super::super::super::execution_state::{PredictExecutionState, PredictStateIdentity};
+    for account_mode in [false, true] {
+        let (mut session, dir, submitted, _) =
+            super::super::tests::capture_fixture_mode(account_mode);
+        deliver(&mut session, submitted);
+        let mut record = session.assembly.state.records()["c-1"].clone();
+        let d = record.details.as_mut().unwrap();
+        d.execution_evidence = Default::default();
+        d.pending_cancel = true;
+        for entry in d.settlements.values_mut() {
+            entry.evidence.source = super::super::super::settlement::Source::Stream;
+            entry.evidence.verified = None;
+            entry.evidence.reported_terminal = None;
+        }
+        session.assembly.state.append(&record).unwrap();
+        let identity: PredictStateIdentity = serde_json::from_slice(
+            &std::fs::read(dir.path().join("predict-execution.json")).unwrap(),
+        )
+        .unwrap();
+        drop(session);
+        let state = PredictExecutionState::open(dir.path(), &identity).unwrap();
+        let d = state.records()["c-1"].details.as_ref().unwrap();
+        assert!(d.execution_evidence.accepted_source.is_none());
+        assert!(d.pending_cancel);
+        assert_eq!(d.execution_evidence.cancel_attempts, 0);
+        assert!(d.needs_verification(state.session_id));
+        assert_eq!(state.records()["c-1"], record);
+        drop(state);
+        let mut other = identity;
+        other.maker_address = "0x0000000000000000000000000000000000000001".into();
+        assert!(PredictExecutionState::open(dir.path(), &other).is_err());
+    }
+}
+
+#[tokio::test]
+async fn invalid_wallet_or_missing_settlement_identity_cannot_authorize_a_failure() {
+    for field in ["settlementId", "orderHash", "walletAddress"] {
+        let (mut session, _dir, first, _) = super::super::tests::capture_fixture();
+        deliver(&mut session, first.clone());
+        let before = session.account.positions.clone();
+        let mut failed = first;
+        failed["type"] = "orderTransactionFailed".into();
+        if field == "walletAddress" {
+            failed[field] = "0x0000000000000000000000000000000000000001".into();
+        } else {
+            failed.as_object_mut().unwrap().remove(field);
+            if field == "orderHash" {
+                failed.as_object_mut().unwrap().remove("orderId");
+            }
+        }
+        if let Ok(event) = WalletEvent::parse(failed) {
+            let _ = session.apply_execution_event(&event);
+        }
+        assert_eq!(session.account.positions, before);
+    }
+}
+
+#[tokio::test]
+async fn reauthentication_network_wait_does_not_block_wallet_economic_events() {
+    let (mut session, _dir, first, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    server.state.get_blocked.store(true, Ordering::SeqCst);
+    session.start_reauthentication();
+    until(&mut session, |_| {
+        server.state.gets.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(session.reauth_attempted);
+    deliver(&mut session, first);
+    assert!(session.account.positions["123"] > U256::ZERO);
+    assert_eq!(server.get_gate.available_permits(), 0);
+    server.get_gate.add_permits(1);
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert!(session.rest.auth_token().is_some());
+    assert!(!session.reauth_attempted);
+}
+
+#[tokio::test]
+async fn shutdown_schedules_late_receipt_without_resubmitting_or_faking_terminal() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    session.cancel_policy.cancel_retry_interval_ms = 60_000;
+    server.state.submit_blocked.store(true, Ordering::SeqCst);
+    let (intent, context) = intent(&session, "456", 1.3);
+    let (id, _) = session.start_submit(&intent, &context).unwrap();
+    until(&mut session, |_| {
+        server.state.submits.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    server.submit_gate.add_permits(1);
+    assert!(
+        session
+            .cancel_all()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("journal retained")
+    );
+    let d = session.assembly.state.records()[&id]
+        .details
+        .as_ref()
+        .unwrap();
+    assert!(d.pending_cancel);
+    assert!(d.order_id.is_some());
+    assert_eq!(d.execution_evidence.cancel_attempts, 1);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+    assert!(server.state.cancels.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn slow_submit_preserves_independent_market_admission_before_http_release() {
+    let (mut session, _dir, mut first, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    server.state.submit_blocked.store(true, Ordering::SeqCst);
+    let (a, ca) = intent(&session, "456", 1.3);
+    let (id, _) = session.start_submit(&a, &ca).unwrap();
+    let dispatched = until(&mut session, |_| {
+        server.state.submits.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(dispatched.iter().any(|u| u.client_order_id == id
+        && u.status == OrderEventStatus::Submitted
+        && u.reason == "local_dispatched"));
+    server.state.submit_blocked.store(false, Ordering::SeqCst);
+    let (b, cb) = intent(&session, "789", 1.3);
+    let (other, _) = session.start_submit(&b, &cb).unwrap();
+    until(&mut session, |s| {
+        s.assembly
+            .state
+            .records()
+            .get(&other)
+            .and_then(|r| r.details.as_ref())
+            .is_some_and(|d| d.order_id.is_some())
+    })
+    .await;
+    first["type"] = "orderTransactionSubmitted".into();
+    deliver(&mut session, first);
+    assert!(session.account.positions["123"] > U256::ZERO);
+    assert!(
+        session.assembly.state.records()[&id]
+            .details
+            .as_ref()
+            .unwrap()
+            .order_id
+            .is_none()
+    );
+    assert_eq!(server.submit_gate.available_permits(), 0);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 2);
+    server.submit_gate.add_permits(1);
+    until(&mut session, |s| s.requests.is_empty()).await;
+}
+
+#[tokio::test]
+async fn configured_market_slippage_is_checked_against_free_collateral_before_post() {
+    for account_mode in [false, true] {
+        let (mut session, _dir, _, _) = super::super::tests::capture_fixture_mode(account_mode);
+        let server = server(&mut session).await;
+        session.config.slippage_bps = 100;
+        // 原单占用 1.2506，只剩 1.04；无滑点可买 2.6 股，1% 滑点则资金不足。
+        session.account.collateral =
+            super::super::super::account::integer("2290600000000000000").unwrap();
+        session
+            .account
+            .recompute_available(&session.assembly.state)
+            .unwrap();
+        let (mut order, context) = intent(&session, "456", 2.6);
+        order.order_kind = OrderKind::Market;
+        order.time_in_force = pm_contracts::TimeInForce::Ioc;
+        order.limit_price = None;
+        let (id, _) = session.start_submit(&order, &context).unwrap();
+        let mut updates = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.requests.is_empty() && Instant::now() < deadline {
+            updates.extend(session.poll_requests().unwrap());
+            tokio::task::yield_now().await;
+        }
+        assert!(session.requests.is_empty());
+        let denial = updates.iter().find(|u| u.client_order_id == id).unwrap();
+        assert_eq!(denial.status, OrderEventStatus::Denied);
+        assert_eq!(denial.reason, "insufficient_free_collateral");
+        assert!(session.assembly.state.records()[&id].order_hash.is_none());
+        assert_eq!(server.state.books.load(Ordering::SeqCst), 1);
+        assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn order_options_reach_http_and_keep_venue_rejection_and_ack_boundaries() {
+    use pm_contracts::TimeInForce;
+    for account_mode in [false, true] {
+        for (kind, tif, post_only) in [
+            (OrderKind::Limit, TimeInForce::Gtc, true),
+            (OrderKind::Limit, TimeInForce::Gtd, true),
+            (OrderKind::Market, TimeInForce::Ioc, false),
+            (OrderKind::Market, TimeInForce::Fok, false),
+        ] {
+            let (mut session, _dir, _, _) = super::super::tests::capture_fixture_mode(account_mode);
+            let server = server(&mut session).await;
+            session.config.slippage_bps = 100;
+            server
+                .state
+                .matching_disabled
+                .store(post_only, Ordering::SeqCst);
+            let (mut order, context) = intent(&session, "456", 2.6);
+            order.order_kind = kind;
+            order.time_in_force = tif;
+            order.post_only = post_only;
+            if kind == OrderKind::Market {
+                order.limit_price = None;
+            }
+            if tif == TimeInForce::Gtd {
+                order.valid_until_ns = Some(context.expiry_ns);
+            }
+            let (id, immediate) = session.start_submit(&order, &context).unwrap();
+            assert!(immediate.is_none());
+            until(&mut session, |s| s.requests.is_empty()).await;
+            assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+            let payload = server.state.payloads.lock().unwrap()[0].clone();
+            let data = &payload["data"];
+            if post_only {
+                assert_eq!(data["strategy"], "LIMIT");
+                assert_eq!(data["isPostOnly"], true);
+                assert!(data.get("isFillOrKill").is_none());
+                assert_eq!(server.state.books.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(data["strategy"], "MARKET");
+                assert_eq!(data["isFillOrKill"], tif == TimeInForce::Fok);
+                assert!(data.get("isPostOnly").is_none());
+                assert_eq!(data["slippageBps"], "100");
+                assert_eq!(data["isMinAmountOut"], false);
+                assert_eq!(data["order"]["takerAmount"], "2600000000000000000");
+                assert_eq!(data["order"]["makerAmount"], "1050400000000000000");
+                assert_eq!(server.state.books.load(Ordering::SeqCst), 1);
+            }
+            let record = session.assembly.state.records()[&id].clone();
+            let details = record.details.as_ref().unwrap();
+            assert_eq!(details.intent, order);
+            assert!(details.execution_evidence.accepted_source.is_none());
+            assert!(
+                session.ledgers["456"].orders()[&id]
+                    .acknowledged_ns
+                    .is_none()
+            );
+            let reason = if post_only {
+                "rejectedPostOnly"
+            } else {
+                "noMarketMatch"
+            };
+            let rejection = json!({"type":"orderNotAccepted","orderHash":record.order_hash,
+                "orderId":details.order_id,"timestamp":pm_market_data::time::now_ns()/1_000_000,"reason":reason});
+            let updates = deliver(&mut session, rejection.clone());
+            assert_eq!(updates[0].status, OrderEventStatus::Rejected);
+            assert_eq!(updates[0].reason, reason);
+            assert!(deliver(&mut session, rejection).is_empty());
+            assert!(
+                session.ledgers["456"].orders()[&id]
+                    .acknowledged_ns
+                    .is_none()
+            );
+            assert_eq!(
+                session.ledgers["456"]
+                    .snapshot(pm_market_data::time::now_ns())
+                    .pending_yes_qty,
+                0.
+            );
+            assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+            assert_eq!(server.state.cancels.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn market_ioc_partial_cancel_and_fok_fill_keep_quantity_and_recovery() {
+    use super::super::super::{account, execution_state::PredictExecutionState, rest::Lookup};
+    use pm_contracts::TimeInForce;
+    for account_mode in [false, true] {
+        for tif in [TimeInForce::Ioc, TimeInForce::Fok] {
+            let (mut session, dir, mut fill, _) =
+                super::super::tests::capture_fixture_mode(account_mode);
+            let server = server(&mut session).await;
+            let (mut order, context) = intent(&session, "456", 2.6);
+            order.order_kind = OrderKind::Market;
+            order.time_in_force = tif;
+            order.limit_price = None;
+            let (id, _) = session.start_submit(&order, &context).unwrap();
+            until(&mut session, |s| s.requests.is_empty()).await;
+            assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+            let record = session.assembly.state.records()[&id].clone();
+            let d = record.details.as_ref().unwrap();
+            let accepted = json!({"type":"orderAccepted","orderHash":record.order_hash,
+                "orderId":d.order_id,"timestamp":pm_market_data::time::now_ns()/1_000_000});
+            assert_eq!(
+                deliver(&mut session, accepted.clone())[0].status,
+                OrderEventStatus::Accepted
+            );
+            assert!(deliver(&mut session, accepted).is_empty());
+            let (gross, value) = if tif == TimeInForce::Ioc {
+                ("1300000000000000000", "520000000000000000")
+            } else {
+                ("2600000000000000000", "1040000000000000000")
+            };
+            fill["orderId"] = d.order_id.clone().unwrap().into();
+            fill["orderHash"] = record.order_hash.clone().unwrap().into();
+            fill["settlementId"] = "market-execution".into();
+            fill["timestamp"] = (pm_market_data::time::now_ns() / 1_000_000).into();
+            fill["fill"] = json!({"executedSizeWei":gross,"executedPriceWei":"400000000000000000","executedValueWei":value});
+            let updates = deliver(&mut session, fill.clone());
+            assert_eq!(
+                updates[0].status,
+                if tif == TimeInForce::Ioc {
+                    OrderEventStatus::PartiallyFilled
+                } else {
+                    OrderEventStatus::Filled
+                }
+            );
+            let position = session.account.positions["4561"];
+            assert!(position > U256::ZERO);
+            assert!(deliver(&mut session, fill.clone()).is_empty());
+            if tif == TimeInForce::Ioc {
+                assert!(session.last_refresh.elapsed() >= Duration::from_secs(60));
+                assert!(session.account.confirmed_fills.is_empty());
+                let canceled = json!({"type":"orderCancelled","orderHash":record.order_hash,"orderId":d.order_id,
+                    "timestamp":pm_market_data::time::now_ns()/1_000_000});
+                assert!(deliver(&mut session, canceled).is_empty());
+                assert!(
+                    session.ledgers["456"]
+                        .snapshot(pm_market_data::time::now_ns())
+                        .pending_yes_qty
+                        > 0.
+                );
+                // 无原因取消沿用歧义补查；用真实本地 GET 交给同一生产终态归一入口。
+                let remote = json!({"id":d.order_id,"marketId":456,"amount":d.taker_amount,"amountFilled":"0","status":"FILLED",
+                    "order":{"hash":record.order_hash,"maker":session.wallet.trading_account().to_string(),
+                        "signer":session.wallet.trading_account().to_string(),"tokenId":d.token_id,"side":0,
+                        "makerAmount":d.maker_amount,"takerAmount":d.taker_amount}});
+                let app = Router::new().route(
+                    "/v1/orders/{hash}",
+                    get(move || {
+                        let remote = remote.clone();
+                        async move { Json(json!({"success":true,"data":remote})) }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let rest = PredictRest::mock(format!("http://{}", listener.local_addr().unwrap()));
+                let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let Lookup::Found(remote) = rest
+                    .order(record.order_hash.as_ref().unwrap())
+                    .await
+                    .unwrap()
+                else {
+                    panic!("terminal missing")
+                };
+                task.abort();
+                let current = session.assembly.state.records()[&id].clone();
+                let (next, update) = account::apply_remote(
+                    &current,
+                    &remote,
+                    session.wallet.trading_account(),
+                    pm_market_data::time::now_ns(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(update.status, OrderEventStatus::Canceled);
+                session.assembly.state.append(&next).unwrap();
+                session
+                    .account
+                    .recompute_available(&session.assembly.state)
+                    .unwrap();
+                session.sync_orders().unwrap();
+                assert_eq!(
+                    session.ledgers["456"]
+                        .snapshot(pm_market_data::time::now_ns())
+                        .pending_yes_qty,
+                    0.
+                );
+                assert!(
+                    account::apply_remote(
+                        &next,
+                        &remote,
+                        session.wallet.trading_account(),
+                        pm_market_data::time::now_ns()
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+            }
+            assert_eq!(session.account.positions["4561"], position);
+            assert!(deliver(&mut session, fill).is_empty());
+            let expected = session.assembly.state.records()[&id].clone();
+            let identity = serde_json::from_slice(
+                &std::fs::read(dir.path().join("predict-execution.json")).unwrap(),
+            )
+            .unwrap();
+            drop(session);
+            let state = PredictExecutionState::open(dir.path(), &identity).unwrap();
+            assert_eq!(state.records()[&id], expected);
+            assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+            assert_eq!(server.state.cancels.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn canonical_denials_and_unknown_submission_keep_send_and_recovery_boundaries() {
+    use super::super::super::execution_state::{PredictExecutionState, PredictStateIdentity};
+    for account_mode in [false, true] {
+        let (mut session, dir, _, _) = super::super::tests::capture_fixture_mode(account_mode);
+        let server = server(&mut session).await;
+        for (kind, tif, post_only) in [
+            (OrderKind::Limit, pm_contracts::TimeInForce::Ioc, false),
+            (OrderKind::Limit, pm_contracts::TimeInForce::Fok, false),
+            (OrderKind::Limit, pm_contracts::TimeInForce::Ioc, true),
+            (OrderKind::Limit, pm_contracts::TimeInForce::Fok, true),
+            (OrderKind::Market, pm_contracts::TimeInForce::Gtc, false),
+            (OrderKind::Market, pm_contracts::TimeInForce::Gtd, false),
+            (OrderKind::Market, pm_contracts::TimeInForce::Ioc, true),
+            (OrderKind::Market, pm_contracts::TimeInForce::Fok, true),
+        ] {
+            let (mut order, context) = intent(&session, "456", 1.3);
+            order.order_kind = kind;
+            order.limit_price = (kind == OrderKind::Limit).then_some(0.4);
+            order.time_in_force = tif;
+            order.post_only = post_only;
+            let (id, update) = session.start_submit(&order, &context).unwrap();
+            assert_eq!(update.unwrap().reason, "unsupported_combination");
+            assert!(session.assembly.state.records()[&id].order_hash.is_none());
+            assert!(session.requests.is_empty());
+        }
+        assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+        server.state.submit_unknown.store(true, Ordering::SeqCst);
+        let (order, context) = intent(&session, "456", 1.3);
+        let (id, _) = session.start_submit(&order, &context).unwrap();
+        until(&mut session, |s| s.requests.is_empty()).await;
+        let record = session.assembly.state.records()[&id].clone();
+        assert_eq!(record.status, RecoveryStatus::Unknown);
+        assert!(record.order_hash.is_some());
+        assert!(
+            record
+                .details
+                .as_ref()
+                .unwrap()
+                .execution_evidence
+                .accepted_source
+                .is_none()
+        );
+        assert!(
+            session.ledgers["456"]
+                .snapshot(pm_market_data::time::now_ns())
+                .pending_yes_qty
+                > 0.
+        );
+        for _ in 0..100 {
+            session.poll_requests().unwrap();
+        }
+        assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+        let identity: PredictStateIdentity = serde_json::from_slice(
+            &std::fs::read(dir.path().join("predict-execution.json")).unwrap(),
+        )
+        .unwrap();
+        drop(session);
+        let state = PredictExecutionState::open(dir.path(), &identity).unwrap();
+        assert_eq!(state.records()[&id], record);
+    }
+}
+
+#[tokio::test]
+async fn wallet_wakeup_preserves_order_and_does_not_spin_on_close() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    session.account_stream = Some(AccountStream::mock(vec![
+        AccountStreamMessage::Connected,
+        AccountStreamMessage::Disconnected,
+    ]));
+    tokio::time::timeout(Duration::from_secs(1), session.wait_for_activity())
+        .await
+        .unwrap();
+    let messages = session.account_stream.as_mut().unwrap().drain();
+    assert!(matches!(
+        messages.as_slice(),
+        [
+            AccountStreamMessage::Connected,
+            AccountStreamMessage::Disconnected
+        ]
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), session.wait_for_activity())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn worker_failure_is_fatal_without_losing_reserved_order_identity() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let saved = session.assembly.state.records()["c-1"].clone();
+    session.requests.spawn(async {
+        panic!("controlled worker failure");
+        #[allow(unreachable_code)]
+        Response::AuthMessage(Ok(String::new()))
+    });
+    tokio::time::timeout(Duration::from_secs(1), session.wait_for_activity())
+        .await
+        .unwrap();
+    let error = session.poll_requests().unwrap_err();
+    assert!(error.to_string().contains("journal retained"));
+    assert_eq!(session.assembly.state.records()["c-1"], saved);
+}
+
+#[tokio::test]
+async fn dependent_sale_keeps_failed_terminal_evidence_across_real_journal_reopen() {
+    use super::super::super::{
+        account::Account,
+        execution_state::{PredictExecutionState, PredictStateIdentity},
+        settlement::Phase,
+    };
+    let (mut session, dir, first, success) = super::super::tests::capture_fixture();
+    let mut sale = session.assembly.state.records()["c-1"].clone();
+    deliver(&mut session, first.clone());
+    sale.client_order_id = "c-sale".into();
+    sale.order_hash = Some(format!("0x{}", "ef".repeat(32)));
+    let d = sale.details.as_mut().unwrap();
+    d.intent.side = OrderSide::Sell;
+    d.intent.quantity = 1.;
+    d.order_id = Some("sale".into());
+    d.maker_amount = "1000000000000000000".into();
+    d.taker_amount = "800000000000000000".into();
+    session.assembly.state.append(&sale).unwrap();
+    let mut sold = first.clone();
+    sold["orderId"] = "sale".into();
+    sold["orderHash"] = sale.order_hash.clone().unwrap().into();
+    sold["settlementId"] = "sale-settlement".into();
+    sold["isMaker"] = true.into();
+    sold["details"]["quoteType"] = "ASK".into();
+    sold["fill"] = json!({"executedSizeWei":"1000000000000000000","executedPriceWei":"800000000000000000","executedValueWei":"800000000000000000"});
+    deliver(&mut session, sold);
+    let before = (
+        session.account.positions.clone(),
+        session.account.collateral,
+    );
+    let mut failed = first;
+    failed["type"] = "orderTransactionFailed".into();
+    assert!(!deliver(&mut session, failed)[0].reason.is_empty());
+    assert_eq!(
+        before,
+        (
+            session.account.positions.clone(),
+            session.account.collateral
+        )
+    );
+    let record = session.assembly.state.records()["c-1"].clone();
+    let evidence = &record
+        .details
+        .as_ref()
+        .unwrap()
+        .settlements
+        .values()
+        .next()
+        .unwrap()
+        .evidence;
+    assert_eq!(evidence.reported_terminal, Some(Phase::Failed));
+    assert!(evidence.quarantine.is_some());
+    let identity: PredictStateIdentity =
+        serde_json::from_slice(&std::fs::read(dir.path().join("predict-execution.json")).unwrap())
+            .unwrap();
+    drop(session);
+    let state = PredictExecutionState::open(dir.path(), &identity).unwrap();
+    assert_eq!(state.records()["c-1"], record);
+    let mut account = Account::default();
+    account.restore_baseline(&state).unwrap();
+    assert_eq!(before, (account.positions, account.collateral));
+    let mut event = WalletEvent::parse(success)
+        .unwrap()
+        .execution()
+        .unwrap()
+        .unwrap();
+    event.source = super::super::super::settlement::Source::Wallet;
+    assert!(
+        super::super::super::settlement::reduce(&record, &event, pm_market_data::time::now_ns())
+            .is_err()
+    );
+}
