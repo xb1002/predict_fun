@@ -1,0 +1,13 @@
+[package]
+name = "pm-contracts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+predict-fee-integer = ["dep:alloy-primitives"]
+[dependencies]
+alloy-primitives = { version = "=1.7.3", default-features = false, features = ["std", "serde"], optional = true }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }

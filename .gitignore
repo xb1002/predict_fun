@@ -1,0 +1,15 @@
+/target/
+/tmp/
+/.serena/
+/.env
+/.env.*
+/data/
+/logs/
+/models/
+/state/
+/cache/
+/secrets/
+/configs/*.local.json
+*.control-token
+*.pem
+*.key
