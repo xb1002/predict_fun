@@ -615,9 +615,10 @@ impl Session {
         }
         for order in maker.retiring_orders() {
             // 准备中的报价还没有进入执行账本，禁止异步返回后再发单。
-            self.preparing_quotes.remove(&order.client_order_id);
-            if order.acknowledged {
-                self.start_cancel(&order.client_order_id)?;
+            let id = &order.client_order_id;
+            self.preparing_quotes.remove(id);
+            if order.acknowledged || self.assembly.state.records().contains_key(id) {
+                self.start_cancel(id)?;
             }
         }
         Ok(())
@@ -652,6 +653,10 @@ impl Session {
             .details
             .as_ref()
             .context("Predict cancel details missing")?;
+        if details.order_id.is_none() {
+            // POST 和 WS 都可能先给出订单号。等待期间只记一次撤单意图。
+            return self.mark_cancel_pending(id);
+        }
         if !self
             .ledgers
             .get(&details.intent.market_id)
@@ -689,14 +694,10 @@ impl Session {
         {
             return self.mark_cancel_pending(id);
         }
-        let Some(command) = self
+        let command = self
             .account
             .begin_cancel(&mut self.assembly.state, id, now)?
-        else {
-            // 尚无交易所订单号时 begin_cancel 只保存待撤意图。
-            self.revision = self.revision.wrapping_add(1);
-            return Ok(());
-        };
+            .context("Predict cancel command missing for active order")?;
         self.publish_command(command.clone())?;
         self.cancel_backoff
             .insert(id.into(), CancelGate::InFlight(None));
@@ -717,7 +718,11 @@ impl Session {
             && d.intent.order_kind == OrderKind::Limit
             && d.submitted_session == session
             && d.order_id.is_some()
-            && d.execution_evidence.accepted_source.is_some()
+            // 已校验的 Post-only 回执足以关联撤单，不代表订单已入簿。
+            && (d.execution_evidence.accepted_source.is_some()
+                || (d.intent.post_only
+                    && d.order_status == OrderEventStatus::Submitted
+                    && d.execution_evidence.lock_received_ns.is_some()))
             && !d.needs_verification(session)
             && d.settlements
                 .values()
@@ -958,6 +963,14 @@ impl Session {
                     }
                 }
                 Response::Submitted { identity, result } => {
+                    let id = &identity.client_order_id;
+                    let awaiting_submission = self
+                        .assembly
+                        .state
+                        .records()
+                        .get(id)
+                        .and_then(|r| r.details.as_ref())
+                        .is_some_and(|d| d.order_status == OrderEventStatus::Submitted);
                     let result = result.unwrap_or(super::super::rest::Submission::Unknown);
                     self.rest.apply_submission(
                         &mut self.assembly.state,
@@ -967,26 +980,31 @@ impl Session {
                     )?;
                     self.revision = self.revision.wrapping_add(1);
                     self.account.recompute_available(&self.assembly.state)?;
-                    self.refresh_deadline(&identity.client_order_id);
-                    self.sync_order(&identity.client_order_id)?;
-                    let record = &self.assembly.state.records()[&identity.client_order_id];
-                    if record
+                    self.refresh_deadline(id);
+                    self.sync_order(id)?;
+                    let record = &self.assembly.state.records()[id];
+                    let details = record
                         .details
                         .as_ref()
-                        .is_some_and(|d| d.verification_required.is_some())
-                    {
+                        .context("Predict submission details missing")?;
+                    if details.verification_required.is_some() {
                         self.last_refresh = Instant::now() - Duration::from_secs(61);
                     }
-                    let mut update = super::super::settlement::order_update(
-                        record,
-                        pm_market_data::time::now_ns(),
-                    )?;
-                    update.reason = record
-                        .details
-                        .as_ref()
-                        .and_then(|d| d.rejection_reason.clone())
-                        .unwrap_or_default();
-                    updates.push(update);
+                    // 迟到的 POST 仍须校验身份并合并撤单锁，避免重发 WS 已报告的状态。
+                    if awaiting_submission {
+                        let mut update = super::super::settlement::order_update(
+                            record,
+                            pm_market_data::time::now_ns(),
+                        )?;
+                        update.reason = details.rejection_reason.clone().unwrap_or_default();
+                        updates.push(update);
+                    }
+                    if details.intent.post_only
+                        && details.pending_cancel
+                        && details.order_id.is_some()
+                    {
+                        self.start_cancel(id)?;
+                    }
                 }
                 Response::Cancelled { command, result } => {
                     if let Err(error) = &result {

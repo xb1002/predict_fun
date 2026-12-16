@@ -538,6 +538,7 @@ impl PredictRest {
                 } else {
                     record.status = RecoveryStatus::Rejected;
                     details.order_status = pm_contracts::OrderEventStatus::Rejected;
+                    details.pending_cancel = false;
                     details.rejection_reason = Some(reason.clone());
                 }
             }

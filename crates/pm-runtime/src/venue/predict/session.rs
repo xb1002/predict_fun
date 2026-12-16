@@ -2234,27 +2234,40 @@ impl Session {
             self.refresh_deferred = true;
             return Ok(updates);
         }
+        const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+        let session = self.assembly.state.session_id;
+        let recovering = !self.account.ready
+            || self.assembly.state.active_records().any(|r| {
+                let Some(d) = &r.details else { return false };
+                if d.needs_verification(session) {
+                    return true;
+                }
+                if !d.pending_cancel || terminal(r.status) {
+                    return false;
+                }
+                // 新报价先等一个对账周期接收订单号，超时仍由账户核对接管。
+                if d.intent.post_only
+                    && d.order_id.is_none()
+                    && d.submitted_session == session
+                    && pm_market_data::time::now_ns().saturating_sub(d.created_at_ns)
+                        < RECOVERY_INTERVAL.as_nanos() as i64
+                {
+                    return false;
+                }
+                !matches!(
+                    self.cancel_backoff.get(&r.client_order_id),
+                    Some(
+                        requests::CancelGate::InFlight(_)
+                            | requests::CancelGate::Verifying(_)
+                            | requests::CancelGate::Checking
+                    )
+                )
+            });
         let mut refresh_due = self.last_refresh.elapsed()
-            >= if self.account.ready
-                && !self.assembly.state.active_records().any(|r| {
-                    r.details.as_ref().is_some_and(|d| {
-                        d.needs_verification(self.assembly.state.session_id)
-                            || (d.pending_cancel
-                                && !terminal(r.status)
-                                && !matches!(
-                                    self.cancel_backoff.get(&r.client_order_id),
-                                    Some(
-                                        requests::CancelGate::InFlight(_)
-                                            | requests::CancelGate::Verifying(_)
-                                            | requests::CancelGate::Checking
-                                    )
-                                ))
-                    })
-                })
-            {
-                Duration::from_secs(60)
+            >= if recovering {
+                RECOVERY_INTERVAL
             } else {
-                Duration::from_secs(2)
+                Duration::from_secs(60)
             };
         let recovery = self.ready_recovery.take().or_else(|| {
             self.recovery_task
@@ -2565,11 +2578,13 @@ impl Session {
                     .is_none_or(|id| Some(id) == event.order_id.as_ref()),
                 "Predict control order identity mismatch"
             );
-            if terminal(record.status)
-                || (d.order_status == status
-                    && (status != pm_contracts::OrderEventStatus::Accepted
-                        || d.execution_evidence.accepted_source.is_some()))
-            {
+            // 成交已经证明订单被接受，迟到的入簿回报不能覆盖成交证据。
+            let duplicate = if status == pm_contracts::OrderEventStatus::Accepted {
+                d.execution_evidence.accepted_source.is_some()
+            } else {
+                d.order_status == status
+            };
+            if terminal(record.status) || duplicate {
                 return Ok(None);
             }
             if event.kind == WalletEventKind::OrderCancelled
@@ -2879,10 +2894,6 @@ impl Session {
         } else {
             self.assembly.state.append(next)?;
         }
-        if terminal(next.status) {
-            self.cancel_backoff.remove(&next.client_order_id);
-            self.lock_deadlines.remove(&next.client_order_id);
-        }
         self.account.recompute_available(&self.assembly.state)?;
         self.sync_order(&next.client_order_id)?;
         self.account.projection_invalid = false;
@@ -2948,6 +2959,10 @@ impl Session {
             .records()
             .get(id)
             .context("Predict order missing")?;
+        if terminal(record.status) {
+            self.cancel_backoff.remove(id);
+            self.lock_deadlines.remove(id);
+        }
         Self::project_order(
             &mut self.ledgers,
             &self.cancel_policy,
