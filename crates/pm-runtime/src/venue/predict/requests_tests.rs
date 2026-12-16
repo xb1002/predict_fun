@@ -32,6 +32,7 @@ struct Http {
     removal: Mutex<String>,
     identities: Mutex<Vec<(String, String)>>,
     payloads: Mutex<Vec<Value>>,
+    lookup: Mutex<Option<Value>>,
 }
 
 struct Server {
@@ -101,6 +102,17 @@ async fn server(session: &mut Session) -> Server {
                 }
                 (axum::http::StatusCode::CREATED, Json(json!({"success":true,"data":{"code":"OK","orderId":id,"orderHash":hash}}))).into_response()
             }
+        }))
+        .route("/v1/orders/{hash}", get(|Path(hash): Path<String>, State(s): State<Arc<Http>>| async move {
+            s.gets.fetch_add(1, Ordering::SeqCst);
+            let Some(mut order) = s.lookup.lock().unwrap().clone() else {
+                return (axum::http::StatusCode::NOT_FOUND, Json(json!({"success":false,"error":"not_found"})));
+            };
+            assert_eq!(hash, order["order"]["hash"]);
+            if s.cancels.load(Ordering::SeqCst) > 0 {
+                order["status"] = "CANCELLED".into();
+            }
+            (axum::http::StatusCode::OK, Json(json!({"success":true,"data":order})))
         }))
         .route("/v1/orders/remove", post(move |State(s): State<Arc<Http>>, Json(body): Json<Value>| {
             let gate = cg.clone(); async move {
@@ -1542,6 +1554,50 @@ async fn reauthentication_network_wait_does_not_block_wallet_economic_events() {
     until(&mut session, |s| s.requests.is_empty()).await;
     assert!(session.rest.auth_token().is_some());
     assert!(!session.reauth_attempted);
+}
+
+#[tokio::test]
+async fn shutdown_resolves_unknown_post_by_hash_and_waits_for_terminal() {
+    for found in [true, false] {
+        let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+        let server = server(&mut session).await;
+        server.state.submit_unknown.store(true, Ordering::SeqCst);
+        *server.state.removal.lock().unwrap() = "removed".into();
+        session.cancel_policy.cancel_retry_interval_ms = 5;
+        let mut other = session.assembly.state.records()["c-1"].clone();
+        other.status = RecoveryStatus::Canceled;
+        other.details.as_mut().unwrap().order_status = OrderEventStatus::Canceled;
+        session.assembly.state.append(&other).unwrap();
+        let (_, id) = start_maker(&mut session);
+        until(&mut session, |s| s.requests.is_empty()).await;
+        let record = &session.assembly.state.records()[&id];
+        let d = record.details.as_ref().unwrap();
+        assert!(d.order_id.is_none());
+        if found {
+            let wallet = session.wallet.trading_account();
+            *server.state.lookup.lock().unwrap() = Some(json!({
+                "id":"recovered", "marketId":456,"amount":d.taker_amount,"amountFilled":"0","status":"OPEN",
+                "order":{"hash":record.order_hash, "maker":wallet,"signer":wallet,"side":0,
+                         "makerAmount":d.maker_amount,"takerAmount":d.taker_amount,"tokenId":d.token_id}
+            }));
+        }
+        let before = server.state.gets.load(Ordering::SeqCst);
+        let result = session.cancel_all().await;
+        assert!(server.state.gets.load(Ordering::SeqCst) > before);
+        assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+        let record = &session.assembly.state.records()[&id];
+        let d = record.details.as_ref().unwrap();
+        if found {
+            result.unwrap();
+            assert_eq!(d.order_id.as_deref(), Some("recovered"));
+            assert_eq!(record.status, RecoveryStatus::Canceled);
+            assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+        } else {
+            assert!(result.is_err());
+            assert!(d.pending_cancel && !terminal(record.status));
+            assert_eq!(server.state.cancels.load(Ordering::SeqCst), 0);
+        }
+    }
 }
 
 #[tokio::test]

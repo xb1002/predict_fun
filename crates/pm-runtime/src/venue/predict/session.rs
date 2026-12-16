@@ -3282,7 +3282,7 @@ impl Session {
         if self.config.dry_run {
             return Ok(vec![]);
         }
-        let ids: Vec<_> = self
+        let mut ids: Vec<_> = self
             .assembly
             .state
             .active_records()
@@ -3295,20 +3295,21 @@ impl Session {
         for id in &ids {
             self.start_cancel(id)?;
         }
-        if !ids.is_empty() {
-            self.last_refresh = Instant::now() - Duration::from_secs(61);
-        }
+        // 缺号时先按哈希查原单，未知或矛盾结果再由 poll 升级为账户对账。
+        self.check_due_cancels();
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut updates = Vec::new();
         while Instant::now() < deadline {
-            if self.cancel_backoff.values().any(|gate| {
-                matches!(
-                    gate,
-                    requests::CancelGate::Verifying(_)
-                        | requests::CancelGate::Checking
-                        | requests::CancelGate::Reconcile(_)
-                )
-            }) {
+            if self.ready_recovery.is_some()
+                || self.cancel_backoff.values().any(|gate| {
+                    matches!(
+                        gate,
+                        requests::CancelGate::Verifying(_)
+                            | requests::CancelGate::Checking
+                            | requests::CancelGate::Reconcile(_)
+                    )
+                })
+            {
                 updates.extend(
                     self.poll()
                         .await
@@ -3318,28 +3319,25 @@ impl Session {
                 updates.extend(self.apply_stream_messages()?);
                 updates.extend(self.poll_requests()?);
             }
+            // 停机期间结算回滚也可能重新打开一笔原本已全额撮合的订单。
+            ids.clear();
+            ids.extend(
+                self.assembly
+                    .state
+                    .active_records()
+                    .filter(|r| !terminal(r.status))
+                    .map(|r| r.client_order_id.clone()),
+            );
             for id in &ids {
                 self.start_cancel(id)?;
             }
-            if ids.iter().all(|id| {
-                self.assembly
-                    .state
-                    .records()
-                    .get(id)
-                    .is_none_or(|r| terminal(r.status))
-            }) && self.requests.is_empty()
-            {
+            if ids.is_empty() && self.requests.is_empty() {
                 break;
             }
-            tokio::task::yield_now().await;
+            let _ = tokio::time::timeout(Duration::from_millis(10), self.wait_for_activity()).await;
         }
         ensure!(
-            !ids.iter().any(|id| self
-                .assembly
-                .state
-                .records()
-                .get(id)
-                .is_some_and(|r| !terminal(r.status))),
+            ids.is_empty(),
             "Predict shutdown has unresolved cancellations; journal retained"
         );
         Ok(updates)

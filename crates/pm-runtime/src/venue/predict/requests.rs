@@ -629,17 +629,6 @@ impl Session {
         if self.config.dry_run {
             return Ok(());
         }
-        if matches!(
-            self.cancel_backoff.get(id),
-            Some(
-                CancelGate::InFlight(_)
-                    | CancelGate::Verifying(_)
-                    | CancelGate::Checking
-                    | CancelGate::Reconcile(_)
-            )
-        ) {
-            return Ok(());
-        }
         let record = self
             .assembly
             .state
@@ -653,8 +642,30 @@ impl Session {
             .details
             .as_ref()
             .context("Predict cancel details missing")?;
+        // 停机补查期间 POST / WS 先返回订单号时，不等慢查询，也不绕过已发撤单的确认。
+        if self.closing
+            && details.order_id.is_some()
+            && details.execution_evidence.cancel_attempts == 0
+        {
+            self.cancel_backoff.remove(id);
+        }
+        if matches!(
+            self.cancel_backoff.get(id),
+            Some(
+                CancelGate::InFlight(_)
+                    | CancelGate::Verifying(_)
+                    | CancelGate::Checking
+                    | CancelGate::Reconcile(_)
+            )
+        ) {
+            return Ok(());
+        }
         if details.order_id.is_none() {
             // POST 和 WS 都可能先给出订单号。等待期间只记一次撤单意图。
+            if self.closing && record.order_hash.is_some() {
+                self.cancel_backoff
+                    .insert(id.into(), CancelGate::Verifying(Instant::now()));
+            }
             return self.mark_cancel_pending(id);
         }
         if !self
@@ -865,9 +876,10 @@ impl Session {
             .details
             .as_ref()
             .context("Predict cancel details missing")?;
+        let missing_id = self.closing && d.pending_cancel && d.order_id.is_none();
         let current = session == state.session_id
             && updated_at == record.updated_at_ns
-            && self.can_verify_cancel(d);
+            && (missing_id || self.can_verify_cancel(d));
         if current && result.as_ref().is_err_and(|e| e.is::<RateLimited>()) {
             // 共享限频窗口恢复后仍只查原单，期间允许迟到的 WS 直接确认。
             self.cancel_backoff
@@ -876,9 +888,11 @@ impl Session {
         }
         if current
             && let Ok(Lookup::Found(remote)) = &result
-            && matches!(remote.status.as_str(), "CANCELLED" | "EXPIRED")
-            && d.order_id.as_ref() == Some(&remote.id)
-            && integer(&remote.amount_filled)? == integer(&d.filled_wei)?
+            && ((missing_id && remote.status == "OPEN")
+                || (matches!(remote.status.as_str(), "CANCELLED" | "EXPIRED")
+                    && (missing_id || d.order_id.as_ref() == Some(&remote.id))
+                    && !d.needs_verification(session)
+                    && integer(&remote.amount_filled)? == integer(&d.filled_wei)?))
             && let Some((next, update)) = apply_remote(
                 record,
                 remote,
@@ -886,6 +900,16 @@ impl Session {
                 pm_market_data::time::now_ns(),
             )?
         {
+            // OPEN 只给撤余量提供身份。远端新增成交须按逐笔证据对账。
+            if missing_id && integer(&remote.amount_filled)? != integer(&d.filled_wei)? {
+                let mut identified = record.clone();
+                identified.details.as_mut().unwrap().order_id = Some(remote.id.clone());
+                identified.updated_at_ns = pm_market_data::time::now_ns();
+                self.commit_order_control(&identified)?;
+                self.account.freeze();
+                self.last_refresh = Instant::now() - Duration::from_secs(61);
+                return Ok(None);
+            }
             self.commit_order_control(&next)?;
             return Ok(Some(update));
         }
