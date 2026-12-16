@@ -2026,8 +2026,7 @@ impl Session {
         if !self.manual_cancels || book.received_ns >= expiry_ns {
             return Ok(());
         }
-        // 成交锁定量不计入撤单回报的 quantityFilled。只在同方向、同价的盘口
-        // 已显示待结算，或我方挂单在撤单前消失时，保留未解释的余量。
+        // 撤单回报的 quantityFilled 不含尚未结算的撮合。
         let mut holds = Vec::new();
         let mut early = None;
         for r in self.assembly.state.active_records() {
@@ -2048,11 +2047,8 @@ impl Session {
             let pending = book.pending_bid_milli.iter().any(|&(price, since)| {
                 price == tick && (since >= d.created_at_ns || book.best_bid_milli != Some(tick))
             });
-            let vanished = !d.pending_cancel
-                && d.execution_evidence
-                    .accepted_at_ns
-                    .is_some_and(|at| at <= book.source_ns)
-                && book.best_bid_milli.is_some_and(|bid| bid < tick);
+            // 同一帧的报价可能已触发撤单，入簿回报也可能晚于盘口跌穿挂价。
+            let vanished = book.best_bid_milli.is_none_or(|bid| bid < tick);
             if vanished || pending {
                 let mut next = r.clone();
                 next.details

@@ -557,6 +557,61 @@ async fn cancelled_before_match_still_reserves_exposure_in_its_own_market() {
 }
 
 #[tokio::test]
+async fn maker_cross_during_cancel_reserves_even_before_acceptance() {
+    for (before_cancel, best) in [(true, Some(960)), (false, Some(960)), (false, None)] {
+        let (mut session, _dir, submitted, _) = tests::capture_fixture();
+        let mut record = session.assembly.state.records()["c-1"].clone();
+        let d = record.details.as_mut().unwrap();
+        d.intent.post_only = true;
+        if !before_cancel {
+            d.execution_evidence.accepted_at_ns = None;
+            d.execution_evidence.accepted_source = None;
+            d.execution_evidence.lock_received_ns = Some(pm_market_data::time::now_ns());
+            d.order_status = pm_contracts::OrderEventStatus::Submitted;
+            record.status = RecoveryStatus::Unknown;
+        }
+        session.assembly.state.append(&record).unwrap();
+        let _h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
+        let d = session.assembly.state.records()["c-1"]
+            .details
+            .as_ref()
+            .unwrap();
+        assert!(d.pending_cancel);
+        let now = pm_market_data::time::now_ns();
+        let expiry = now + 60_000_000_000;
+        let mut book = pm_contracts::BookFreshness {
+            instrument_id: "yes".into(),
+            received_ns: now,
+            source_ns: d.created_at_ns - 1,
+            valid: best.is_some(),
+            best_bid_milli: best,
+            pending_bid_milli: vec![],
+        };
+        let sent = d.execution_evidence.cancel_dispatched_ns.unwrap();
+        session.observe_maker_book(&book, expiry).unwrap();
+        assert!(
+            session.assembly.state.records()["c-1"]
+                .details
+                .as_ref()
+                .unwrap()
+                .execution_evidence
+                .match_hold_until_ns
+                .is_none()
+        );
+        book.source_ns = if before_cancel { sent - 1 } else { now };
+        session.observe_maker_book(&book, expiry).unwrap();
+        let event = WalletEvent::parse(json!({
+            "type":"orderCancelled","orderHash":submitted["orderHash"],"orderId":submitted["orderId"],
+            "timestamp":now/1_000_000,
+            "details":{"marketId":123,"quoteType":"BID","quantity":"1.300","quantityFilled":"0.000"}
+        })).unwrap();
+        session.apply_execution_event(&event).unwrap().unwrap();
+        assert!(session.assembly.state.records()["c-1"].holds_remainder(now));
+        assert!(!session.assembly.state.records()["c-1"].holds_remainder(expiry));
+    }
+}
+
+#[tokio::test]
 async fn maker_early_lookup_requires_fresh_depth_and_surplus_and_never_repeats() {
     for outcome in ["CANCELLED", "OPEN", "absent", "pending", "ws-first"] {
         let (mut session, _dir, submitted, _) = tests::capture_fixture();
