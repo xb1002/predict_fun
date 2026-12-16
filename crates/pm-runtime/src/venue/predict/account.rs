@@ -1212,6 +1212,7 @@ impl Account {
                 .unwrap_or(U256::ZERO)
         });
         let mut pending = [0.; 2];
+        let mut rollback = [0.; 2];
         let mut reduce = [0.; 2];
         let mut pending_close = false;
         let mut opening_allowed = self.fresh(now);
@@ -1221,14 +1222,25 @@ impl Account {
                 continue;
             }
             opening_allowed &= !d.needs_verification(state.session_id);
-            if terminal(record.status) {
-                continue;
-            }
             let index = if d.intent.outcome == pm_contracts::Outcome::Yes {
                 0
             } else {
                 1
             };
+            // 临时成交已计入仓位，即使整单已撮合也不能据此释放反向额度。
+            let risk = if d.intent.side == OrderSide::Buy {
+                1 - index
+            } else {
+                index
+            };
+            for entry in d.settlements.values() {
+                if entry.phase == super::settlement::Phase::Provisional {
+                    rollback[risk] += units(entry.net)?;
+                }
+            }
+            if terminal(record.status) {
+                continue;
+            }
             let remaining = (d.intent.quantity - units(integer(&d.filled_wei)?)?).max(0.);
             if d.intent.side == OrderSide::Buy {
                 pending[index] += remaining;
@@ -1265,6 +1277,8 @@ impl Account {
             no_position_qty: units(positions[1])?,
             pending_yes_qty: pending[0],
             pending_no_qty: pending[1],
+            rollback_yes_qty: rollback[0],
+            rollback_no_qty: rollback[1],
             free_collateral: self.free_collateral,
             opening_allowed,
             pending_close,

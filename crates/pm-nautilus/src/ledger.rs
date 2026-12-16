@@ -720,6 +720,8 @@ impl ExecutionLedger {
             no_position_qty: self.no,
             pending_yes_qty: 0.0,
             pending_no_qty: 0.0,
+            rollback_yes_qty: 0.0,
+            rollback_no_qty: 0.0,
             free_collateral: self.free_collateral,
             opening_allowed: self.opening_allowed,
             pending_close: false,

@@ -224,7 +224,10 @@ impl SymmetricMakerV1Strategy {
     /// 先检查存量，再准入新单。待撤单在终态前仍占用方向额度。
     pub fn recheck_limits(&mut self, e: &ExecutionSnapshot) -> [f64; 2] {
         let net = e.yes_position_qty - e.no_position_qty;
-        let mut exposure = [net, -net];
+        let mut exposure = [
+            net + e.rollback_yes_qty + e.pending_reduce_no_qty,
+            -net + e.rollback_no_qty + e.pending_reduce_yes_qty,
+        ];
         let pending = [e.pending_yes_qty, e.pending_no_qty];
         let orders = self
             .state

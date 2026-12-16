@@ -43,7 +43,7 @@ struct Market {
 struct MakerEvents {
     order_changed: bool,
     resume_pending: bool,
-    positions: Option<(f64, f64)>,
+    positions: Option<(f64, f64, f64, f64)>,
     checked_account: Option<pm_contracts::ExecutionSnapshot>,
 }
 
@@ -51,7 +51,13 @@ impl MakerEvents {
     // 撤单终态后仍可能收到迟到成交，此时策略已经释放了订单槽位。
     fn observe_account(&mut self, account: &pm_contracts::ExecutionSnapshot) -> bool {
         self.resume_pending |= !account.opening_allowed;
-        let positions = (account.yes_position_qty, account.no_position_qty);
+        // 零手续费成交确认时持仓不变，但原先保留的方向额度已经释放。
+        let positions = (
+            account.yes_position_qty,
+            account.no_position_qty,
+            account.rollback_yes_qty,
+            account.rollback_no_qty,
+        );
         self.positions
             .replace(positions)
             .is_some_and(|old| old != positions)
@@ -814,6 +820,10 @@ mod tests {
         account.timestamp_ns += 1;
         assert!(!events.observe_account(&account));
         account.yes_position_qty += 1.;
+        account.rollback_no_qty = 1.;
+        assert!(events.observe_account(&account));
+        assert!(!events.observe_account(&account));
+        account.rollback_no_qty = 0.;
         assert!(events.observe_account(&account));
         assert!(!events.observe_account(&account));
     }

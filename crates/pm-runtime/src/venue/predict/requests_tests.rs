@@ -362,6 +362,64 @@ async fn over_limit_preparation_does_not_block_the_opposite_quote() {
 }
 
 #[tokio::test]
+async fn provisional_buys_reserve_opposite_headroom_only_in_their_market() {
+    let (mut session, _dir, mut fill, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let (mut order, ctx) = intent(&session, "456", 5.);
+    order.post_only = true;
+    order.outcome = Outcome::No;
+    order.instrument_id = ctx.no_instrument_id.clone();
+    session
+        .account
+        .positions
+        .insert("4561".into(), U256::from(15_000_000_000_000_000_000u128));
+    let (_, denied) = session.start_submit(&order, &ctx).unwrap();
+    assert!(denied.is_none());
+    until(&mut session, |s| s.requests.is_empty()).await;
+    let (venue_id, hash) = server.state.identities.lock().unwrap()[0].clone();
+    fill["orderHash"] = hash.into();
+    fill["orderId"] = venue_id.into();
+    fill["isMaker"] = true.into();
+    fill["details"]["quantity"] = "5.000".into();
+    fill["timestamp"] = (pm_market_data::time::now_ns() / 1_000_000).into();
+    fill["fill"] = json!({"executedSizeWei":"5000000000000000000","executedPriceWei":"400000000000000000","executedValueWei":"2000000000000000000"});
+    assert_eq!(
+        deliver(&mut session, fill.clone())[0].status,
+        OrderEventStatus::Filled
+    );
+    let now = pm_market_data::time::now_ns();
+    let mut maker =
+        pm_strategies::SymmetricMakerV1Strategy::new(pm_strategies::SymmetricMakerV1Config {
+            start_edge: 0.10,
+            net_cap: 15.,
+            ..Default::default()
+        })
+        .unwrap();
+    let snapshot = session.snapshot(&ctx, now).unwrap();
+    assert_eq!(
+        (snapshot.yes_position_qty, snapshot.no_position_qty),
+        (15., 5.)
+    );
+    assert_eq!(maker.recheck_limits(&snapshot), [15., -10.]);
+    let (_, next) = intent(&session, "789", 5.);
+    let snapshot = session
+        .account
+        .snapshot(
+            &next,
+            [U256::from(7891), U256::from(7892)],
+            &session.assembly.state,
+            now,
+        )
+        .unwrap();
+    assert_eq!(maker.recheck_limits(&snapshot), [0., 0.]);
+    fill["type"] = "orderTransactionSuccess".into();
+    fill["fee"] = json!({"amountWei":"0","type":"SHARES"});
+    deliver(&mut session, fill);
+    let confirmed = session.snapshot(&ctx, now).unwrap();
+    assert_eq!(maker.recheck_limits(&confirmed), [10., -10.]);
+}
+
+#[tokio::test]
 async fn maker_receipt_allows_cancel_before_ack_but_keeps_reservation_until_confirmed() {
     use pm_contracts::ManagedStrategy;
     let (mut session, _dir, _, _) = super::super::tests::capture_fixture();

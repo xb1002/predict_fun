@@ -268,6 +268,11 @@ pub struct ExecutionSnapshot {
     pub no_position_qty: f64,
     pub pending_yes_qty: f64,
     pub pending_no_qty: f64,
+    /// 临时成交回滚时，YES 或 NO 方向净敞口最多增加的份数。
+    #[serde(default)]
+    pub rollback_yes_qty: f64,
+    #[serde(default)]
+    pub rollback_no_qty: f64,
     pub free_collateral: f64,
     pub opening_allowed: bool,
     #[serde(default)]

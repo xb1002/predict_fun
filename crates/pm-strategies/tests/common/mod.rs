@@ -55,6 +55,8 @@ pub fn context(up: f64, raw_up: f64) -> DecisionContext {
             no_position_qty: 0.0,
             pending_yes_qty: 0.0,
             pending_no_qty: 0.0,
+            rollback_yes_qty: 0.0,
+            rollback_no_qty: 0.0,
             free_collateral: 100.0,
             opening_allowed: true,
             pending_close: false,

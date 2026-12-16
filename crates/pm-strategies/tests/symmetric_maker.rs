@@ -31,6 +31,29 @@ fn maker_with_deep_bid() -> SymmetricMakerV1Strategy {
 }
 
 #[test]
+fn opposite_provisional_fill_does_not_fund_a_new_quote() {
+    let mut ctx = common::context(0.50, 0.50);
+    let mut maker = SymmetricMakerV1Strategy::new(SymmetricMakerV1Config {
+        start_edge: 0.10,
+        net_cap: 15.,
+        ..Default::default()
+    })
+    .unwrap();
+    ctx.execution.yes_position_qty = 15.;
+    ctx.execution.no_position_qty = 5.;
+    ctx.execution.rollback_yes_qty = 5.;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    ctx.execution.rollback_yes_qty = 0.;
+    let quotes = maker.decide(&ctx).unwrap();
+    assert_eq!(quotes.len(), 1);
+    assert_eq!((quotes[0].outcome, quotes[0].quantity), (Outcome::Yes, 5.));
+    ctx.execution.yes_position_qty = 5.;
+    ctx.execution.no_position_qty = 15.;
+    ctx.execution.rollback_no_qty = 5.;
+    assert_eq!(maker.recheck_limits(&ctx.execution), [-10., 15.]);
+}
+
+#[test]
 fn deep_bid_keeps_priority_across_the_inclusive_edge_band() {
     let mut maker = maker_with_deep_bid();
     // 未确认时也保留原单，即使较高的新报价无法满足原始 Edge。

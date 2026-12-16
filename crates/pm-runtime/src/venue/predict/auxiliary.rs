@@ -212,6 +212,8 @@ pub(super) fn snapshot(
         no_position_qty: 0.,
         pending_yes_qty: 0.,
         pending_no_qty: 0.,
+        rollback_yes_qty: 0.,
+        rollback_no_qty: 0.,
         free_collateral: c.signal_collateral,
         opening_allowed: true,
         pending_close: false,
