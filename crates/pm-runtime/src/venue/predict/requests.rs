@@ -738,10 +738,6 @@ impl Session {
             .details
             .as_ref()
             .context("Predict cancel details missing")?;
-        if let Some(CancelGate::InFlight(early)) = self.cancel_backoff.get_mut(id) {
-            early.get_or_insert_with(|| Box::new(event.clone()));
-            return Ok(false);
-        }
         let info = &event.data["details"];
         let qty = if d.intent.side == OrderSide::Buy {
             &d.taker_amount
@@ -760,6 +756,13 @@ impl Session {
             && (filled.is_none() || filled == Some(integer(&d.filled_wei)?))
             && market.as_ref().is_none_or(|m| m == &d.intent.market_id)
             && info["quoteType"].as_str().is_none_or(|s| s == side);
+        if let Some(CancelGate::InFlight(early)) = self.cancel_backoff.get_mut(id) {
+            // 乱序回报里只要有一条与本地冲突，就优先复核它。
+            if early.is_none() || !clean {
+                *early = Some(Box::new(event.clone()));
+            }
+            return Ok(false);
+        }
         if clean
             && matches!(
                 self.cancel_backoff.get(id),
@@ -857,9 +860,16 @@ impl Session {
             .details
             .as_ref()
             .context("Predict cancel details missing")?;
-        if session == state.session_id
+        let current = session == state.session_id
             && updated_at == record.updated_at_ns
-            && self.can_verify_cancel(d)
+            && self.can_verify_cancel(d);
+        if current && result.as_ref().is_err_and(|e| e.is::<RateLimited>()) {
+            // 共享限频窗口恢复后仍只查原单，期间允许迟到的 WS 直接确认。
+            self.cancel_backoff
+                .insert(id.into(), CancelGate::Verifying(Instant::now()));
+            return Ok(None);
+        }
+        if current
             && let Ok(Lookup::Found(remote)) = &result
             && matches!(remote.status.as_str(), "CANCELLED" | "EXPIRED")
             && d.order_id.as_ref() == Some(&remote.id)

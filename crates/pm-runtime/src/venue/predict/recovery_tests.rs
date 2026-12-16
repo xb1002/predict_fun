@@ -18,6 +18,7 @@ use std::sync::{
 
 struct Remote {
     lookups: usize,
+    limit_lookup: bool,
     account_reads: usize,
     rest_position: U256,
     chain_position: U256,
@@ -54,6 +55,7 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
     let net = integer("1298972972972972973").unwrap();
     let remote = Arc::new(Mutex::new(Remote {
         lookups: 0,
+        limit_lookup: false,
         account_reads: 0,
         rest_position: net,
         chain_position: net,
@@ -94,6 +96,9 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
         .route("/v1/orders/{hash}", get(move |Path(hash):Path<String>,State(s):State<Arc<Mutex<Remote>>>| {let order=order.clone();async move {
             let mut s=s.lock().unwrap();
             s.lookups+=1;
+            if s.limit_lookup {
+                return (axum::http::StatusCode::TOO_MANY_REQUESTS,Json(json!({"success":false,"error":"too_many_requests"})));
+            }
             let data=if s.absent {None} else {s.closed.get(&hash).cloned().or_else(|| (order["order"]["hash"].as_str()==Some(&hash)).then_some(order))};
             if let Some(data)=data {(axum::http::StatusCode::OK,Json(json!({"success":true,"data":data})))}
             else {(axum::http::StatusCode::NOT_FOUND,Json(json!({"success":false,"error":"not_found"})))} }}))
@@ -430,6 +435,55 @@ async fn removed_and_matching_wallet_cancel_release_once_in_either_order_without
             .unwrap();
         assert!(session.account.positions["123"] > U256::ZERO);
     }
+}
+
+#[tokio::test]
+async fn contradictory_cancels_before_http_keep_the_reservation_in_either_order() {
+    for fills in [["0", "0.1"], ["0.1", "0"]] {
+        let (mut session, _dir, submitted, _) = tests::capture_fixture();
+        let _h = harness(&mut session, submitted.clone(), None).await;
+        let before = session.account.free_collateral;
+        session.start_cancel("c-1").unwrap();
+        for filled in fills {
+            let event = WalletEvent::parse(json!({
+                "type":"orderCancelled","orderHash":submitted["orderHash"],"orderId":submitted["orderId"],
+                "timestamp":pm_market_data::time::now_ns()/1_000_000,
+                "details":{"marketId":123,"quoteType":"BID","quantity":"1.3","quantityFilled":filled}
+            })).unwrap();
+            assert!(session.apply_execution_event(&event).unwrap().is_none());
+        }
+        session.wait_for_activity().await;
+        assert!(session.poll().await.unwrap().is_empty());
+        assert_eq!(session.account.free_collateral, before);
+        assert!(session.recovery_task.is_some());
+    }
+}
+
+#[tokio::test]
+async fn throttled_cancel_lookup_waits_then_only_rechecks_the_order() {
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    let h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
+    h.remote.lock().unwrap().limit_lookup = true;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(session.poll().await.unwrap().is_empty());
+    session.wait_for_activity().await;
+    for _ in 0..5 {
+        assert!(session.poll().await.unwrap().is_empty());
+        assert!(session.requests.is_empty() && session.recovery_task.is_none());
+    }
+    assert!(!session.rest.limits.allows(Route::TradingRead));
+    assert_eq!(h.remote.lock().unwrap().lookups, 1);
+    h.remote.lock().unwrap().limit_lookup = false;
+    session.rest.limits = Default::default();
+    assert!(session.poll().await.unwrap().is_empty());
+    assert_eq!(session.requests.len(), 1);
+    session.wait_for_activity().await;
+    assert_eq!(
+        session.poll().await.unwrap()[0].status,
+        pm_contracts::OrderEventStatus::Canceled
+    );
+    let remote = h.remote.lock().unwrap();
+    assert_eq!((remote.lookups, remote.account_reads), (2, 0));
 }
 
 #[tokio::test]
