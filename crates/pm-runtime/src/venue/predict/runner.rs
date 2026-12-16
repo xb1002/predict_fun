@@ -30,6 +30,25 @@ struct Market {
     initial_recorded: bool,
 }
 
+fn recheck_quotes(
+    session: &mut super::session::Session,
+    markets: &mut BTreeMap<String, Market>,
+    enabled: bool,
+) -> Result<()> {
+    let now = pm_market_data::time::now_ns();
+    for (id, child) in markets {
+        let pm_strategies::SelectedStrategy::Maker(maker) = &mut child.strategy else {
+            continue;
+        };
+        let retire = !enabled || !session.ready(now) || !session.market_ready(id);
+        if !retire {
+            maker.recheck_limits(&session.snapshot(&child.snapshots.instruments.context, now)?);
+        }
+        session.sync_quotes(&mut child.strategy, retire)?;
+    }
+    Ok(())
+}
+
 pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> {
     ensure!(
         config.venue == crate::config::Venue::Predict,
@@ -220,10 +239,20 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                         || baseline.conflicted(child.snapshots.instruments.context.start_ns)
                         || !discovered.iter().any(|m| m.market_id == *id && m.active_at(now))
                     {
-                        session.sync_quotes(&mut child.strategy, id, true)?;
+                        session.sync_quotes(&mut child.strategy, true)?;
                     }
                 }
+                let account_time = session.account.updated_at_ns;
                 let updates=session.poll().await?;
+                // 账户快照已包含这批成交，先同步所有订单再复核，避免重复计算部分成交。
+                if !updates.is_empty() || session.account.updated_at_ns != account_time {
+                    for update in &updates {
+                        if let Some(child) = markets.get_mut(&update.market_id) {
+                            child.strategy.on_order_update(update)?;
+                        }
+                    }
+                    recheck_quotes(session, &mut markets, settings.order_submission_enabled)?;
+                }
                 for command in session.drain_commands() { if let Some(r)=&recorder { r.record_critical(serde_json::json!({"kind":"execution_command_update","run_id":run_id,"update":command}))?; } }
                 if let Some(r)=&recorder {economics.record(r,&config,&run_id,&mut session.account,&mut session.assembly.state,now)?;}
                 for update in updates {
@@ -237,10 +266,6 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                             if let Some(r)=&recorder {r.record_critical(row)?;}
                         }
                     }
-                    if let Some(child)=markets.get_mut(&update.market_id){
-                        child.strategy.on_order_update(&update)?;
-                        session.sync_quotes(&mut child.strategy, &update.market_id, false)?;
-                    }
                     if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"predict_order_update","execution_semantics_version":2,"accepted_source":session.assembly.state.records().get(&update.client_order_id).and_then(|r|r.details.as_ref()).and_then(|d|d.execution_evidence.accepted_source.as_deref()),"run_id":run_id,"update":update}))?;}}
             }
             if let Some(session)=&mut execution {session.assembly.state.flush_accept()?;}
@@ -251,11 +276,8 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     crate::control::Command::Maintenance(reply)=>{let _=reply.send(maintenance_snapshot(&settings,&run_id,now,execution.as_ref(),&markets)?);}
                     crate::control::Command::Update(update,reply)=>{
                         let result=apply_control(&mut config,&mut settings,&mut markets,&update,now,&recorder,&run_id,execution.as_ref().is_some_and(|s| !s.dry_run()));
-                        if result.is_ok() && !settings.order_submission_enabled
-                            && let Some(session) = &mut execution {
-                            for (id, child) in &mut markets {
-                                session.sync_quotes(&mut child.strategy, id, true)?;
-                            }
+                        if result.is_ok() && let Some(session) = &mut execution {
+                            recheck_quotes(session, &mut markets, settings.order_submission_enabled)?;
                         }
                         let _=reply.send(pm_control::Reply {applied:result.is_ok(),error:result.err().map(|e|e.to_string()),state:control_snapshot(&settings,&run_id,now,execution.as_ref())});
                     }
@@ -301,9 +323,11 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     let mut strategy=pm_strategies::create_strategy(&config.strategy_name,Some(config.strategy_config()?))?;
                     if let Some(session)=&mut execution {
                         session.start_prepare_market(m)?;
-                        for (intent,update) in session.replay(&m.market_id)? {strategy.register_order(&update.client_order_id,&intent)?;strategy.on_order_update(&update)?;}
+                        for (intent,update) in session.replay(&m.market_id)? {
+                            strategy.replay_order(&intent, &update)?;
+                        }
                         // 恢复时尚无本轮有效盘口，旧报价不能一直等到首个行情触发。
-                        session.sync_quotes(&mut strategy, &m.market_id, true)?;
+                        session.sync_quotes(&mut strategy, true)?;
                     }
                     markets.insert(m.market_id.clone(),Market{snapshots,strategy,decisions:0,candidates:0,initial_recorded:false});
                 }
@@ -318,7 +342,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 let decision_started=metrics.start();
                 let Some(snapshot)=child.snapshots.snapshot(now)? else {
                     if let Some(session) = &mut execution {
-                        session.sync_quotes(&mut child.strategy, id, true)?;
+                        session.sync_quotes(&mut child.strategy, true)?;
                     }
                     let reason=child.snapshots.last_unavailable_reason.unwrap_or("snapshot_unavailable");
                     metrics.increment(reason);
@@ -332,7 +356,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     SnapshotPrice::Ready(fair) => fair,
                     SnapshotPrice::Unavailable(reason) => {
                         if let Some(session) = &mut execution {
-                            session.sync_quotes(&mut child.strategy, id, true)?;
+                            session.sync_quotes(&mut child.strategy, true)?;
                         }
                         metrics.increment(reason);
                         record_status(&recorder, &run_id, id, reason, now, &mut statuses)?;
@@ -362,7 +386,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     if let Some(r)=&recorder {r.record_critical(serde_json::json!({"schema_version":1,"kind":"signal_gate","run_id":run_id,"market_id":id,"decision_id":format!("{run_id}:{decisions}"),"timestamp_ns":now,"intent_count":intents.len(),"reason":if !settings.order_submission_enabled {"submission_disabled"} else {"execution_not_ready"}}))?;}
                 }
                 if let Some(session)=&mut execution {
-                    session.sync_quotes(&mut child.strategy, id, !settings.order_submission_enabled)?;
+                    session.sync_quotes(&mut child.strategy, !settings.order_submission_enabled)?;
                     if settings.order_submission_enabled && !session.dry_run() {
                         for intent in &intents {
                             match super::rest::with_input(child.snapshots.last_trigger_received_mono_ns(),async {session.start_submit(intent,&child.snapshots.instruments.context)}).await {

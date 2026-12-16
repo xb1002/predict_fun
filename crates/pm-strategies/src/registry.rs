@@ -116,6 +116,19 @@ impl SelectedStrategy {
         }
         Ok(())
     }
+    pub fn replay_order(&mut self, intent: &TradeIntent, update: &OrderUpdate) -> Result<()> {
+        if let Self::Maker(s) = self {
+            update.validate()?;
+            if update.market_id != intent.market_id
+                || update.instrument_id != intent.instrument_id
+                || update.filled_quantity > intent.quantity
+            {
+                return Err(StrategyError::ConflictingOrder);
+            }
+            s.track_order(&update.client_order_id, intent)?;
+        }
+        self.on_order_update(update)
+    }
     pub fn cancel_orders(&self) -> Vec<String> {
         if let Self::Maker(s) = self {
             s.cancel_orders()

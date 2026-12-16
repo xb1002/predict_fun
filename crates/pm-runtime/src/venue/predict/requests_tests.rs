@@ -172,12 +172,62 @@ async fn retired_maker_preparation_never_reaches_the_exchange() {
     let (id, immediate) = session.start_submit(&order, &context).unwrap();
     assert!(immediate.is_none());
     strategy.register_order(&id, &order).unwrap();
-    session.sync_quotes(&mut strategy, "456", true).unwrap();
+    session.sync_quotes(&mut strategy, true).unwrap();
     let updates = until(&mut session, |s| s.requests.is_empty()).await;
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].status, OrderEventStatus::Denied);
     assert_eq!(updates[0].reason, "quote_retired_before_dispatch");
     assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn over_limit_preparation_does_not_block_the_opposite_quote() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let (mut order, context) = intent(&session, "123", 2.6);
+    let now = pm_market_data::time::now_ns();
+    let market = serde_json::from_value(json!({
+        "market_id":"123", "slug":"btc", "category_id":"1", "start_ns":context.start_ns,
+        "expiry_ns":context.expiry_ns, "yes_id":"yes-123", "no_id":"no-123",
+        "price_feed_id":1,"symbol":"btc", "decimal_precision":2, "trading_enabled":true
+    }))
+    .unwrap();
+    session.prepare_market(&market, now).await.unwrap();
+    order.post_only = true;
+    let mut strategy =
+        pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V1, None).unwrap();
+    let (yes, _) = session.start_submit(&order, &context).unwrap();
+    strategy.register_order(&yes, &order).unwrap();
+    order.outcome = Outcome::No;
+    order.instrument_id = context.no_instrument_id.clone();
+    let (no, _) = session.start_submit(&order, &context).unwrap();
+    strategy.register_order(&no, &order).unwrap();
+
+    let mut snapshot = session.snapshot(&context, now).unwrap();
+    // 已在账本的 1.3 份和正在准备的 2.6 份合并后，YES 敞口超过 30 份。
+    assert!((snapshot.pending_yes_qty - 3.9).abs() < 1e-9);
+    assert_eq!(snapshot.pending_no_qty, 2.6);
+    snapshot.yes_position_qty = 27.;
+    let pm_strategies::SelectedStrategy::Maker(maker) = &mut strategy else {
+        unreachable!()
+    };
+    maker.recheck_limits(&snapshot);
+    session.sync_quotes(&mut strategy, false).unwrap();
+    let updates = until(&mut session, |s| s.requests.is_empty()).await;
+    assert!(
+        updates
+            .iter()
+            .any(|u| u.client_order_id == yes && u.reason == "quote_retired_before_dispatch")
+    );
+    assert!(
+        updates
+            .iter()
+            .any(|u| u.client_order_id == no && u.reason == "local_dispatched")
+    );
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+    let snapshot = session.snapshot(&context, now).unwrap();
+    assert_eq!(snapshot.pending_yes_qty, 1.3);
+    assert_eq!(snapshot.pending_no_qty, 2.6);
 }
 
 #[tokio::test]
@@ -194,16 +244,16 @@ async fn retired_maker_cancels_on_ack_without_another_quote() {
     for update in until(&mut session, |s| s.requests.is_empty()).await {
         strategy.on_order_update(&update).unwrap();
     }
-    session.sync_quotes(&mut strategy, "456", true).unwrap();
+    session.sync_quotes(&mut strategy, true).unwrap();
     assert!(strategy.cancel_orders().is_empty());
     let record = &session.assembly.state.records()[&id];
     let event = json!({"type":"orderAccepted","orderHash":record.order_hash,
         "orderId":record.details.as_ref().unwrap().order_id,"timestamp":pm_market_data::time::now_ns()/1_000_000});
     for update in deliver(&mut session, event) {
         strategy.on_order_update(&update).unwrap();
-        session.sync_quotes(&mut strategy, "456", false).unwrap();
+        session.sync_quotes(&mut strategy, false).unwrap();
     }
-    session.sync_quotes(&mut strategy, "456", true).unwrap();
+    session.sync_quotes(&mut strategy, true).unwrap();
     until(&mut session, |s| s.requests.is_empty()).await;
     assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
     assert!(

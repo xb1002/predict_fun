@@ -43,7 +43,7 @@ pub struct Session {
     pub markets: BTreeMap<String, ExecutionMarket>,
     instruments: BTreeMap<String, std::sync::Arc<PredictMarket>>,
     preparing: std::collections::BTreeSet<String>,
-    preparing_quotes: BTreeMap<String, String>,
+    preparing_quotes: BTreeMap<String, (String, OrderSide, Outcome, f64)>,
     sequence: u64,
     last_refresh: Instant,
     ledgers: BTreeMap<String, pm_nautilus::ledger::ExecutionLedger>,
@@ -2962,12 +2962,22 @@ impl Session {
             .markets
             .get(&market.market_id)
             .ok_or_else(|| anyhow::anyhow!("Predict execution market not prepared"))?;
-        self.account.snapshot(
+        let mut snapshot = self.account.snapshot(
             market,
             [metadata.token(Outcome::Yes), metadata.token(Outcome::No)],
             &self.assembly.state,
             now,
-        )
+        )?;
+        // 准备中的买单尚未入账，须和对账发现的挂单相加，不能只取两者较大值。
+        for (id, side, outcome, quantity) in self.preparing_quotes.values() {
+            if id == &market.market_id && *side == OrderSide::Buy {
+                match outcome {
+                    Outcome::Yes => snapshot.pending_yes_qty += quantity,
+                    Outcome::No => snapshot.pending_no_qty += quantity,
+                }
+            }
+        }
+        Ok(snapshot)
     }
 
     pub fn replay(&self, market_id: &str) -> Result<Vec<(TradeIntent, OrderUpdate)>> {
@@ -3158,7 +3168,8 @@ impl Session {
     }
 
     pub async fn cancel_market(&mut self, market_id: &str) -> Result<Vec<OrderUpdate>> {
-        self.preparing_quotes.retain(|_, market| market != market_id);
+        self.preparing_quotes
+            .retain(|_, (market, ..)| market != market_id);
         let ids: Vec<_> = self
             .assembly
             .state

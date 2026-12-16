@@ -186,8 +186,15 @@ impl Session {
         let input_received = super::super::rest::input_received();
         telemetry::diagnostic("predict_submit", &id, "validated");
         if intent.post_only {
-            self.preparing_quotes
-                .insert(id.clone(), intent.market_id.clone());
+            self.preparing_quotes.insert(
+                id.clone(),
+                (
+                    intent.market_id.clone(),
+                    intent.side,
+                    intent.outcome,
+                    intent.quantity,
+                ),
+            );
         }
         self.requests.spawn(async move {
             telemetry::diagnostic("predict_submit", &response_id, "prepare_start");
@@ -573,28 +580,28 @@ impl Session {
         }
     }
 
-    /// 显式撤单、策略、恢复与关闭都只添加意图，发送共享计划中已到期的请求。
     pub(crate) fn sync_quotes(
         &mut self,
         strategy: &mut pm_strategies::SelectedStrategy,
-        market_id: &str,
         retire: bool,
     ) -> Result<()> {
-        if !strategy.is_maker() {
+        let pm_strategies::SelectedStrategy::Maker(maker) = strategy else {
             return Ok(());
-        }
+        };
         if retire {
-            strategy.retire_quotes();
-            // 准备中的报价还没有进入执行账本，禁止异步返回后再发单。
-            self.preparing_quotes
-                .retain(|_, market| market != market_id);
+            maker.retire_all();
         }
-        for id in strategy.cancel_orders() {
-            self.start_cancel(&id)?;
+        for order in maker.retiring_orders() {
+            // 准备中的报价还没有进入执行账本，禁止异步返回后再发单。
+            self.preparing_quotes.remove(&order.client_order_id);
+            if order.acknowledged {
+                self.start_cancel(&order.client_order_id)?;
+            }
         }
         Ok(())
     }
 
+    /// 显式撤单、策略、恢复与关闭都只添加意图，发送共享计划中已到期的请求。
     pub fn start_cancel(&mut self, id: &str) -> Result<()> {
         if self.config.dry_run {
             return Ok(());

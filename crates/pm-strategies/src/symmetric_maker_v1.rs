@@ -2,8 +2,9 @@
 use std::collections::BTreeMap;
 
 use pm_contracts::{
-    DecisionContext, ManagedStrategy, OrderEventStatus, OrderKind, OrderSide, OrderUpdate, Outcome,
-    PositionEffect, QuantityUnit, Strategy, TimeInForce, TradeIntent, Validate,
+    DecisionContext, ExecutionSnapshot, ManagedStrategy, OrderEventStatus, OrderKind, OrderSide,
+    OrderUpdate, Outcome, PositionEffect, QuantityUnit, Strategy, TimeInForce, TradeIntent,
+    Validate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -132,10 +133,24 @@ impl SymmetricMakerV1Strategy {
     /// 执行层生成最终ID及归一化数量后、分发前登记，保证pending可恢复。
     pub fn register_order(&mut self, id: &str, intent: &TradeIntent) -> Result<()> {
         check(
-            intent.side == OrderSide::Buy
+            intent.quantity <= self.config.order_quantity + 1e-9,
+            "maker_intent",
+            "新订单超过每单数量",
+        )?;
+        self.track_order(id, intent)
+    }
+
+    /// 恢复时按原始数量登记，不能用新配置拒绝或截断历史订单。
+    pub(crate) fn track_order(&mut self, id: &str, intent: &TradeIntent) -> Result<()> {
+        intent.validate()?;
+        check(
+            !id.is_empty()
+                && intent.side == OrderSide::Buy
+                && intent.order_kind == OrderKind::Limit
+                && intent.quantity_unit == QuantityUnit::Base
                 && intent.post_only
                 && intent.time_in_force == TimeInForce::Gtc
-                && intent.quantity <= self.config.order_quantity + 1e-9,
+                && intent.limit_price.is_some_and(|p| p > 0.0 && p < 1.0),
             "maker_intent",
             "仅接受策略生成的post-only买单",
         )?;
@@ -164,12 +179,42 @@ impl SymmetricMakerV1Strategy {
         });
         Ok(())
     }
-    pub fn cancel_orders(&self) -> Vec<String> {
+    /// 先检查存量，再准入新单。待撤单在终态前仍占用方向额度。
+    pub fn recheck_limits(&mut self, e: &ExecutionSnapshot) -> [f64; 2] {
+        let net = e.yes_position_qty - e.no_position_qty;
+        let mut exposure = [net, -net];
+        let pending = [e.pending_yes_qty, e.pending_no_qty];
+        let orders = self
+            .state
+            .maker_markets
+            .entry(e.market_id.clone())
+            .or_default();
+        for (direction, side) in orders.chunks_mut(2).enumerate() {
+            let local: f64 = side.iter().flatten().map(MakerOrder::remaining).sum();
+            // 外部账本还可能包含恢复或对账发现的订单。
+            exposure[direction] += local.max(pending[direction]);
+            for order in side.iter_mut().flatten() {
+                if exposure[direction] > self.config.net_cap + 1e-9
+                    || order.remaining() > self.config.order_quantity + 1e-9
+                {
+                    order.retiring = true;
+                }
+            }
+        }
+        exposure
+    }
+
+    pub fn retiring_orders(&self) -> impl Iterator<Item = &MakerOrder> {
         self.state
             .maker_markets
             .values()
             .flat_map(|orders| orders.iter().flatten())
-            .filter(|o| o.retiring && o.acknowledged)
+            .filter(|o| o.retiring)
+    }
+
+    pub fn cancel_orders(&self) -> Vec<String> {
+        self.retiring_orders()
+            .filter(|o| o.acknowledged)
             .map(|o| o.client_order_id.clone())
             .collect()
     }
@@ -192,11 +237,13 @@ impl Strategy for SymmetricMakerV1Strategy {
         let m = &ctx.market;
         let e = &ctx.execution;
         let tick = m.tick_size.ok_or(StrategyError::MissingTickSize)?;
-        let orders = self
-            .state
-            .maker_markets
-            .entry(m.market_id.clone())
-            .or_default();
+        check(
+            e.market_id == m.market_id,
+            "market_id",
+            "执行快照不属于当前市场",
+        )?;
+        let exposure = self.recheck_limits(e);
+        let orders = self.state.maker_markets.get_mut(&m.market_id).unwrap();
         let remaining = m.expiry_ns.saturating_sub(m.timestamp_ns);
         let available = e.opening_allowed
             && remaining > 0
@@ -208,7 +255,6 @@ impl Strategy for SymmetricMakerV1Strategy {
         ];
         let bid = [m.yes_bid, m.no_bid];
         let ask = [m.yes_ask, m.no_ask];
-        let net = e.yes_position_qty - e.no_position_qty;
         let mut intents = Vec::with_capacity(2);
         let mut collateral = e.free_collateral;
         for direction in 0..2 {
@@ -247,15 +293,7 @@ impl Strategy for SymmetricMakerV1Strategy {
             {
                 continue;
             }
-            let reserved: f64 = active.iter().map(|o| o.remaining()).sum();
-            // 外部账本还可能包含恢复/对账发现的订单，不能只信本策略槽位。
-            let reserved = reserved.max(if direction == 0 {
-                e.pending_yes_qty
-            } else {
-                e.pending_no_qty
-            });
-            let directional = if direction == 0 { net } else { -net };
-            if directional + reserved + self.config.order_quantity > self.config.net_cap + 1e-9 {
+            if exposure[direction] + self.config.order_quantity > self.config.net_cap + 1e-9 {
                 continue;
             }
             let other = (1 - direction) * 2;
