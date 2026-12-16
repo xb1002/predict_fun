@@ -120,18 +120,25 @@ struct RejectedQuote {
     book: Option<(f64, f64)>,
 }
 
+// 新单和保留的深档单都必须在中间价 10 美分以内。
+fn valid_quote_price(price: f64, bid: f64, ask: f64, tick: f64) -> bool {
+    tick > 0.0
+        && bid < ask
+        && price >= tick - 1e-12
+        && price < ask
+        && price < 1.0
+        && (price - (bid + ask) / 2.0).abs() <= 0.10 + 1e-12
+}
+
 // 二次取整及12位小数沿用研究口径；不引入未使用的梯度或平仓参数。
 fn quote(fair: f64, bid: f64, ask: f64, tick: f64, edge: f64) -> Option<f64> {
-    if ![fair, bid, ask].iter().all(|x| x.is_finite()) || bid >= ask {
+    if ![fair, bid, ask].iter().all(|x| x.is_finite()) {
         return None;
     }
     let raw = ((fair - edge) / tick + 1e-12).floor() * tick;
     let price = (raw.min(bid + tick).min(ask - tick) / tick + 1e-12).floor() * tick;
     let price = (price * 1e12).round() / 1e12;
-    // 固定 10 美分，按最终挂单价过滤，不向中间价抬价牺牲 edge。
-    let mid = (bid + ask) / 2.0;
-    (price >= tick - 1e-12 && price < ask && price < 1.0 && (price - mid).abs() <= 0.10 + 1e-12)
-        .then_some(price)
+    valid_quote_price(price, bid, ask, tick).then_some(price)
 }
 
 impl SymmetricMakerV1Strategy {
@@ -297,6 +304,8 @@ impl Strategy for SymmetricMakerV1Strategy {
         let mut intents = Vec::with_capacity(2);
         let mut suppressed = false;
         let mut collateral = e.free_collateral;
+        let start_edge = self.config.start_edge;
+        let deep_edges = start_edge - 1e-12..=start_edge + 0.02 + 1e-12;
         for direction in 0..2 {
             let target = available
                 .then(|| {
@@ -305,16 +314,23 @@ impl Strategy for SymmetricMakerV1Strategy {
                         bid[direction],
                         ask[direction],
                         tick,
-                        self.config.start_edge,
+                        start_edge,
                     )
                 })
                 .flatten()
-                .filter(|p| {
-                    raw[direction].is_finite()
-                        && raw[direction] - p >= self.config.start_edge - 1e-12
-                });
+                .filter(|p| raw[direction].is_finite() && raw[direction] - p >= start_edge - 1e-12);
             let offset = direction * 2;
             for order in orders[offset..offset + 2].iter_mut().flatten() {
+                // 按旧单价格检查两种 Edge，至少落后买一一个 Tick 才保留排队位置。
+                if available
+                    && !order.retiring
+                    && order.price <= bid[direction] - tick + 1e-12
+                    && valid_quote_price(order.price, bid[direction], ask[direction], tick)
+                    && deep_edges.contains(&(fair[direction] - order.price))
+                    && deep_edges.contains(&(raw[direction] - order.price))
+                {
+                    continue;
+                }
                 if target.is_none_or(|p| (p - order.price).abs() > 0.0005) {
                     order.retiring = true;
                 }
