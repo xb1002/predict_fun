@@ -128,6 +128,7 @@ impl MarketDataApplication {
                 };
                 let mut connection = ConnectionConfig::new(track.clone(), url.into());
                 connection.heartbeat_reply = Some(predict::heartbeat_reply);
+                connection.reconnect_notice = Some(predict::reconnect_notice);
                 connection.subscription_update = Some(predict::subscription_changes);
                 let (sessions, feed, name) = (state.clone(), self.feed.clone(), track.clone());
                 connection.session_changed = Some(Arc::new(move |session| {
@@ -513,6 +514,42 @@ fn capture_conflict(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn system_notice_reconnects_and_resubscribes_before_server_close() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = ConnectionConfig::new(
+            "test".into(),
+            format!("ws://{}", listener.local_addr().unwrap()),
+        );
+        config.reconnect_notice = Some(predict::reconnect_notice);
+        config.reconnect_min = Duration::from_millis(10);
+        let (stop, rx) = watch::channel(false);
+        let settings = TrackSettings {
+            subscriptions: predict::subscriptions(&[]),
+            ..Default::default()
+        };
+        let subscription = Message::Text(settings.subscriptions[0].clone().into());
+        let handle = reconnect::spawn(
+            config,
+            settings,
+            rx,
+            Arc::new(|_| async { panic!("系统通知不应进入行情处理") }.boxed()),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut first = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+            assert_eq!(first.next().await.unwrap().unwrap(), subscription);
+            first.send(Message::Text(json!({"type":"M","topic":"system","data":{"event":"reconnect","reason":"server_shutdown","graceMs":7000}}).to_string().into())).await.unwrap();
+            let mut next = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+            assert_eq!(next.next().await.unwrap().unwrap(), subscription);
+            stop.send_replace(true);
+            handle.join().await.unwrap();
+        }).await.unwrap();
+    }
 
     #[test]
     fn pending_bids_use_each_outcomes_axis_and_ignore_better_queues() {

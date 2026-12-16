@@ -62,6 +62,7 @@ pub struct ConnectionConfig {
     pub reconnect_max: Duration,
     pub max_queued_bytes: usize,
     pub heartbeat_reply: Option<fn(&str) -> Option<String>>,
+    pub reconnect_notice: Option<fn(&str) -> bool>,
     pub subscription_update: Option<fn(&[String], &[String]) -> Vec<String>>,
     pub session_changed: Option<Arc<dyn Fn(Option<u64>) + Send + Sync>>,
     pub transport_fault: Option<Arc<dyn Fn(u64, &str) + Send + Sync>>,
@@ -78,6 +79,7 @@ impl ConnectionConfig {
             reconnect_max: Duration::from_secs(30),
             max_queued_bytes: 16 * 1024 * 1024,
             heartbeat_reply: None,
+            reconnect_notice: None,
             subscription_update: None,
             session_changed: None,
             transport_fault: None,
@@ -282,6 +284,10 @@ pub fn spawn(
                                 },
                                 _ => continue,
                             };
+                            if config.reconnect_notice.is_some_and(|notice| notice(&text)) {
+                                reason = "server_reconnect";
+                                break;
+                            }
                             if is_business(&text) { last_business = Instant::now(); }
                             if let Some(reply) = config.heartbeat_reply.and_then(|reply| reply(&text)) {
                                 phase = "heartbeat_reply";

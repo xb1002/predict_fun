@@ -418,6 +418,9 @@ async fn run(
             let Ok(message) = message else { break };
             match message {
                 Message::Text(text) => {
+                    if pm_market_data::sources::predict::reconnect_notice(&text) {
+                        break;
+                    }
                     let Ok(value) = serde_json::from_str::<Value>(&text) else {
                         let _ = sender.send(AccountStreamMessage::InvalidPayload).await;
                         continue;
@@ -622,11 +625,11 @@ mod tests {
                     _ => {}
                 }
             }
-            if connected >= 2 {
+            if connected >= 3 {
                 break;
             }
         }
-        assert!(connected >= 2);
+        assert!(connected >= 3);
         assert!(events > 0);
         assert_eq!(&*seen_topic.lock().await, "predictWalletEvents/jwt-secret");
         assert_eq!(&*seen_api_key.lock().await, "api-key-secret");
@@ -674,6 +677,12 @@ mod tests {
                 .unwrap();
         }
         if connection == 0 {
+            socket.send(AxumMessage::Text(
+                serde_json::json!({"type":"M","topic":"system","data":{"event":"reconnect","reason":"server_shutdown"}}).to_string().into(),
+            )).await.unwrap();
+            // 服务端尚未断开时，客户端应主动建立下一条连接。
+            let _ = socket.recv().await;
+        } else if connection == 1 {
             socket.send(AxumMessage::Close(None)).await.ok();
         }
     }

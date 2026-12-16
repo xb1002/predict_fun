@@ -35,6 +35,12 @@ pub fn heartbeat_reply(text: &str) -> Option<String> {
     let v: Value = serde_json::from_str(text).ok()?;
     (v["topic"] == "heartbeat").then(|| json!({"method":"heartbeat","data":v["data"]}).to_string())
 }
+// system 是服务端换连接通知，不能按行情帧处理，也不依赖具体 reason 和 graceMs。
+pub fn reconnect_notice(text: &str) -> bool {
+    text.contains("\"system\"")
+        && serde_json::from_str::<Value>(text)
+            .is_ok_and(|v| v["type"] == "M" && v["topic"] == "system")
+}
 pub fn subscription_changes(previous: &[String], next: &[String]) -> Vec<String> {
     let topics = |messages: &[String]| {
         messages
@@ -63,6 +69,22 @@ pub fn subscription_changes(previous: &[String], next: &[String]) -> Vec<String>
 #[cfg(test)]
 mod subscription_tests {
     use super::*;
+    #[test]
+    fn only_system_pushes_request_a_new_connection() {
+        assert!(reconnect_notice(
+            r#"{"type":"M","topic":"system","data":{"event":"reconnect","reason":"server_shutdown","graceMs":7431}}"#
+        ));
+        assert!(reconnect_notice(
+            r#"{"type":"M","topic":"system","data":{"event":"future"}}"#
+        ));
+        assert!(!reconnect_notice(
+            r#"{"type":"R","topic":"system","success":false}"#
+        ));
+        assert!(!reconnect_notice(
+            r#"{"type":"M","topic":"heartbeat","data":"system"}"#
+        ));
+        assert!(parse_message(r#"{"type":"M","topic":"other"}"#, &[], "test", 1).is_err());
+    }
     #[test]
     fn rotation_keeps_chainlink_subscribed_without_reconnecting() {
         let messages = |book| {
