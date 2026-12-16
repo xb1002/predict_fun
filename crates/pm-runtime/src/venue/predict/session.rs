@@ -341,6 +341,7 @@ mod tests {
             OrderEventStatus::Canceled
         );
         assert_eq!(session.assembly.state.active_records().count(), 1);
+        assert_eq!(session.assembly.state.permission_records().count(), 1);
         session.sync_orders().unwrap();
         assert_eq!(session.ledgers["123"].orders().len(), 2);
     }
@@ -454,6 +455,7 @@ mod tests {
             })).unwrap();
             drop(session);
             let assembly = assemble(&config, &Secrets(false)).unwrap().unwrap();
+            assert_eq!(assembly.state.permission_records().count(), 1);
             let mut restored = Account::default();
             restored.restore_baseline(&assembly.state).unwrap();
             assert_eq!(

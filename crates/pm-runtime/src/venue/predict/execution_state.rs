@@ -59,6 +59,7 @@ pub struct PredictExecutionState {
     records: BTreeMap<String, PredictRecoveryRecord>,
     by_hash: HashMap<String, String>,
     active: BTreeSet<String>,
+    with_settlements: BTreeSet<String>,
     write_failed: bool,
     transactions: BTreeMap<String, ChainRecord>,
     audit_records: Option<Vec<PredictRecoveryRecord>>,
@@ -90,6 +91,12 @@ pub struct PredictRecoveryRecord {
 }
 
 impl PredictRecoveryRecord {
+    fn has_settlements(&self) -> bool {
+        self.details
+            .as_ref()
+            .is_some_and(|d| !d.settlements.is_empty())
+    }
+
     // 撤单可能先于已撮合部分的结算事件到达。未解释的余量在本市场结束前仍占额度。
     pub(super) fn holds_remainder(&self, now: i64) -> bool {
         matches!(
@@ -391,6 +398,7 @@ impl PredictExecutionState {
         }
         let session_id = pm_market_data::time::now_ns();
         let mut active = BTreeSet::new();
+        let mut with_settlements = BTreeSet::new();
         for (id, record) in &records {
             if let Some(hash) = &record.order_hash {
                 ensure!(
@@ -402,6 +410,9 @@ impl PredictExecutionState {
             }
             if record.needs_tracking(session_id) {
                 active.insert(id.clone());
+            }
+            if record.has_settlements() {
+                with_settlements.insert(id.clone());
             }
         }
         Ok(Self {
@@ -416,6 +427,7 @@ impl PredictExecutionState {
             records,
             by_hash,
             active,
+            with_settlements,
             write_failed: false,
             transactions,
             audit_records: None,
@@ -429,6 +441,13 @@ impl PredictExecutionState {
 
     pub(super) fn active_records(&self) -> impl Iterator<Item = &PredictRecoveryRecord> {
         self.active.iter().map(|id| &self.records[id])
+    }
+
+    pub(super) fn permission_records(&self) -> impl Iterator<Item = &PredictRecoveryRecord> {
+        // 已结算的终态订单仍消耗授权，部分成交的活单只计一次。
+        self.active
+            .union(&self.with_settlements)
+            .map(|id| &self.records[id])
     }
 
     pub(super) fn id_by_hash(&self, hash: &str) -> Option<&String> {
@@ -647,6 +666,11 @@ impl PredictExecutionState {
             self.active.insert(id.clone());
         } else {
             self.active.remove(id);
+        }
+        if record.has_settlements() {
+            self.with_settlements.insert(id.clone());
+        } else {
+            self.with_settlements.remove(id);
         }
         self.records.insert(id.clone(), record.clone());
         if let Some(records) = &mut self.audit_records {

@@ -36,7 +36,7 @@ fn permission_usage(
         return Ok((confirmed, reserved));
     }
     let now = pm_market_data::time::now_ns();
-    for r in state.records().values() {
+    for r in state.permission_records() {
         let Some(d) = &r.details else { continue };
         if d.intent.side != pm_contracts::OrderSide::Buy
             || (!d.approval_scope.is_empty() && !d.approval_scope.contains(step))
