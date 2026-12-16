@@ -1940,9 +1940,13 @@ mod tests {
             let mut ended = submitted.clone();
             ended["type"] = control.into();
             ended["reason"] = "selfTradePrevention".into();
-            session
+            let terminal_update = session
                 .apply_execution_event(&WalletEvent::parse(ended).unwrap())
+                .unwrap()
                 .unwrap();
+            if control == "orderCancelled" {
+                assert_eq!(terminal_update.reason, "selfTradePrevention");
+            }
             let position = session.account.positions["123"];
             assert_eq!(session.account.free_collateral, 3.7494);
             assert!(
@@ -2589,7 +2593,11 @@ impl Session {
                 filled_quantity: super::account::units(super::account::net_filled(d)?)?,
                 fill_correction: None,
                 average_fill_price: None,
-                reason: d.rejection_reason.clone().unwrap_or_default(),
+                reason: if status == pm_contracts::OrderEventStatus::Canceled {
+                    "selfTradePrevention".into()
+                } else {
+                    d.rejection_reason.clone().unwrap_or_default()
+                },
             };
             self.account.projection_invalid = true;
             if status == pm_contracts::OrderEventStatus::Accepted {

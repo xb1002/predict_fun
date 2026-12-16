@@ -11,7 +11,10 @@ use crate::{
     recording::Recorder,
 };
 use anyhow::{Context, Result, ensure};
-use pm_contracts::{CanonicalEvent, DecisionContext, ManagedStrategy, PriceToBeatKey};
+use pm_contracts::{
+    CanonicalEvent, DecisionContext, ManagedStrategy, OrderEventStatus, OrderUpdate,
+    PriceToBeatKey, TradeIntent,
+};
 use pm_nautilus::{pricing_input::PricingPriceStream, snapshot::SnapshotAssembler};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -40,9 +43,63 @@ struct Market {
 struct MakerEvents {
     order_changed: bool,
     resume_pending: bool,
+    positions: Option<(f64, f64)>,
 }
 
 impl MakerEvents {
+    // 撤单终态后仍可能收到迟到成交，此时策略已经释放了订单槽位。
+    fn observe_account(&mut self, account: &pm_contracts::ExecutionSnapshot) -> bool {
+        self.resume_pending |= !account.opening_allowed;
+        let positions = (account.yes_position_qty, account.no_position_qty);
+        self.positions
+            .replace(positions)
+            .is_some_and(|old| old != positions)
+    }
+
+    fn apply_update(
+        &mut self,
+        strategy: &mut pm_strategies::SelectedStrategy,
+        update: &OrderUpdate,
+        intent: Option<&TradeIntent>,
+    ) -> Result<()> {
+        let pm_strategies::SelectedStrategy::Maker(maker) = strategy else {
+            return Ok(strategy.on_order_update(update)?);
+        };
+        self.order_changed |= maker.apply_order_update(update)?;
+        if !matches!(
+            update.status,
+            OrderEventStatus::Denied | OrderEventStatus::Rejected | OrderEventStatus::Canceled
+        ) {
+            return Ok(());
+        }
+        let reason = update.reason.split(':').next().unwrap_or_default();
+        match reason {
+            "predict_rate_limit"
+            | "account_not_ready"
+            | "market_refresh_pending"
+            | "market_requires_verification" => {
+                self.resume_pending = true;
+            }
+            "quote_retired_before_dispatch" => self.order_changed = true,
+            "rejectedPostOnly" | "rejectedDuplicate" | "noMarketMatch" | "selfTradePrevention" => {
+                if let Some(intent) = intent {
+                    maker.suppress_rejected_quote(intent, true);
+                }
+            }
+            "predict_validation"
+            | "local_validation_failed"
+            | "preparation_expired_or_invalid"
+            | "not_implemented"
+            | "unsupported_combination" => {
+                if let Some(intent) = intent {
+                    maker.suppress_rejected_quote(intent, false);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn take_resume(&mut self, ready: bool, limits: &Limits) -> bool {
         let available = ready && limits.allows(Route::Submit);
         let resumed = self.resume_pending && available;
@@ -66,7 +123,9 @@ fn recheck_quotes(
             child.maker.resume_pending = true;
         } else {
             let account = session.snapshot(&child.snapshots.instruments.context, now)?;
-            child.maker.resume_pending |= !account.opening_allowed;
+            if child.maker.observe_account(&account) {
+                child.maker.order_changed = true;
+            }
             maker.recheck_limits(&account);
         }
         session.sync_quotes(&mut child.strategy, retire)?;
@@ -277,12 +336,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 if !updates.is_empty() || session.account.updated_at_ns != account_time {
                     for update in &updates {
                         if let Some(child) = markets.get_mut(&update.market_id) {
-                            if let pm_strategies::SelectedStrategy::Maker(maker) = &mut child.strategy {
-                                child.maker.order_changed |= maker.apply_order_update(update)?;
-                                child.maker.resume_pending |= update.reason.starts_with("predict_rate_limit");
-                            } else {
-                                child.strategy.on_order_update(update)?;
-                            }
+                            let intent = session.assembly.state.records().get(&update.client_order_id)
+                                .and_then(|r| r.details.as_ref()).map(|d| &d.intent);
+                            child.maker.apply_update(&mut child.strategy, update, intent)?;
                         }
                     }
                     recheck_quotes(session, &mut markets, settings.order_submission_enabled)?;
@@ -414,7 +470,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 };
                 let account_time = if child.strategy.is_maker() && execution.is_some() {now} else {snapshot.timestamp_ns};
                 let account=super::auxiliary::snapshot(&config,execution.as_ref(),&child.snapshots.instruments.context,account_time)?;
-                child.maker.resume_pending |= child.strategy.is_maker() && !account.opening_allowed;
+                if child.strategy.is_maker() && execution.is_some() {
+                    child.maker.observe_account(&account);
+                }
                 if !child.initial_recorded && execution.as_ref().is_none_or(|s|s.ready(now)) {
                     if let Some(r)=&recorder {
                         r.record_critical(serde_json::json!({"schema_version":1,"kind":"trading_initial_position","run_id":run_id,"market_id":id,"timestamp_ns":now,
@@ -454,8 +512,8 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                                     else if recorder.is_some() {dispatch_contexts.insert(client_id.clone(),row.clone());}
                                     if let Some(r)=&recorder {r.record_critical(row)?;}
                                     child.strategy.register_order(&client_id,intent)?;
-                                    if let Some(update)=update {child.strategy.on_order_update(&update)?;
-                                        child.maker.resume_pending |= child.strategy.is_maker() && update.reason == "predict_rate_limit";
+                                    if let Some(update)=update {
+                                        child.maker.apply_update(&mut child.strategy, &update, Some(intent))?;
                                         if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"predict_order_update","execution_semantics_version":2,"accepted_source":session.assembly.state.records().get(&update.client_order_id).and_then(|r|r.details.as_ref()).and_then(|d|d.execution_evidence.accepted_source.as_deref()),"run_id":run_id,"update":update}))?;}}
                                     else {child.strategy.on_order_update(&pm_contracts::OrderUpdate{market_id:intent.market_id.clone(),instrument_id:intent.instrument_id.clone(),client_order_id:client_id,status:pm_contracts::OrderEventStatus::Submitted,ts_event_ns:now,ts_init_ns:now,filled_quantity:0.,fill_correction: None, average_fill_price:None,reason:"predict_unknown_submission".into()})?;}
                                 }
@@ -647,16 +705,19 @@ fn apply_control(
     );
     let next = settings.candidate(update, now, execution_available)?;
     let mut domains = BTreeMap::new();
-    for (id, market) in markets.iter() {
-        let mut strategy = pm_strategies::create_strategy(
-            &next.strategy_name,
-            Some(pm_control::strategy(
+    // 单独切换下单开关时保留当前市场的拒单记录。
+    if next.strategy != settings.strategy || next.strategy_name != settings.strategy_name {
+        for (id, market) in markets.iter() {
+            let mut strategy = pm_strategies::create_strategy(
                 &next.strategy_name,
-                next.strategy.clone(),
-            )?),
-        )?;
-        strategy.restore_state(market.strategy.snapshot_state())?;
-        domains.insert(id.clone(), strategy);
+                Some(pm_control::strategy(
+                    &next.strategy_name,
+                    next.strategy.clone(),
+                )?),
+            )?;
+            strategy.restore_state(market.strategy.snapshot_state())?;
+            domains.insert(id.clone(), strategy);
+        }
     }
     let directory = config
         .state_dir
@@ -692,8 +753,99 @@ fn record_status(
 }
 
 #[cfg(test)]
+#[path = "../../../../pm-strategies/tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use pm_contracts::{Outcome, Strategy};
+
+    #[test]
+    fn late_fills_trigger_once_without_a_working_order() {
+        let mut events = MakerEvents::default();
+        let mut account = common::context(0.60, 0.60).execution;
+        assert!(!events.observe_account(&account));
+        account.timestamp_ns += 1;
+        assert!(!events.observe_account(&account));
+        account.yes_position_qty += 1.;
+        assert!(events.observe_account(&account));
+        assert!(!events.observe_account(&account));
+    }
+
+    #[test]
+    fn rejected_quotes_wait_for_relevant_changes_and_leave_collateral_for_the_other_side() {
+        for (status, reason, retry_on_book) in [
+            (OrderEventStatus::Rejected, "rejectedPostOnly", true),
+            (OrderEventStatus::Canceled, "selfTradePrevention", true),
+            (
+                OrderEventStatus::Rejected,
+                "predict_validation:create_order_min_order_value_not_met",
+                false,
+            ),
+            (
+                OrderEventStatus::Denied,
+                "preparation_expired_or_invalid",
+                false,
+            ),
+        ] {
+            let mut events = MakerEvents::default();
+            let mut strategy = pm_strategies::create_strategy(
+                pm_strategies::SYMMETRIC_MAKER_V1,
+                Some(pm_strategies::StrategyConfig::Maker(
+                    pm_strategies::SymmetricMakerV1Config {
+                        start_edge: 0.05,
+                        ..Default::default()
+                    },
+                )),
+            )
+            .unwrap();
+            let mut ctx = common::context(0.5, 0.5);
+            ctx.execution.free_collateral = 2.5;
+            let quote = strategy.decide(&ctx).unwrap().remove(0);
+            assert_eq!(quote.outcome, Outcome::Yes);
+            strategy.register_order("yes", &quote).unwrap();
+            let mut update = common::update(status, "yes", 100);
+            update.reason = reason.into();
+            events
+                .apply_update(&mut strategy, &update, Some(&quote))
+                .unwrap();
+            assert_eq!(events.order_changed, status == OrderEventStatus::Canceled);
+            assert!(!events.resume_pending);
+            for _ in 0..2 {
+                ctx.market.timestamp_ns += 1;
+                let intents = strategy.decide(&ctx).unwrap();
+                assert_eq!(intents.len(), 1);
+                assert_eq!(intents[0].outcome, Outcome::No);
+            }
+            ctx.market.yes_bid = 0.48;
+            let next = strategy.decide(&ctx).unwrap().remove(0);
+            assert_eq!(next.outcome == Outcome::Yes, retry_on_book, "{reason}");
+            ctx.pricing = common::context(0.51, 0.51).pricing;
+            let improved = strategy.decide(&ctx).unwrap().remove(0);
+            assert_eq!(improved.outcome, Outcome::Yes);
+            assert_ne!(improved.limit_price, quote.limit_price);
+        }
+    }
+
+    #[test]
+    fn rate_limit_rejection_waits_for_resume_without_blocking_the_quote() {
+        let mut strategy =
+            pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V1, None).unwrap();
+        let ctx = common::context(0.60, 0.60);
+        let quote = strategy.decide(&ctx).unwrap().remove(0);
+        strategy.register_order("yes", &quote).unwrap();
+        let mut events = MakerEvents::default();
+        let mut update = common::update(OrderEventStatus::Rejected, "yes", 100);
+        update.reason = "predict_rate_limit:too_many_requests".into();
+        events
+            .apply_update(&mut strategy, &update, Some(&quote))
+            .unwrap();
+        assert!(!events.order_changed);
+        assert!(events.take_resume(true, &Limits::default()));
+        assert_eq!(strategy.decide(&ctx).unwrap(), [quote]);
+    }
+
     #[test]
     fn submission_recovery_triggers_once_even_without_a_tick() {
         let mut events = MakerEvents::default();

@@ -4,6 +4,7 @@ use pm_nautilus::venue::predict::orders::{MarketBook, PreparedOrder};
 use std::sync::Arc;
 
 const MAX_REQUESTS: usize = 32;
+const INVALID_ORDER: &str = "preparation_expired_or_invalid";
 
 pub(super) enum CancelGate {
     InFlight,
@@ -237,15 +238,17 @@ impl Session {
                     None
                 };
                 telemetry::diagnostic("predict_submit", &response_id, "book_ready");
-                let order = metadata.build_order(
-                    &intent,
-                    account,
-                    U256::from(sequence),
-                    U256::ZERO,
-                    pm_market_data::time::now_ns(),
-                    book.as_ref(),
-                    slippage_bps,
-                )?;
+                let order = metadata
+                    .build_order(
+                        &intent,
+                        account,
+                        U256::from(sequence),
+                        U256::ZERO,
+                        pm_market_data::time::now_ns(),
+                        book.as_ref(),
+                        slippage_bps,
+                    )
+                    .context(INVALID_ORDER)?;
                 let (neg, yield_bearing) = metadata.flags();
                 let steps = chain::approvals(chain_id, neg, yield_bearing, intent.side)?;
                 let mut capacities = Vec::new();
@@ -314,11 +317,7 @@ impl Session {
         ) {
             Ok(order) => p.order = order,
             Err(_) => {
-                return Ok(Some(self.deny(
-                    id,
-                    intent,
-                    "preparation_expired_or_invalid",
-                )?));
+                return Ok(Some(self.deny(id, intent, INVALID_ORDER)?));
             }
         }
         telemetry::diagnostic("predict_submit", id, "order_built");
@@ -740,7 +739,14 @@ impl Session {
                                 updates.push(u);
                             }
                         }
-                        Err(_) => updates.push(self.deny(&id, &intent, "preparation_failed")?),
+                        Err(error) => {
+                            let reason = if error.downcast_ref::<&str>() == Some(&INVALID_ORDER) {
+                                INVALID_ORDER
+                            } else {
+                                "preparation_failed"
+                            };
+                            updates.push(self.deny(&id, &intent, reason)?);
+                        }
                     }
                 }
                 Response::Submitted { identity, result } => {

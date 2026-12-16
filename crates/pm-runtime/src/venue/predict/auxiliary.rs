@@ -387,6 +387,33 @@ mod tests {
                 .quote(&r, &config, "r", &snapshot, ms * 1_000_000)
                 .unwrap();
         }
+        let received = 1_100_000_000;
+        let spot = pm_market_data::sources::binance::parse(
+            r#"{"stream":"btcusdt@bookTicker","data":{"b":"99","a":"101"}}"#,
+            "t",
+            received,
+        )
+        .unwrap()
+        .remove(0);
+        snapshot.receive(spot.event).unwrap();
+        assert!(snapshot.take_trigger());
+        let now = received + 30_000_000;
+        let tick = snapshot.snapshot(now).unwrap().unwrap();
+        assert_eq!(tick.timestamp_ns, received);
+        let order = snapshot.snapshot_for_decision(now, true).unwrap().unwrap();
+        assert!(!snapshot.take_trigger());
+        assert_eq!(order.timestamp_ns, now);
+        assert_eq!(order.book_timestamp_ns, tick.book_timestamp_ns);
+        assert_eq!(order.spot_timestamp_ns, tick.spot_timestamp_ns);
+        assert_eq!(order.book_age_ns, now - received);
+        assert_eq!(order.spot_age_ns, now - received);
+        assert!(
+            snapshot
+                .snapshot_for_decision(1_200_000_000, true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(snapshot.last_unavailable_reason, Some("predict_book_stale"));
         public
             .quote(&r, &config, "r", &snapshot, 1_200_000_000)
             .unwrap();

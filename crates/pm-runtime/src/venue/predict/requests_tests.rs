@@ -267,6 +267,21 @@ async fn http_429_rejects_the_order_and_blocks_further_requests_without_losing_c
 }
 
 #[tokio::test]
+async fn invalid_maker_price_is_distinct_from_transient_preparation_failure() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let (mut order, context) = intent(&session, "456", 2.6);
+    order.post_only = true;
+    order.limit_price = Some(0.401);
+    session.start_submit(&order, &context).unwrap();
+    let updates = until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].status, OrderEventStatus::Denied);
+    assert_eq!(updates[0].reason, "preparation_expired_or_invalid");
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn retired_maker_preparation_never_reaches_the_exchange() {
     let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
     let server = server(&mut session).await;

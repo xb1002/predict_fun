@@ -108,6 +108,16 @@ pub struct SymmetricMakerV1Strategy {
     pub last_no_trade_reason: Option<&'static str>,
     config: SymmetricMakerV1Config,
     state: SymmetricMakerV1State,
+    rejected: Vec<RejectedQuote>,
+}
+
+#[derive(PartialEq)]
+struct RejectedQuote {
+    market_id: String,
+    outcome: Outcome,
+    price: f64,
+    quantity: f64,
+    book: Option<(f64, f64)>,
 }
 
 // 二次取整及12位小数沿用研究口径；不引入未使用的梯度或平仓参数。
@@ -131,7 +141,29 @@ impl SymmetricMakerV1Strategy {
             last_no_trade_reason: None,
             config,
             state: Default::default(),
+            rejected: Vec::new(),
         })
+    }
+
+    /// 使用被拒订单发出时的盘口，避免迟到的拒单回报拦住新报价。
+    pub fn suppress_rejected_quote(&mut self, intent: &TradeIntent, until_book_moves: bool) {
+        let Some(price) = intent.limit_price else {
+            return;
+        };
+        let rejected = RejectedQuote {
+            market_id: intent.market_id.clone(),
+            outcome: intent.outcome,
+            price,
+            quantity: intent.quantity,
+            book: if until_book_moves {
+                intent.bid.zip(intent.ask)
+            } else {
+                None
+            },
+        };
+        if !self.rejected.contains(&rejected) {
+            self.rejected.push(rejected);
+        }
     }
     /// 执行层生成最终ID及归一化数量后、分发前登记，保证pending可恢复。
     pub fn register_order(&mut self, id: &str, intent: &TradeIntent) -> Result<()> {
@@ -258,7 +290,12 @@ impl Strategy for SymmetricMakerV1Strategy {
         ];
         let bid = [m.yes_bid, m.no_bid];
         let ask = [m.yes_ask, m.no_ask];
+        self.rejected.retain(|q| {
+            let side = usize::from(q.outcome == Outcome::No);
+            q.market_id != m.market_id || q.book.is_none_or(|b| b == (bid[side], ask[side]))
+        });
         let mut intents = Vec::with_capacity(2);
+        let mut suppressed = false;
         let mut collateral = e.free_collateral;
         for direction in 0..2 {
             let target = available
@@ -313,12 +350,21 @@ impl Strategy for SymmetricMakerV1Strategy {
             if cost < 1.0 - 1e-12 || cost > collateral + 1e-9 {
                 continue;
             }
-            collateral -= cost;
             let outcome = if direction == 0 {
                 Outcome::Yes
             } else {
                 Outcome::No
             };
+            if self.rejected.iter().any(|q| {
+                q.market_id == m.market_id
+                    && q.outcome == outcome
+                    && q.price == target
+                    && q.quantity == quantity
+            }) {
+                suppressed = true;
+                continue;
+            }
+            collateral -= cost;
             intents.push(TradeIntent {
                 market_id: m.market_id.clone(),
                 instrument_id: if direction == 0 {
@@ -346,7 +392,11 @@ impl Strategy for SymmetricMakerV1Strategy {
                 threshold: Some(self.config.start_edge),
             });
         }
-        self.last_no_trade_reason = intents.is_empty().then_some("maker_no_new_quote");
+        self.last_no_trade_reason = intents.is_empty().then_some(if suppressed {
+            "maker_rejected_quote_unchanged"
+        } else {
+            "maker_no_new_quote"
+        });
         Ok(intents)
     }
 }
