@@ -37,6 +37,14 @@ pub async fn prepare(
         now_ns,
     )
     .await?;
+    apply_history(pricing, config, bars)
+}
+
+pub(crate) fn apply_history(
+    pricing: &mut PricingEngine,
+    config: &RuntimeConfig,
+    bars: Vec<Bar>,
+) -> Result<usize> {
     if bars.is_empty() {
         return Ok(0);
     }
@@ -56,6 +64,17 @@ pub async fn prepare_factor_history(
     app: &pm_market_data::MarketDataApplication,
     now_ns: i64,
 ) -> Result<usize> {
+    let events = fetch_factor_history(config, now_ns).await?;
+    if !events.is_empty() {
+        app.seed_factor_bars(&events)?;
+    }
+    Ok(events.len())
+}
+
+pub(crate) async fn fetch_factor_history(
+    config: &RuntimeConfig,
+    now_ns: i64,
+) -> Result<Vec<pm_market_data::NormalizedEvent>> {
     let plan = config.factors.compile()?;
     let mut required = 0;
     for (key, retention) in &plan.retention {
@@ -71,13 +90,11 @@ pub async fn prepare_factor_history(
             .max((retention.duration_ns / 1_000_000_000) as usize + 1);
     }
     if required == 0 {
-        return Ok(0);
+        return Ok(Vec::new());
     }
-    let events = fetch_events(config, required, None, now_ns).await?;
-    app.seed_factor_bars(&events)?;
-    Ok(events.len())
+    fetch_events(config, required, None, now_ns).await
 }
-async fn fetch_history(
+pub(crate) async fn fetch_history(
     config: &RuntimeConfig,
     required: usize,
     latest: Option<i64>,

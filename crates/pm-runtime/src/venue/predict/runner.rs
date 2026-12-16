@@ -15,9 +15,10 @@ use pm_contracts::{
     CanonicalEvent, DecisionContext, ManagedStrategy, OrderEventStatus, OrderUpdate,
     PriceToBeatKey, TradeIntent,
 };
+use pm_models::data::Bar;
 use pm_nautilus::{pricing_input::PricingPriceStream, snapshot::SnapshotAssembler};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -30,6 +31,40 @@ enum Input {
     Events(Vec<(CanonicalEvent, u64)>),
     Book(pm_contracts::BookFreshness),
 }
+
+// REST 补柱期间继续接收 WS。丢弃已被历史覆盖的柱，遇到第二个缺口继续暂停报价。
+fn next_live_bar(queue: &mut VecDeque<Bar>, latest: Option<i64>) -> Option<Bar> {
+    if let Some(last) = latest {
+        while queue.front().is_some_and(|bar| bar.timestamp_ns <= last) {
+            queue.pop_front();
+        }
+        if queue.front()?.timestamp_ns > last + pm_models::NS_PER_SECOND {
+            return None;
+        }
+    }
+    queue.pop_front()
+}
+
+type BarHistory = (Vec<Bar>, Vec<pm_market_data::NormalizedEvent>);
+
+pub(super) async fn backfill_bars(
+    config: RuntimeConfig,
+    required: usize,
+    latest: Option<i64>,
+    factors: bool,
+) -> Result<BarHistory> {
+    let bars =
+        crate::warmup::fetch_history(&config, required, latest, pm_market_data::time::now_ns())
+            .await?;
+    ensure!(!bars.is_empty(), "Predict 历史补齐未取得缺失的秒线");
+    let events = if factors {
+        crate::warmup::fetch_factor_history(&config, pm_market_data::time::now_ns()).await?
+    } else {
+        Vec::new()
+    };
+    Ok((bars, events))
+}
+
 struct Market {
     snapshots: SnapshotAssembler,
     strategy: pm_strategies::SelectedStrategy,
@@ -277,6 +312,8 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         // 保留订阅，避免处理行情或维护回复期间到达的 SIGINT 被下一轮订阅遗漏。
         let stop_request=tokio::signal::ctrl_c();
         tokio::pin!(stop_request);
+        let mut waiting_bars = VecDeque::new();
+        let mut backfill = tokio::task::JoinSet::<Result<BarHistory>>::new();
         loop {
             if seconds.is_some_and(|s|started.elapsed()>=Duration::from_secs(s)){break;}
             let mut control = None;
@@ -285,6 +322,11 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 Some(command)=control_rx.recv()=>{control=Some(command);},
                 result=&mut stop_request=>{result?;break;},
                 _=tick.tick()=>{},
+                Some(result)=backfill.join_next(), if !backfill.is_empty()=>{
+                    let (bars, events) = result.context("Predict backfill task failed")??;
+                    crate::warmup::apply_history(&mut pricing, &config, bars)?;
+                    if !events.is_empty() {app.seed_factor_bars(&events)?;}
+                }
                 _=async { if let Some(session)=&mut execution { session.wait_for_activity().await; } }, if execution.is_some()=>{},
                 input=rx.recv()=>{
                     let Some(input)=input else {anyhow::bail!("Predict feed closed")};
@@ -295,14 +337,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                                 match &event {
                                     CanonicalEvent::OraclePrice(o) if o.envelope.source=="predict_public"=>{baseline.observe(o)?;}
                                     CanonicalEvent::Quote(q) if q.envelope.source=="binance"=>{history.receive_quote(q,q.envelope.ts_init_ns)?;}
-                                    CanonicalEvent::Bar(b)=>{
-                                        if pricing.latest_bar_timestamp_ns().is_some_and(|t|b.envelope.ts_event_ns>t+1_000_000_000) {
-                                            // WS 握手与 REST 预热之间也可能缺柱，沿用真实历史补齐，不能合成价格。
-                                            crate::warmup::prepare(&mut pricing,&config,pm_market_data::time::now_ns()).await?;
-                                            if factor_service.is_some(){crate::warmup::prepare_factor_history(&config,&app,pm_market_data::time::now_ns()).await?;}
-                                        }
-                                        if pricing.latest_bar_timestamp_ns().is_none_or(|t|b.envelope.ts_event_ns>t){pricing.update_bar(pm_models::data::Bar::from(b))?;}
-                                    }
+                                    CanonicalEvent::Bar(b)=>waiting_bars.push_back(Bar::from(b)),
                                     _=>{}
                                 }
                                 for child in markets.values_mut(){if child.snapshots.instruments.accepts(&event){child.snapshots.ingest_with_received_mono(event.clone(),Some(received_mono_ns))?;}}
@@ -316,6 +351,12 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
             }
             ensure!(!overflow.load(Ordering::Relaxed),"Predict observation input overflow");
             if let Some(error)=app.failed(){anyhow::bail!(error);}
+            if !waiting_bars.is_empty() && backfill.is_empty() {
+                while let Some(bar) = next_live_bar(&mut waiting_bars, pricing.latest_bar_timestamp_ns()) {
+                    pricing.update_bar(bar)?;
+                }
+            }
+            let repairing = !waiting_bars.is_empty();
             let now=pm_market_data::time::now_ns();
             if last_health.elapsed()>=Duration::from_secs(config.observability.window_seconds) {
                 if let Some(r)=&recorder {r.record_metrics(crate::recording::MetricsRecord {
@@ -339,7 +380,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 for (id, child) in &mut markets {
                     if !child.strategy.is_maker() { continue; }
                     child.snapshots.advance(now)?;
-                    let paused = !settings.order_submission_enabled || !session.ready(now) || !session.market_ready(id);
+                    let paused = repairing || !settings.order_submission_enabled || !session.ready(now) || !session.market_ready(id);
                     child.maker.resume_pending |= paused;
                     if paused
                         || child.snapshots.market_data_unavailable_reason(now).is_some()
@@ -380,6 +421,11 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"predict_order_update","execution_semantics_version":2,"accepted_source":session.assembly.state.records().get(&update.client_order_id).and_then(|r|r.details.as_ref()).and_then(|d|d.execution_evidence.accepted_source.as_deref()),"run_id":run_id,"update":update}))?;}}
             }
             if let Some(session)=&mut execution {session.assembly.state.flush_accept()?;}
+            // 先撤回失效报价并处理执行回报，再启动唯一的补柱任务。退出作用域自动中止下载。
+            if repairing && backfill.is_empty() {
+                backfill.spawn(backfill_bars(config.clone(), pricing.required_history_rows(),
+                    pricing.latest_bar_timestamp_ns(), factor_service.is_some()));
+            }
             while let Some(command)=control.take().or_else(||control_rx.try_recv().ok()){
 
                 match command {
@@ -451,13 +497,14 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 let now=pm_market_data::time::now_ns();
                 let market_ready = execution.as_ref().is_none_or(|s| s.market_ready(id));
                 let resume_trigger = execution.as_ref().filter(|_| child.strategy.is_maker()).is_some_and(|s| {
-                    let ready = market_ready && settings.order_submission_enabled && !s.dry_run() && s.ready(now)
+                    let ready = !repairing && market_ready && settings.order_submission_enabled && !s.dry_run() && s.ready(now)
                         && (!child.maker.resume_pending || !s.assembly.state.market_needs_verification(id));
                     child.maker.take_resume(ready, &s.rest.limits)
                 });
                 if !market_ready {continue;}
                 child.snapshots.advance(now)?;child.snapshots.drain_model_events();
                 if let Some(r)=&recorder {public_recording.quote(r,&config,&run_id,&child.snapshots,now)?;}
+                if repairing {continue;}
                 let market_trigger = child.snapshots.take_trigger();
                 let order_trigger = std::mem::take(&mut child.maker.order_changed);
                 let execution_trigger = order_trigger || resume_trigger;
@@ -790,6 +837,30 @@ mod common;
 mod tests {
     use super::*;
     use pm_contracts::{Outcome, Strategy};
+
+    #[test]
+    fn live_bars_wait_for_history_and_keep_the_next_gap_closed() {
+        let bar = |second| Bar {
+            timestamp_ns: second * pm_models::NS_PER_SECOND,
+            ..Bar::default()
+        };
+        let mut bars = VecDeque::from([bar(10), bar(13)]);
+        assert!(next_live_bar(&mut bars, Some(bar(10).timestamp_ns)).is_none());
+        assert_eq!(bars.front(), Some(&bar(13)));
+        // 补 11..13 秒时又到达了 14、16 秒，13 秒只应用一次，15 秒仍需要补。
+        bars.extend([bar(14), bar(16)]);
+        assert_eq!(
+            next_live_bar(&mut bars, Some(bar(13).timestamp_ns)),
+            Some(bar(14))
+        );
+        assert!(next_live_bar(&mut bars, Some(bar(14).timestamp_ns)).is_none());
+        assert_eq!(bars.front(), Some(&bar(16)));
+        assert_eq!(
+            next_live_bar(&mut bars, Some(bar(15).timestamp_ns)),
+            Some(bar(16))
+        );
+        assert!(bars.is_empty());
+    }
 
     #[test]
     fn maker_reuses_the_checked_snapshot_only_while_no_quote_needs_retiring() {

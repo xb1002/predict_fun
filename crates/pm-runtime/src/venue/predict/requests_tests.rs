@@ -913,6 +913,65 @@ async fn slow_cancel_and_dense_poll_keep_other_market_and_fills_live() {
 }
 
 #[tokio::test]
+async fn blocked_binance_backfill_keeps_cancels_and_wallet_fills_live() {
+    use super::super::super::runner::backfill_bars;
+    let (mut session, dir, submitted, _) = super::super::tests::capture_fixture();
+    let http = server(&mut session).await;
+    let (mut strategy, _) = start_maker(&mut session);
+    until(&mut session, |s| s.requests.is_empty()).await;
+
+    let gate = Arc::new(Semaphore::new(0));
+    let blocked = gate.clone();
+    let (started, mut request) = tokio::sync::mpsc::channel(1);
+    let app = Router::new().route(
+        "/api/v3/klines",
+        get(
+            move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+                let (blocked, started) = (blocked.clone(), started.clone());
+                async move {
+                    started.send(()).await.unwrap();
+                    blocked.acquire().await.unwrap().forget();
+                    let end: i64 = q["endTime"].parse().unwrap();
+                    Json(json!([
+                        [end - 1000, "1", "1", "1", "1", "1", end - 1],
+                        [end, "1", "1", "1", "1", "1", end + 999]
+                    ]))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut data: Value =
+        serde_json::from_str(include_str!("../../../../../configs/data.json")).unwrap();
+    data["binance"]["restUrl"] = format!("http://{}", listener.local_addr().unwrap()).into();
+    let path = dir.path().join("data.json");
+    std::fs::write(&path, data.to_string()).unwrap();
+    let config = serde_json::from_value(json!({"venue":"predict","symbol":"btc","dataConfig":path,
+        "rvArtifact":"unused","pricingArtifact":"unused","modelKind":"har_fhs"}))
+    .unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    session.sync_quotes(&mut strategy, true).unwrap();
+    let mut backfill = tokio::task::JoinSet::new();
+    backfill.spawn(backfill_bars(config, 2, Some(0), false));
+    tokio::select! {
+        _ = request.recv() => {}
+        result = backfill.join_next() => panic!("backfill ended early: {result:?}"),
+    }
+    session.account_stream = Some(AccountStream::mock(vec![AccountStreamMessage::Event(
+        WalletEvent::parse(submitted).unwrap(),
+    )]));
+    session.poll().await.unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert!(session.account.positions["123"] > U256::ZERO);
+    assert_eq!(http.state.cancels.load(Ordering::SeqCst), 1);
+    assert!(backfill.try_join_next().is_none());
+    gate.add_permits(1);
+    let (bars, _) = backfill.join_next().await.unwrap().unwrap().unwrap();
+    assert_eq!(bars.len(), 2);
+    task.abort();
+}
+
+#[tokio::test]
 async fn slow_get_and_bounded_queue_do_not_block_account_events() {
     let (mut session, _dir, submitted, _) = super::super::tests::capture_fixture();
     let server = server(&mut session).await;
