@@ -209,17 +209,7 @@ impl PredictRest {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|_| anyhow::anyhow!("Predict HTTP client initialization failed"))?,
-            base: config
-                .api_base_url
-                .as_deref()
-                .unwrap_or(match config.network {
-                    super::execution_config::PredictNetwork::Mainnet => "https://api.predict.fun",
-                    super::execution_config::PredictNetwork::Testnet => {
-                        "https://api-testnet.predict.fun"
-                    }
-                })
-                .trim_end_matches('/')
-                .into(),
+            base: config.api_origin()?,
             headers,
             auth_token: None,
             api_key: secrets.api_key.clone(),
@@ -1059,6 +1049,32 @@ mod tests {
     };
 
     const ADDRESS: &str = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf";
+
+    #[test]
+    fn execution_client_uses_direct_origin_from_instance_config() {
+        crate::initialize_tls();
+        let config: crate::config::RuntimeConfig = serde_json::from_value(json!({
+            "venue":"predict","dataConfig":"unused","rvArtifact":"unused","pricingArtifact":"unused",
+            "modelKind":"har_fhs","predictExecution":{
+                "enabled":true,"stateDir":"predict-state","walletAddress":ADDRESS,
+                "apiBaseUrl":"https://api.d.predict.fun/v1"
+            }
+        })).unwrap();
+        let secrets = PredictExecutionSecrets {
+            wallet_mode: Default::default(),
+            api_key: None,
+            jwt: None,
+            rpc_url: String::new(),
+            private_key: String::new(),
+            predict_account: None,
+        };
+        let rest = PredictRest::new(&config.predict_execution, &secrets).unwrap();
+        assert_eq!(rest.base, "https://api.d.predict.fun");
+        assert_eq!(
+            config.predict_execution.websocket_url.as_deref(),
+            Some("wss://ws.predict.fun/ws")
+        );
+    }
 
     #[tokio::test]
     async fn book_freshness_uses_response_receipt_and_limits_request_time() {

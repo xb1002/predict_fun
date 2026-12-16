@@ -54,9 +54,11 @@ pub async fn probe(
     secrets: &PredictExecutionSecrets,
 ) -> Result<ProtocolProbe> {
     config.validate()?;
+    let base = config.api_origin()?;
     crate::initialize_tls();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let rpc = client
         .post(&secrets.rpc_url)
@@ -77,11 +79,6 @@ pub async fn probe(
         actual == config.chain_id,
         "Predict RPC chainId does not match configured network"
     );
-    let base = config
-        .api_base_url
-        .as_deref()
-        .expect("validated API URL")
-        .trim_end_matches('/');
     let mut request = client
         .get(format!("{base}/v1/markets"))
         .query(&[("first", "1")]);

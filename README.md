@@ -21,6 +21,18 @@ target/release/pm-live check --config configs/predict-v1.json
 
 `check` 离线加载所选模型。V2 会校验形状声明的 RV 版本和宽度类型。切换版本时停止当前实例，先检查新配置，再用相同的 `--config` 启动。
 
+## 交易 REST 地址
+
+在实例配置的 `predictExecution` 中设置 `apiBaseUrl`，重启后生效。主网默认使用 `https://api.predict.fun`。使用做市商专线时，在已有的 `predictExecution` 对象中加入以下字段，保留原有账户和执行开关。
+
+```json
+{
+  "apiBaseUrl": "https://api.d.predict.fun/v1"
+}
+```
+
+地址可带或省略末尾的 `/v1`。登录、下单、撤单、查单和账户对账共用该地址。测试网仅允许 `https://api-testnet.predict.fun`。行情发现仍使用 `configs/data.json` 中的 `predictPublic.apiBaseUrl`，行情和钱包 WebSocket 保持原地址。
+
 ## 行情观察
 
 通过环境变量 `PREDICT_API_KEY` 提供行情凭据。配置文件内的相对路径以配置文件所在目录为基准。两个示例分开保存日志和状态，但共用 `configs/data.json` 的采集目录。并行运行时请分别配置不同的 `dataDir`。

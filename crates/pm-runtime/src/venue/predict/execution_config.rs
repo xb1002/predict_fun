@@ -83,6 +83,29 @@ impl Default for PredictExecutionConfig {
 }
 
 impl PredictExecutionConfig {
+    // 执行客户端统一追加 /v1。只返回通过网络白名单校验的源地址。
+    pub(super) fn api_origin(&self) -> Result<String> {
+        let api_url = self
+            .api_base_url
+            .as_deref()
+            .context("Predict execution requires apiBaseUrl")?;
+        let parsed = reqwest::Url::parse(api_url).context("Predict apiBaseUrl is invalid")?;
+        let origin = parsed.origin().ascii_serialization();
+        let direct =
+            self.network == PredictNetwork::Mainnet && origin == "https://api.d.predict.fun";
+        ensure!(
+            parsed.scheme() == "https"
+                && (origin == self.network.api_base_url() || direct)
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+                && matches!(parsed.path(), "/" | "/v1" | "/v1/"),
+            "Predict apiBaseUrl does not match network"
+        );
+        Ok(origin)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.slippage_bps <= 10_000,
@@ -99,23 +122,7 @@ impl PredictExecutionConfig {
             chain_id == self.network.chain_id(),
             "Predict chainId does not match network"
         );
-        let api_url = self
-            .api_base_url
-            .as_deref()
-            .context("Predict execution requires apiBaseUrl")?;
-        let parsed = reqwest::Url::parse(api_url).context("Predict apiBaseUrl is invalid")?;
-        ensure!(
-            parsed.scheme() == "https"
-                && parsed.host_str()
-                    == reqwest::Url::parse(self.network.api_base_url())?.host_str()
-                && parsed.username().is_empty()
-                && parsed.password().is_none()
-                && parsed.query().is_none()
-                && parsed.fragment().is_none()
-                && parsed.path() == "/"
-                && parsed.port().is_none(),
-            "Predict apiBaseUrl does not match network"
-        );
+        self.api_origin()?;
         let websocket_url = self
             .websocket_url
             .as_deref()
@@ -426,6 +433,37 @@ mod tests {
     fn predict_network_defaults_are_explicit() {
         assert_eq!(PredictNetwork::Mainnet.chain_id(), 56);
         assert_eq!(PredictNetwork::Testnet.chain_id(), 97);
+    }
+
+    #[test]
+    fn execution_api_allows_only_the_selected_network_and_known_paths() {
+        let mut config = enabled_config();
+        assert_eq!(config.api_origin().unwrap(), "https://api.predict.fun");
+        for host in ["https://api.predict.fun", "https://api.d.predict.fun"] {
+            for suffix in ["", "/", "/v1", "/v1/"] {
+                config.api_base_url = Some(format!("{host}{suffix}"));
+                config.validate().unwrap();
+                assert_eq!(config.api_origin().unwrap(), host);
+            }
+        }
+        for url in [
+            "http://api.d.predict.fun",
+            "https://api.d.predict.fun.example.org",
+            "https://user:pass@api.d.predict.fun",
+            "https://api.d.predict.fun:8080",
+            "https://api.d.predict.fun/v1/orders",
+            "https://api.d.predict.fun/v1?key=1",
+            "https://api.d.predict.fun/#fragment",
+        ] {
+            config.api_base_url = Some(url.into());
+            assert!(config.validate().is_err(), "{url}");
+        }
+        config.network = PredictNetwork::Testnet;
+        config.chain_id = Some(97);
+        config.api_base_url = Some("https://api.d.predict.fun/v1".into());
+        assert!(config.validate().is_err());
+        config.api_base_url = Some("https://api-testnet.predict.fun/v1".into());
+        config.validate().unwrap();
     }
 
     #[test]
