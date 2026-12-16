@@ -7,4 +7,7 @@ pub struct BookFreshness {
     pub source_ns: i64,
     /// 仅在原子更新后的订单簿已同步且双边有效时为true。
     pub valid: bool,
+    /// Predict 本方向买一和已到达买一的待结算买价，按千分之一计价。
+    pub best_bid_milli: Option<u16>,
+    pub pending_bid_milli: Vec<u16>,
 }

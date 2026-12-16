@@ -127,6 +127,7 @@ impl ReadRequest {
             // 断流或重启不能逐笔重查全部历史空撤单，否则一轮对账会耗尽整个限频窗口。
             // 保留 known 中的哈希，迟到的 matches 仍会将该订单加入查询集合。
             let empty_cancel = r.status == super::execution_state::RecoveryStatus::Canceled
+                && !r.holds_remainder(pm_market_data::time::now_ns())
                 && !account.unresolved_orders.contains_key(&hash)
                 && r.details.as_ref().is_some_and(|d| {
                     d.filled_wei == "0"

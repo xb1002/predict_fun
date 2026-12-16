@@ -2041,6 +2041,56 @@ impl Session {
         self.manual_cancels = true;
     }
 
+    pub(super) fn observe_maker_book(
+        &mut self,
+        book: &pm_contracts::BookFreshness,
+        expiry_ns: i64,
+    ) -> Result<()> {
+        if !self.manual_cancels || book.received_ns >= expiry_ns {
+            return Ok(());
+        }
+        // 成交锁定量不计入撤单回报的 quantityFilled。只在同方向、同价的盘口
+        // 已显示待结算，或我方挂单在撤单前消失时，保留未解释的余量。
+        let mut holds = Vec::new();
+        for r in self.assembly.state.active_records() {
+            let Some(d) = &r.details else { continue };
+            if terminal(r.status)
+                || !d.intent.post_only
+                || d.intent.side != OrderSide::Buy
+                || d.intent.instrument_id != book.instrument_id
+                || d.created_at_ns > book.source_ns
+                || d.execution_evidence.match_hold_until_ns.is_some()
+            {
+                continue;
+            }
+            let Some(price) = d.intent.limit_price else {
+                continue;
+            };
+            let tick = (price * 1000.).round() as u16;
+            let vanished = !d.pending_cancel
+                && d.execution_evidence
+                    .accepted_at_ns
+                    .is_some_and(|at| at <= book.source_ns)
+                && book.best_bid_milli.is_some_and(|bid| bid < tick);
+            if vanished || book.pending_bid_milli.contains(&tick) {
+                let mut next = r.clone();
+                next.details
+                    .as_mut()
+                    .unwrap()
+                    .execution_evidence
+                    .match_hold_until_ns = Some(expiry_ns);
+                next.updated_at_ns = pm_market_data::time::now_ns();
+                holds.push(next);
+            }
+        }
+        for next in holds {
+            self.assembly.state.append(&next)?;
+            self.revision = self.revision.wrapping_add(1);
+            tracing::info!(target: "predict_execution", market = %next.details.as_ref().unwrap().intent.market_id, "maker settlement exposure retained");
+        }
+        Ok(())
+    }
+
     pub async fn start(config: &crate::config::RuntimeConfig) -> Result<Option<Self>> {
         let Some(assembly) = assemble(config, &ProcessSecretProvider)? else {
             return Ok(None);

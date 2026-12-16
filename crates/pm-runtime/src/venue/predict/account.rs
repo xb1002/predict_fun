@@ -362,7 +362,10 @@ impl Account {
                 }
                 continue;
             }
-            if !terminal(r.status) || d.needs_verification(state.session_id) {
+            if !terminal(r.status)
+                || d.needs_verification(state.session_id)
+                || r.holds_remainder(pm_market_data::time::now_ns())
+            {
                 let total = integer(&d.taker_amount)?;
                 let remaining = total
                     .checked_sub(integer(&d.filled_wei)?)
@@ -1238,7 +1241,7 @@ impl Account {
                     rollback[risk] += units(entry.net)?;
                 }
             }
-            if terminal(record.status) {
+            if terminal(record.status) && !record.holds_remainder(now) {
                 continue;
             }
             let remaining = (d.intent.quantity - units(integer(&d.filled_wei)?)?).max(0.);

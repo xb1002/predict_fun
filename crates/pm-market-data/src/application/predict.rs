@@ -9,6 +9,24 @@ use crate::{
 };
 use pm_contracts::BookFreshness;
 
+// 两个方向都按 YES 价格上报。这里只传风险线索，不把公开的待结算量记成自己的成交。
+fn pending_bids(data: &serde_json::Value, yes: bool, best: Option<u16>) -> Vec<u16> {
+    data["settlementsPending"][if yes { "bids" } else { "asks" }]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|level| {
+            let price = level[0].as_f64()?;
+            if !(0.0..=1.0).contains(&price) || level[1].as_f64()? <= 0.0 {
+                return None;
+            }
+            let tick = (price * 1000.).round() as u16;
+            let bid = if yes { tick } else { 1000 - tick };
+            (bid >= best.unwrap_or(0)).then_some(bid)
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct State {
     markets: Vec<PredictMarket>,
@@ -231,6 +249,8 @@ fn change_session(state: &Mutex<State>, feed: &LiveDataFeed, track: &str, sessio
             received_ns: time::now_ns(),
             source_ns: *source_ns,
             valid: false,
+            best_bid_milli: None,
+            pending_bid_milli: vec![],
         });
     }
 }
@@ -315,6 +335,8 @@ fn handle_message(
                         source_ns,
                         received_ns: raw.received_at_ns,
                         valid: false,
+                        best_bid_milli: None,
+                        pending_bid_milli: vec![],
                     });
                 }
                 if !accepted {
@@ -398,7 +420,11 @@ fn handle_message(
                         continue;
                     }
                     s.timestamps.insert(id, ts);
-                    let update = s.books.process(&record.event)?;
+                    let mut update = s.books.process(&record.event)?;
+                    if let Some(f) = &mut update.freshness {
+                        f.pending_bid_milli =
+                            pending_bids(&record.raw_payload["data"], i == 0, f.best_bid_milli);
+                    }
                     batch.push(record);
                     batch.extend(update.quotes);
                     freshness.extend(update.freshness);
@@ -462,6 +488,18 @@ fn capture_conflict(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pending_bids_use_each_outcomes_axis_and_ignore_better_queues() {
+        let data = json!({"settlementsPending":{
+            "bids":[[0.91,4.55],[0.92,1.0028],[0.54,8.0],[0.94,0.0]],
+            "asks":[[0.089,0.445],[0.99,5.0]]
+        }});
+        assert_eq!(pending_bids(&data, true, Some(550)), [910, 920]);
+        assert_eq!(pending_bids(&data, false, Some(900)), [911]);
+        assert!(pending_bids(&data, true, Some(960)).is_empty());
+        assert!(pending_bids(&json!({}), true, None).is_empty());
+    }
 
     const TRACK_A: &str = "predict-public";
     const TRACK_B: &str = "predict-public-track-2";

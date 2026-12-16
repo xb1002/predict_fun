@@ -430,6 +430,59 @@ async fn noop_waits_for_positive_open_lookup_before_retrying() {
 }
 
 #[tokio::test]
+async fn cancelled_before_match_still_reserves_exposure_in_its_own_market() {
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    let mut record = session.assembly.state.records()["c-1"].clone();
+    record.details.as_mut().unwrap().intent.post_only = true;
+    session.assembly.state.append(&record).unwrap();
+    let now = pm_market_data::time::now_ns();
+    let expiry = now + 60_000_000_000;
+    let mut book = pm_contracts::BookFreshness {
+        instrument_id: "yes".into(),
+        received_ns: now,
+        source_ns: now,
+        valid: true,
+        best_bid_milli: Some(962),
+        pending_bid_milli: vec![961],
+    };
+    session.observe_maker_book(&book, expiry).unwrap();
+    assert_eq!(&session.assembly.state.records()["c-1"], &record);
+    book.pending_bid_milli.push(962);
+    session.observe_maker_book(&book, expiry).unwrap();
+    let before = session.account.free_collateral;
+    let _h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
+    let event = WalletEvent::parse(json!({
+        "type":"orderCancelled","orderHash":submitted["orderHash"],"orderId":submitted["orderId"],
+        "timestamp":now/1_000_000,
+        "details":{"marketId":123,"quoteType":"BID","quantity":"1.300","quantityFilled":"0.000"}
+    }))
+    .unwrap();
+    session.apply_execution_event(&event).unwrap().unwrap();
+    assert_eq!(session.account.free_collateral, before);
+    let pending = |s: &Session, id: &str, time| {
+        let mut m = context();
+        m.market_id = id.into();
+        s.account
+            .snapshot(
+                &m,
+                [U256::from(123), U256::from(456)],
+                &s.assembly.state,
+                time,
+            )
+            .unwrap()
+            .pending_yes_qty
+    };
+    assert_eq!(pending(&session, "123", now), 1.3);
+    assert_eq!(pending(&session, "124", now), 0.);
+    assert_eq!(pending(&session, "123", expiry), 0.);
+    session
+        .apply_execution_event(&WalletEvent::parse(submitted).unwrap())
+        .unwrap();
+    assert!(session.account.positions["123"] > U256::ZERO);
+    assert_eq!(pending(&session, "123", now), 0.);
+}
+
+#[tokio::test]
 async fn removed_and_matching_wallet_cancel_release_once_in_either_order_without_reads() {
     for ws_first in [false, true] {
         let (mut session, _dir, submitted, _) = tests::capture_fixture();
