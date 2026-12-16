@@ -53,6 +53,7 @@ pub struct Session {
     account_stream: Option<AccountStream>,
     refresh_deferred: bool,
     recovery_task: Option<tokio::task::JoinHandle<Result<super::recovery::ReadSnapshot>>>,
+    ready_recovery: Option<Result<Result<super::recovery::ReadSnapshot>, tokio::task::JoinError>>,
     recovery_revision: u64,
     revision: u64,
     retry: super::recovery::Backoff,
@@ -135,6 +136,7 @@ mod tests {
                 account_stream: None,
                 refresh_deferred: false,
                 recovery_task: None,
+                ready_recovery: None,
                 recovery_revision: 0,
                 revision: 0,
                 retry: Default::default(),
@@ -388,7 +390,10 @@ mod tests {
             .apply_execution_event(&WalletEvent::parse(submitted).unwrap())
             .unwrap();
         let positions = session.account.positions.clone();
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::timeout(Duration::from_secs(1), session.wait_for_activity())
+            .await
+            .expect("对账完成应主动唤醒主循环");
+        assert!(session.ready_recovery.is_some());
         session.poll().await.unwrap();
         assert_eq!(session.account.positions, positions);
         assert!(session.account.ready);
@@ -2043,6 +2048,7 @@ impl Session {
             account_stream: None,
             refresh_deferred: false,
             recovery_task: None,
+            ready_recovery: None,
             recovery_revision: 0,
             revision: 0,
             retry: Default::default(),
@@ -2161,7 +2167,7 @@ impl Session {
 
     // 仅唤醒；保持 poll 先处理钱包消息、再处理请求结果的顺序。
     pub(crate) async fn wait_for_activity(&mut self) {
-        if self.ready_request.is_some() {
+        if self.ready_request.is_some() || self.ready_recovery.is_some() {
             return;
         }
         tokio::select! {
@@ -2173,6 +2179,10 @@ impl Session {
             } => {},
             result = self.requests.join_next(), if !self.requests.is_empty() => {
                 self.ready_request = result;
+            }
+            result = async { self.recovery_task.as_mut().unwrap().await }, if self.recovery_task.is_some() => {
+                self.ready_recovery = Some(result);
+                self.recovery_task = None;
             }
         }
     }
@@ -2205,18 +2215,15 @@ impl Session {
             } else {
                 Duration::from_secs(2)
             };
-        if self
-            .recovery_task
-            .as_ref()
-            .is_some_and(|task| task.is_finished())
-        {
-            let result = self
-                .recovery_task
-                .take()
-                .expect("finished recovery")
-                .await?;
+        let recovery = self.ready_recovery.take().or_else(|| {
+            self.recovery_task
+                .as_mut()
+                .and_then(futures_util::FutureExt::now_or_never)
+        });
+        if let Some(result) = recovery {
+            self.recovery_task = None;
             updates.extend(self.apply_stream_messages()?);
-            match result {
+            match result? {
                 Ok(data) if self.recovery_revision == self.revision => {
                     let recovered = self.account.apply_refresh(
                         data,

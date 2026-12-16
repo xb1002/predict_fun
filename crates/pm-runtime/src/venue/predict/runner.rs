@@ -25,6 +25,7 @@ enum Input {
 struct Market {
     snapshots: SnapshotAssembler,
     strategy: pm_strategies::SelectedStrategy,
+    order_changed: bool,
     decisions: u64,
     candidates: u64,
     initial_recorded: bool,
@@ -248,7 +249,11 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 if !updates.is_empty() || session.account.updated_at_ns != account_time {
                     for update in &updates {
                         if let Some(child) = markets.get_mut(&update.market_id) {
-                            child.strategy.on_order_update(update)?;
+                            if let pm_strategies::SelectedStrategy::Maker(maker) = &mut child.strategy {
+                                child.order_changed |= maker.apply_order_update(update)?;
+                            } else {
+                                child.strategy.on_order_update(update)?;
+                            }
                         }
                     }
                     recheck_quotes(session, &mut markets, settings.order_submission_enabled)?;
@@ -329,18 +334,25 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                         // 恢复时尚无本轮有效盘口，旧报价不能一直等到首个行情触发。
                         session.sync_quotes(&mut strategy, true)?;
                     }
-                    markets.insert(m.market_id.clone(),Market{snapshots,strategy,decisions:0,candidates:0,initial_recorded:false});
+                    markets.insert(m.market_id.clone(),Market{snapshots,strategy,order_changed:false,decisions:0,candidates:0,initial_recorded:false});
                 }
             }
             let refresh=last_model_tick.elapsed()>=Duration::from_millis(100);if refresh{last_model_tick=Instant::now();}
             for (id,child) in &mut markets {
                 if execution.as_ref().is_some_and(|s| !s.market_ready(id)) {continue;}
+                let now=pm_market_data::time::now_ns();
                 child.snapshots.advance(now)?;child.snapshots.drain_model_events();
                 if let Some(r)=&recorder {public_recording.quote(r,&config,&run_id,&child.snapshots,now)?;}
-                if !child.snapshots.take_trigger(){continue;}
+                let market_trigger = child.snapshots.take_trigger();
+                let order_trigger = std::mem::take(&mut child.order_changed);
+                if !market_trigger && !order_trigger {continue;}
+                if order_trigger {metrics.increment("maker_order_trigger");}
+                let (received_ns, received_mono_ns) = if market_trigger {
+                    (child.snapshots.last_trigger_received_ns(), child.snapshots.last_trigger_received_mono_ns())
+                } else { (None, None) };
                 metrics.increment("decision_attempts");
                 let decision_started=metrics.start();
-                let Some(snapshot)=child.snapshots.snapshot(now)? else {
+                let Some(snapshot)=child.snapshots.snapshot_for_decision(now, order_trigger)? else {
                     if let Some(session) = &mut execution {
                         session.sync_quotes(&mut child.strategy, true)?;
                     }
@@ -387,7 +399,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     super::auxiliary::record_decision(r,&run_id,decisions,now,context.clone(),intents.clone(),reason,settings.order_submission_enabled,settings.revision,child.snapshots.notification_bbo())?;
                 }
                 metrics.finish("decision_total",decision_started);
-                if let Some(age)=child.snapshots.last_trigger_received_ns().and_then(|received|pm_nautilus::metrics::timestamp_age(pm_market_data::time::now_ns(),received)){metrics.observe("trigger_to_decision",age);}
+                if let Some(age)=received_ns.and_then(|received|pm_nautilus::metrics::timestamp_age(pm_market_data::time::now_ns(),received)){metrics.observe("trigger_to_decision",age);}
                 if !intents.is_empty() && (!settings.order_submission_enabled || execution.as_ref().is_none_or(|s|s.dry_run() || !s.ready(now))) {
                     if let Some(r)=&recorder {r.record_critical(serde_json::json!({"schema_version":1,"kind":"signal_gate","run_id":run_id,"market_id":id,"decision_id":format!("{run_id}:{decisions}"),"timestamp_ns":now,"intent_count":intents.len(),"reason":if !settings.order_submission_enabled {"submission_disabled"} else {"execution_not_ready"}}))?;}
                 }
@@ -395,9 +407,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     session.sync_quotes(&mut child.strategy, !settings.order_submission_enabled)?;
                     if settings.order_submission_enabled && !session.dry_run() {
                         for intent in &intents {
-                            match super::rest::with_input(child.snapshots.last_trigger_received_mono_ns(),async {session.start_submit(intent,&child.snapshots.instruments.context)}).await {
+                            match super::rest::with_input(received_mono_ns,async {session.start_submit(intent,&child.snapshots.instruments.context)}).await {
                                 Ok((client_id,update))=>{
-                                    let mut row=serde_json::json!({"schema_version":1,"kind":"order_ticket","run_id":run_id,"decision_id":format!("{run_id}:{decisions}"),"market_id":id,"timestamp_ns":pm_market_data::time::now_ns(),"trigger_received_ns":child.snapshots.last_trigger_received_ns(),"input_received_ns":child.snapshots.last_trigger_received_ns(),"submission_enabled":settings.order_submission_enabled,"parameter_revision":settings.revision,"client_order_id":client_id,"intent":intent,"execution_semantics_version":2,"stage":"local_ticket","queued":update.is_none(),"dispatched":false});
+                                    let mut row=serde_json::json!({"schema_version":1,"kind":"order_ticket","run_id":run_id,"decision_id":format!("{run_id}:{decisions}"),"market_id":id,"timestamp_ns":pm_market_data::time::now_ns(),"trigger_received_ns":received_ns,"input_received_ns":received_ns,"submission_enabled":settings.order_submission_enabled,"parameter_revision":settings.revision,"client_order_id":client_id,"intent":intent,"execution_semantics_version":2,"stage":"local_ticket","queued":update.is_none(),"dispatched":false});
                                     if let Some(denied)=&update {row["kind"]=serde_json::json!("order_dispatch");row["reason"]=serde_json::json!(denied.reason);}
                                     else if recorder.is_some() {dispatch_contexts.insert(client_id.clone(),row.clone());}
                                     if let Some(r)=&recorder {r.record_critical(row)?;}

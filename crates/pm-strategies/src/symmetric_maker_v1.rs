@@ -350,19 +350,20 @@ impl Strategy for SymmetricMakerV1Strategy {
         Ok(intents)
     }
 }
-impl ManagedStrategy for SymmetricMakerV1Strategy {
-    type State = SymmetricMakerV1State;
-    fn on_order_update(&mut self, update: &OrderUpdate) -> Result<()> {
+impl SymmetricMakerV1Strategy {
+    /// 只有成交量变化或正常终态释放槽位才触发重新报价。拒单由执行层处理。
+    pub fn apply_order_update(&mut self, update: &OrderUpdate) -> Result<bool> {
         let Some(orders) = self.state.maker_markets.get_mut(&update.market_id) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(slot) = orders.iter_mut().find(|o| {
             o.as_ref()
                 .is_some_and(|o| o.client_order_id == update.client_order_id)
         }) else {
-            return Ok(());
+            return Ok(false);
         };
         let order = slot.as_mut().unwrap();
+        let fill_changed = (order.filled - update.filled_quantity).abs() > 1e-10;
         if let Some(correction) = &update.fill_correction {
             update.validate()?;
             if update.filled_quantity > order.quantity + 1e-10 {
@@ -370,13 +371,13 @@ impl ManagedStrategy for SymmetricMakerV1Strategy {
             }
             if (order.filled - correction.expected_filled_quantity).abs() <= 1e-10 {
                 order.filled = update.filled_quantity;
-            } else if (order.filled - update.filled_quantity).abs() > 1e-10 {
+            } else if fill_changed {
                 return Err(StrategyError::ConflictingOrder);
             }
-            return Ok(());
+            return Ok(fill_changed);
         }
         if update.filled_quantity + 1e-10 < order.filled {
-            return Ok(());
+            return Ok(false);
         }
         order.filled = update.filled_quantity;
         match update.status {
@@ -384,9 +385,22 @@ impl ManagedStrategy for SymmetricMakerV1Strategy {
             OrderEventStatus::Accepted | OrderEventStatus::PartiallyFilled => {
                 order.acknowledged = true
             }
-            _ => *slot = None,
+            OrderEventStatus::Rejected | OrderEventStatus::Denied => {
+                *slot = None;
+                return Ok(false);
+            }
+            _ => {
+                *slot = None;
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(fill_changed)
+    }
+}
+impl ManagedStrategy for SymmetricMakerV1Strategy {
+    type State = SymmetricMakerV1State;
+    fn on_order_update(&mut self, update: &OrderUpdate) -> Result<()> {
+        self.apply_order_update(update).map(|_| ())
     }
     fn snapshot_state(&self) -> Self::State {
         self.state.clone()

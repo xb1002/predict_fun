@@ -275,6 +275,13 @@ impl SnapshotAssembler {
         self.advance(now)
     }
     pub fn snapshot(&mut self, now: i64) -> Result<Option<MarketSnapshot>> {
+        self.snapshot_for_decision(now, false)
+    }
+    pub fn snapshot_for_decision(
+        &mut self,
+        now: i64,
+        execution_trigger: bool,
+    ) -> Result<Option<MarketSnapshot>> {
         self.last_unavailable_reason = None;
         self.advance(now)?;
         let c = &self.instruments.context;
@@ -302,7 +309,12 @@ impl SnapshotAssembler {
             self.last_unavailable_reason = Some("spot_missing");
             return Ok(None);
         };
-        let timestamp = books.timestamp.max(latest.received);
+        // 执行事件按本次决策时刻计算剩余期限和数据年龄，保留原始行情时间。
+        let timestamp = if execution_trigger {
+            now
+        } else {
+            books.timestamp.max(latest.received)
+        };
         if let Some(reason) = self.market_data_unavailable_reason(now) {
             self.last_unavailable_reason = Some(reason);
             return Ok(None);

@@ -13,6 +13,36 @@ fn two_sided_config() -> SymmetricMakerV1Config {
 }
 
 #[test]
+fn only_new_fills_and_normal_terminals_trigger_repricing() {
+    use OrderEventStatus::*;
+    let mut maker = SymmetricMakerV1Strategy::new(Default::default()).unwrap();
+    let ctx = common::context(0.60, 0.60);
+    let quote = maker.decide(&ctx).unwrap().remove(0);
+    for status in [Canceled, Expired, Filled, Rejected, Denied] {
+        maker.register_order("yes", &quote).unwrap();
+        let mut update = common::update(Accepted, "yes", 100);
+        assert!(!maker.apply_order_update(&update).unwrap());
+        if !matches!(status, Rejected | Denied) {
+            update.status = PartiallyFilled;
+            update.filled_quantity = 2.;
+            assert!(maker.apply_order_update(&update).unwrap());
+            assert!(!maker.apply_order_update(&update).unwrap());
+            assert!(maker.decide(&ctx).unwrap().is_empty());
+            if status == Filled {
+                update.filled_quantity = quote.quantity;
+            }
+        }
+        update.status = status;
+        assert_eq!(
+            maker.apply_order_update(&update).unwrap(),
+            !matches!(status, Rejected | Denied)
+        );
+        assert!(!maker.apply_order_update(&update).unwrap());
+        assert_eq!(maker.decide(&ctx).unwrap(), [quote.clone()]);
+    }
+}
+
+#[test]
 fn midpoint_band_uses_final_price_and_retires_quotes_outside_ten_cents() {
     let mut maker = SymmetricMakerV1Strategy::new(Default::default()).unwrap();
     assert!(maker.decide(&common::context(0.5, 0.5)).unwrap().is_empty());
