@@ -62,9 +62,23 @@ fn limited(wait: Duration) -> anyhow::Error {
 struct Window {
     remaining: u64,
     reset: Option<Instant>,
+    capacity: Option<u64>,
 }
 
 impl Window {
+    // 只用当前分钟按时间折算的富余量，额度未知或已过期时等 WS。
+    fn spare_read(&self, now: Instant) -> bool {
+        let (Some(reset), Some(capacity)) = (self.reset, self.capacity) else {
+            return false;
+        };
+        let left = reset.saturating_duration_since(now);
+        !left.is_zero()
+            && left <= Duration::from_secs(60)
+            && capacity > CANCEL_RESERVE
+            && self.remaining.saturating_sub(CANCEL_RESERVE + 1) as u128 * 60_000
+                >= (capacity - CANCEL_RESERVE) as u128 * left.as_millis().max(1)
+    }
+
     fn wait(&self, now: Instant, reserve: u64) -> Option<Duration> {
         self.reset
             .filter(|&until| until > now && self.remaining <= reserve)
@@ -154,15 +168,17 @@ impl Windows {
             let (Some(left), Some(reset)) = (number(fields, "r"), number(fields, "t")) else {
                 continue;
             };
-            let width = entries(headers, "ratelimit-policy")
+            let policy = entries(headers, "ratelimit-policy")
                 .find(|(key, _)| *key == name)
-                .and_then(|(_, fields)| number(fields, "w"));
+                .map(|(_, fields)| fields);
+            let width = policy.and_then(|fields| number(fields, "w"));
             let bucket = match (name, width) {
                 ("rps", _) | (_, Some(1)) if route.write() => &mut self.writes,
                 ("rpm", _) | (_, Some(60)) => &mut *minute,
                 _ => continue,
             };
             bucket.update(now, left, reset, rejected);
+            bucket.capacity = policy.and_then(|fields| number(fields, "q"));
             parsed = true;
             exhausted |= left == 0;
         }
@@ -182,6 +198,7 @@ impl Windows {
                 bucket.update(now, 0, reset.unwrap_or(1), true);
             } else if let (Some(left), Some(reset)) = (value("ratelimit-remaining"), reset) {
                 bucket.update(now, left, reset, false);
+                bucket.capacity = limit;
             }
         }
         if rejected {
@@ -221,6 +238,10 @@ fn number(fields: &str, name: &str) -> Option<u64> {
 pub(super) struct Limits(Arc<Mutex<Windows>>);
 
 impl Limits {
+    pub(super) fn spare_trading_read(&self) -> bool {
+        self.0.lock().unwrap().trading.spare_read(Instant::now())
+    }
+
     pub(super) fn allows(&self, route: Route) -> bool {
         self.0.lock().unwrap().wait(route, Instant::now()).is_none()
     }
@@ -249,6 +270,23 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("ratelimit", value.parse().unwrap());
         h
+    }
+
+    #[test]
+    fn optional_reads_only_use_surplus_in_a_known_minute() {
+        let now = Instant::now();
+        let mut windows = Windows::default();
+        let mut h = headers(r#""rpm";r=261;t=30"#);
+        windows.observe(Cancel, &h, false, now).unwrap();
+        assert!(!windows.trading.spare_read(now));
+        h.insert("ratelimit-policy", r#""rpm";q=500;w=60"#.parse().unwrap());
+        windows.observe(Cancel, &h, false, now).unwrap();
+        assert!(windows.trading.spare_read(now));
+        windows.take(TradingRead, now).unwrap();
+        assert!(!windows.trading.spare_read(now));
+        assert!(windows.wait(Submit, now).is_none());
+        assert!(windows.trading.spare_read(now + Duration::from_secs(1)));
+        assert!(!windows.trading.spare_read(now + Duration::from_secs(30)));
     }
 
     #[test]

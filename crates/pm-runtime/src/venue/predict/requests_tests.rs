@@ -504,7 +504,7 @@ async fn maker_receipt_allows_cancel_before_ack_but_keeps_reservation_until_conf
     assert_eq!(session.account.free_collateral, reserved);
     assert!(matches!(
         session.cancel_backoff.get(&id),
-        Some(CancelGate::Verifying(_))
+        Some(CancelGate::Verifying { .. })
     ));
     assert!(session.last_refresh.elapsed() < Duration::from_secs(60));
 
@@ -621,7 +621,10 @@ async fn maker_wallet_ack_can_cancel_and_finish_before_post_returns() {
         session.sync_quotes(&mut strategy, false).unwrap();
     }
     until(&mut session, |s| {
-        matches!(s.cancel_backoff.get(&id), Some(CancelGate::Verifying(_)))
+        matches!(
+            s.cancel_backoff.get(&id),
+            Some(CancelGate::Verifying { .. })
+        )
     })
     .await;
     let updates = deliver(&mut session, maker_control(&server, "orderCancelled"));

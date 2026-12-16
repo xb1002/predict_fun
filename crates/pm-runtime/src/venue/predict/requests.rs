@@ -14,8 +14,8 @@ const INVALID_ORDER: &str = "preparation_expired_or_invalid";
 
 pub(super) enum CancelGate {
     InFlight(Option<Box<WalletEvent>>),
-    Verifying(Instant),
-    Checking,
+    Verifying { at: Instant, allow_early: bool },
+    Checking { fallback: Option<Instant> },
     Reconcile(Instant),
     RetryAt(Instant),
 }
@@ -653,8 +653,8 @@ impl Session {
             self.cancel_backoff.get(id),
             Some(
                 CancelGate::InFlight(_)
-                    | CancelGate::Verifying(_)
-                    | CancelGate::Checking
+                    | CancelGate::Verifying { .. }
+                    | CancelGate::Checking { .. }
                     | CancelGate::Reconcile(_)
             )
         ) {
@@ -663,8 +663,13 @@ impl Session {
         if details.order_id.is_none() {
             // POST 和 WS 都可能先给出订单号。等待期间只记一次撤单意图。
             if self.closing && record.order_hash.is_some() {
-                self.cancel_backoff
-                    .insert(id.into(), CancelGate::Verifying(Instant::now()));
+                self.cancel_backoff.insert(
+                    id.into(),
+                    CancelGate::Verifying {
+                        at: Instant::now(),
+                        allow_early: false,
+                    },
+                );
             }
             return self.mark_cancel_pending(id);
         }
@@ -723,7 +728,7 @@ impl Session {
         Ok(())
     }
 
-    fn can_verify_cancel(&self, d: &OrderDetails) -> bool {
+    pub(super) fn can_verify_cancel(&self, d: &OrderDetails) -> bool {
         let session = self.assembly.state.session_id;
         d.pending_cancel
             && d.intent.order_kind == OrderKind::Limit
@@ -782,7 +787,7 @@ impl Session {
         if clean
             && matches!(
                 self.cancel_backoff.get(id),
-                Some(CancelGate::Verifying(_) | CancelGate::Checking)
+                Some(CancelGate::Verifying { .. } | CancelGate::Checking { .. })
             )
         {
             if quantity.is_some()
@@ -800,7 +805,7 @@ impl Session {
             {
                 return Ok(true);
             }
-            if let Some(CancelGate::Verifying(at)) = self.cancel_backoff.get_mut(id) {
+            if let Some(CancelGate::Verifying { at, .. }) = self.cancel_backoff.get_mut(id) {
                 *at = Instant::now();
             }
         } else {
@@ -810,7 +815,7 @@ impl Session {
     }
 
     pub(super) fn escalate_cancel(&mut self, id: &str) {
-        if let Some(gate @ (CancelGate::Verifying(_) | CancelGate::Checking)) =
+        if let Some(gate @ (CancelGate::Verifying { .. } | CancelGate::Checking { .. })) =
             self.cancel_backoff.get_mut(id)
         {
             *gate = CancelGate::Reconcile(Instant::now());
@@ -819,8 +824,16 @@ impl Session {
     }
 
     // WS 未到或字段不全时，只补查原订单。整轮账户核对仍由 poll 的周期和异常门禁控制。
-    pub(super) fn check_due_cancels(&mut self) {
+    pub(super) fn check_due_cancels(&mut self, early: Option<&str>) {
         if self.cancel_backoff.is_empty() || !self.retry.due() {
+            return;
+        }
+        if early.is_some()
+            && (self.closing
+                || self.reauth_attempted
+                || self.recovery_task.is_some()
+                || !self.rest.limits.spare_trading_read())
+        {
             return;
         }
         let now = Instant::now();
@@ -830,22 +843,31 @@ impl Session {
             if self.requests.len() >= MAX_REQUESTS {
                 break;
             }
-            if !matches!(gate, CancelGate::Verifying(at) if *at <= now) {
+            let CancelGate::Verifying { at, allow_early } = *gate else {
                 continue;
-            }
-            if !self.rest.limits.allows(Route::TradingRead) {
-                break;
+            };
+            if let Some(target) = early {
+                if !allow_early || target != id || at <= now {
+                    continue;
+                }
+            } else if at > now {
+                continue;
             }
             let Some(record) = state.records().get(id).filter(|r| !terminal(r.status)) else {
                 continue;
             };
+            if !self.rest.limits.allows(Route::TradingRead) {
+                break;
+            }
             let Some(hash) = record.order_hash.clone() else {
                 continue;
             };
             let updated_at = record.updated_at_ns;
             let rest = self.rest.clone();
             let id = id.clone();
-            *gate = CancelGate::Checking;
+            *gate = CancelGate::Checking {
+                fallback: early.map(|_| at),
+            };
             self.requests.spawn(async move {
                 Response::CancelChecked {
                     id,
@@ -864,9 +886,10 @@ impl Session {
         updated_at: i64,
         result: Result<Lookup>,
     ) -> Result<Option<OrderUpdate>> {
-        if !matches!(self.cancel_backoff.get(id), Some(CancelGate::Checking)) {
+        let Some(CancelGate::Checking { fallback }) = self.cancel_backoff.get(id) else {
             return Ok(None);
-        }
+        };
+        let fallback = *fallback;
         let state = &self.assembly.state;
         let Some(record) = state.records().get(id).filter(|r| !terminal(r.status)) else {
             self.cancel_backoff.remove(id);
@@ -882,8 +905,29 @@ impl Session {
             && (missing_id || self.can_verify_cancel(d));
         if current && result.as_ref().is_err_and(|e| e.is::<RateLimited>()) {
             // 共享限频窗口恢复后仍只查原单，期间允许迟到的 WS 直接确认。
-            self.cancel_backoff
-                .insert(id.into(), CancelGate::Verifying(Instant::now()));
+            self.cancel_backoff.insert(
+                id.into(),
+                CancelGate::Verifying {
+                    at: fallback.unwrap_or_else(Instant::now),
+                    allow_early: false,
+                },
+            );
+            return Ok(None);
+        }
+        if current
+            && let Some(at) = fallback
+            && (matches!(result, Ok(Lookup::Absent))
+                || matches!(&result, Ok(Lookup::Found(r)) if r.status == "OPEN"
+                    && d.order_id.as_ref() == Some(&r.id) && integer(&r.amount_filled)? == U256::ZERO))
+        {
+            // 索引还没更新时保留原有 WS 等待和超时补查，不升级为整户对账。
+            self.cancel_backoff.insert(
+                id.into(),
+                CancelGate::Verifying {
+                    at,
+                    allow_early: false,
+                },
+            );
             return Ok(None);
         }
         if current
@@ -893,7 +937,7 @@ impl Session {
                     && (missing_id || d.order_id.as_ref() == Some(&remote.id))
                     && !d.needs_verification(session)
                     && integer(&remote.amount_filled)? == integer(&d.filled_wei)?))
-            && let Some((next, update)) = apply_remote(
+            && let Some((next, mut update)) = apply_remote(
                 record,
                 remote,
                 self.wallet.trading_account(),
@@ -909,6 +953,9 @@ impl Session {
                 self.account.freeze();
                 self.last_refresh = Instant::now() - Duration::from_secs(61);
                 return Ok(None);
+            }
+            if fallback.is_some() {
+                update.reason = "removed_confirmed_by_early_lookup".into();
             }
             self.commit_order_control(&next)?;
             return Ok(Some(update));
@@ -1064,7 +1111,10 @@ impl Session {
                     let gate = if matches!(result, Ok(Removal::Removed | Removal::Noop)) {
                         // 重发会推进 revision，导致较慢的账户核对永远过期。
                         // 等待 WS 佐证，超时再按订单哈希补查。
-                        CancelGate::Verifying(at)
+                        CancelGate::Verifying {
+                            at,
+                            allow_early: matches!(result, Ok(Removal::Removed)),
+                        }
                     } else {
                         CancelGate::RetryAt(at)
                     };
@@ -1077,10 +1127,12 @@ impl Session {
                         self.cancel_backoff.remove(&id);
                     } else if let Some(CancelGate::InFlight(Some(event))) = previous {
                         updates.extend(self.apply_execution_event(&event)?);
-                    } else if matches!(self.cancel_backoff.get(&id), Some(CancelGate::Verifying(_)))
-                        && !record
-                            .and_then(|r| r.details.as_ref())
-                            .is_some_and(|d| self.can_verify_cancel(d))
+                    } else if matches!(
+                        self.cancel_backoff.get(&id),
+                        Some(CancelGate::Verifying { .. })
+                    ) && !record
+                        .and_then(|r| r.details.as_ref())
+                        .is_some_and(|d| self.can_verify_cancel(d))
                     {
                         self.escalate_cancel(&id);
                     }

@@ -483,6 +483,89 @@ async fn cancelled_before_match_still_reserves_exposure_in_its_own_market() {
 }
 
 #[tokio::test]
+async fn maker_early_lookup_requires_fresh_depth_and_surplus_and_never_repeats() {
+    for outcome in ["CANCELLED", "OPEN", "absent", "pending", "ws-first"] {
+        let (mut session, _dir, submitted, _) = tests::capture_fixture();
+        let mut record = session.assembly.state.records()["c-1"].clone();
+        record.details.as_mut().unwrap().intent.post_only = true;
+        session.assembly.state.append(&record).unwrap();
+        let h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
+        let requests::CancelGate::Verifying { at, .. } =
+            session.cancel_backoff.get_mut("c-1").unwrap()
+        else {
+            panic!()
+        };
+        *at = Instant::now() + Duration::from_secs(10);
+        if outcome == "OPEN" {
+            h.remote.lock().unwrap().closed.values_mut().next().unwrap()["status"] = "OPEN".into();
+        }
+        h.remote.lock().unwrap().absent = outcome == "absent";
+        let before = session.account.free_collateral;
+        let now = pm_market_data::time::now_ns();
+        let expiry = now + 60_000_000_000;
+        let mut book = pm_contracts::BookFreshness {
+            instrument_id: "yes".into(),
+            received_ns: now,
+            source_ns: now,
+            valid: true,
+            best_bid_milli: Some(970),
+            pending_bid_milli: vec![],
+        };
+        session.observe_maker_book(&book, expiry).unwrap();
+        assert!(session.requests.is_empty());
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("ratelimit", r#""rpm";r=380;t=30"#.parse().unwrap());
+        headers.insert("ratelimit-policy", r#""rpm";q=500;w=60"#.parse().unwrap());
+        session
+            .rest
+            .limits
+            .observe(Route::Cancel, &headers, false)
+            .unwrap();
+        book.source_ns = session.assembly.state.records()["c-1"].updated_at_ns;
+        session.observe_maker_book(&book, expiry).unwrap();
+        book.source_ns = now;
+        book.best_bid_milli = Some(962);
+        session.observe_maker_book(&book, expiry).unwrap();
+        assert!(session.requests.is_empty());
+        book.best_bid_milli = Some(970);
+        if outcome == "pending" {
+            book.pending_bid_milli.push(962);
+        }
+        session.observe_maker_book(&book, expiry).unwrap();
+        assert_eq!(session.account.free_collateral, before);
+        if outcome == "pending" {
+            assert!(session.requests.is_empty());
+            continue;
+        }
+        assert_eq!(session.requests.len(), 1);
+        let event = WalletEvent::parse(json!({
+            "type":"orderCancelled","orderHash":submitted["orderHash"],"orderId":submitted["orderId"],
+            "timestamp":now/1_000_000,
+            "details":{"marketId":123,"quoteType":"BID","quantity":"1.300","quantityFilled":"0.000"}
+        })).unwrap();
+        if outcome == "ws-first" {
+            session.apply_execution_event(&event).unwrap().unwrap();
+        }
+        session.wait_for_activity().await;
+        let updates = session.poll().await.unwrap();
+        if outcome == "CANCELLED" {
+            assert_eq!(updates[0].reason, "removed_confirmed_by_early_lookup");
+            assert!(session.apply_execution_event(&event).unwrap().is_none());
+        } else {
+            assert!(updates.is_empty());
+            if outcome != "ws-first" {
+                assert_eq!(session.account.free_collateral, before);
+                session.observe_maker_book(&book, expiry).unwrap();
+                assert!(session.requests.is_empty() && session.recovery_task.is_none());
+                session.apply_execution_event(&event).unwrap().unwrap();
+            }
+        }
+        assert_eq!(session.account.free_collateral, 5.);
+        assert_eq!(h.remote.lock().unwrap().lookups, 1);
+    }
+}
+
+#[tokio::test]
 async fn removed_and_matching_wallet_cancel_release_once_in_either_order_without_reads() {
     for ws_first in [false, true] {
         let (mut session, _dir, submitted, _) = tests::capture_fixture();

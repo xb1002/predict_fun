@@ -2052,6 +2052,7 @@ impl Session {
         // 成交锁定量不计入撤单回报的 quantityFilled。只在同方向、同价的盘口
         // 已显示待结算，或我方挂单在撤单前消失时，保留未解释的余量。
         let mut holds = Vec::new();
+        let mut early = None;
         for r in self.assembly.state.active_records() {
             let Some(d) = &r.details else { continue };
             if terminal(r.status)
@@ -2067,12 +2068,13 @@ impl Session {
                 continue;
             };
             let tick = (price * 1000.).round() as u16;
+            let pending = book.pending_bid_milli.contains(&tick);
             let vanished = !d.pending_cancel
                 && d.execution_evidence
                     .accepted_at_ns
                     .is_some_and(|at| at <= book.source_ns)
                 && book.best_bid_milli.is_some_and(|bid| bid < tick);
-            if vanished || book.pending_bid_milli.contains(&tick) {
+            if vanished || pending {
                 let mut next = r.clone();
                 next.details
                     .as_mut()
@@ -2081,12 +2083,33 @@ impl Session {
                     .match_hold_until_ns = Some(expiry_ns);
                 next.updated_at_ns = pm_market_data::time::now_ns();
                 holds.push(next);
+            } else if d.pending_cancel
+                && book.valid
+                && book.source_ns > r.updated_at_ns
+                && book.best_bid_milli.is_some_and(|bid| bid > tick)
+                && d.filled_wei == "0"
+                && self.can_verify_cancel(d)
+                && (0..=100_000_000)
+                    .contains(&pm_market_data::time::now_ns().saturating_sub(book.source_ns))
+                && matches!(
+                    self.cancel_backoff.get(&r.client_order_id),
+                    Some(requests::CancelGate::Verifying {
+                        allow_early: true,
+                        ..
+                    })
+                )
+            {
+                // 盘口只触发查询，不释放订单。
+                early = Some(r.client_order_id.clone());
             }
         }
         for next in holds {
             self.assembly.state.append(&next)?;
             self.revision = self.revision.wrapping_add(1);
             tracing::info!(target: "predict_execution", market = %next.details.as_ref().unwrap().intent.market_id, "maker settlement exposure retained");
+        }
+        if let Some(id) = early {
+            self.check_due_cancels(Some(&id));
         }
         Ok(())
     }
@@ -2236,7 +2259,8 @@ impl Session {
             if terminal(record.status) {
                 return false;
             }
-            if let requests::CancelGate::Verifying(at) | requests::CancelGate::Reconcile(at) = gate
+            if let requests::CancelGate::Verifying { at, .. }
+            | requests::CancelGate::Reconcile(at) = gate
             {
                 let open = record
                     .order_hash
@@ -2343,8 +2367,8 @@ impl Session {
                     self.cancel_backoff.get(&r.client_order_id),
                     Some(
                         requests::CancelGate::InFlight(_)
-                            | requests::CancelGate::Verifying(_)
-                            | requests::CancelGate::Checking
+                            | requests::CancelGate::Verifying { .. }
+                            | requests::CancelGate::Checking { .. }
                     )
                 )
             });
@@ -2391,7 +2415,7 @@ impl Session {
             }
         }
         if !refresh_due && self.recovery_task.is_none() && !self.reauth_attempted {
-            self.check_due_cancels();
+            self.check_due_cancels(None);
         }
         if refresh_due
             && self.recovery_task.is_none()
@@ -3350,7 +3374,7 @@ impl Session {
             self.start_cancel(id)?;
         }
         // 缺号时先按哈希查原单，未知或矛盾结果再由 poll 升级为账户对账。
-        self.check_due_cancels();
+        self.check_due_cancels(None);
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut updates = Vec::new();
         while Instant::now() < deadline {
@@ -3358,8 +3382,8 @@ impl Session {
                 || self.cancel_backoff.values().any(|gate| {
                     matches!(
                         gate,
-                        requests::CancelGate::Verifying(_)
-                            | requests::CancelGate::Checking
+                        requests::CancelGate::Verifying { .. }
+                            | requests::CancelGate::Checking { .. }
                             | requests::CancelGate::Reconcile(_)
                     )
                 })
