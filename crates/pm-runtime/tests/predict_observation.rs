@@ -62,6 +62,25 @@ fn live_paused_keeps_fair_context_but_emits_no_new_candidates() {
     assert_eq!(live, observed);
 }
 
+#[test]
+fn pausing_live_maker_retires_both_sides_without_releasing_orders() {
+    let mut strategy =
+        pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V1, None).unwrap();
+    let context = common::context(0.5, 0.5);
+    let (orders, _) = observation::decide_for_mode(&mut strategy, &context, true, true).unwrap();
+    assert_eq!(orders.len(), 2);
+    for (id, order) in ["yes", "no"].into_iter().zip(orders) {
+        strategy.register_order(id, &order).unwrap();
+        let mut ack = common::update(pm_contracts::OrderEventStatus::Accepted, id, 100);
+        ack.instrument_id = order.instrument_id;
+        strategy.on_order_update(&ack).unwrap();
+    }
+    let (paused, _) = observation::decide_for_mode(&mut strategy, &context, true, false).unwrap();
+    assert!(paused.is_empty());
+    assert_eq!(strategy.cancel_orders(), ["yes", "no"]);
+    assert!(strategy.decide(&context).unwrap().is_empty());
+}
+
 fn config() -> RuntimeConfig {
     serde_json::from_value(serde_json::json!({"venue":"predict","dataConfig":"unused","rvArtifact":"unused","pricingArtifact":"unused","modelKind":"har_fhs"})).unwrap()
 }

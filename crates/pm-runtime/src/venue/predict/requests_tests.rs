@@ -162,6 +162,60 @@ async fn until(session: &mut Session, condition: impl Fn(&Session) -> bool) -> V
 }
 
 #[tokio::test]
+async fn retired_maker_preparation_never_reaches_the_exchange() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let (mut order, context) = intent(&session, "456", 2.6);
+    order.post_only = true;
+    let mut strategy =
+        pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V1, None).unwrap();
+    let (id, immediate) = session.start_submit(&order, &context).unwrap();
+    assert!(immediate.is_none());
+    strategy.register_order(&id, &order).unwrap();
+    session.sync_quotes(&mut strategy, "456", true).unwrap();
+    let updates = until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].status, OrderEventStatus::Denied);
+    assert_eq!(updates[0].reason, "quote_retired_before_dispatch");
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn retired_maker_cancels_on_ack_without_another_quote() {
+    use pm_contracts::ManagedStrategy;
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let (mut order, context) = intent(&session, "456", 2.6);
+    order.post_only = true;
+    let mut strategy =
+        pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V1, None).unwrap();
+    let (id, _) = session.start_submit(&order, &context).unwrap();
+    strategy.register_order(&id, &order).unwrap();
+    for update in until(&mut session, |s| s.requests.is_empty()).await {
+        strategy.on_order_update(&update).unwrap();
+    }
+    session.sync_quotes(&mut strategy, "456", true).unwrap();
+    assert!(strategy.cancel_orders().is_empty());
+    let record = &session.assembly.state.records()[&id];
+    let event = json!({"type":"orderAccepted","orderHash":record.order_hash,
+        "orderId":record.details.as_ref().unwrap().order_id,"timestamp":pm_market_data::time::now_ns()/1_000_000});
+    for update in deliver(&mut session, event) {
+        strategy.on_order_update(&update).unwrap();
+        session.sync_quotes(&mut strategy, "456", false).unwrap();
+    }
+    session.sync_quotes(&mut strategy, "456", true).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+    assert!(
+        session.assembly.state.records()[&id]
+            .details
+            .as_ref()
+            .unwrap()
+            .pending_cancel
+    );
+}
+
+#[tokio::test]
 async fn actual_start_submit_waits_for_business_ack_and_merges_fill_before_http() {
     let (mut session, _dir, mut submitted, _) = super::super::tests::capture_fixture();
     let server = server(&mut session).await;

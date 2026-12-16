@@ -99,7 +99,7 @@ pub fn decide(
     Ok((result?, reason))
 }
 
-/// live 暂停仍维护账户与已有单；普通新单候选只在许可开启后产生。
+/// 暂停时停止新单并撤回 Maker 报价，未终结的订单仍占用额度。
 pub fn decide_for_mode(
     strategy: &mut SelectedStrategy,
     context: &DecisionContext,
@@ -110,6 +110,7 @@ pub fn decide_for_mode(
         return decide(strategy, context);
     }
     if !submission_enabled {
+        strategy.retire_quotes();
         return Ok((vec![], Some("submission_disabled")));
     }
     let intents = strategy.decide(context)?;

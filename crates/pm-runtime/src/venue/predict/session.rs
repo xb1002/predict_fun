@@ -43,6 +43,7 @@ pub struct Session {
     pub markets: BTreeMap<String, ExecutionMarket>,
     instruments: BTreeMap<String, std::sync::Arc<PredictMarket>>,
     preparing: std::collections::BTreeSet<String>,
+    preparing_quotes: BTreeMap<String, String>,
     sequence: u64,
     last_refresh: Instant,
     ledgers: BTreeMap<String, pm_nautilus::ledger::ExecutionLedger>,
@@ -120,6 +121,7 @@ mod tests {
                 markets: BTreeMap::new(),
                 instruments: BTreeMap::new(),
                 preparing: Default::default(),
+                preparing_quotes: Default::default(),
                 sequence: 1,
                 last_refresh: Instant::now(),
                 ledgers: BTreeMap::new(),
@@ -2023,6 +2025,7 @@ impl Session {
             markets: BTreeMap::new(),
             instruments: BTreeMap::new(),
             preparing: Default::default(),
+            preparing_quotes: Default::default(),
             sequence,
             last_refresh: Instant::now() - Duration::from_secs(3),
             ledgers: BTreeMap::new(),
@@ -3155,6 +3158,7 @@ impl Session {
     }
 
     pub async fn cancel_market(&mut self, market_id: &str) -> Result<Vec<OrderUpdate>> {
+        self.preparing_quotes.retain(|_, market| market != market_id);
         let ids: Vec<_> = self
             .assembly
             .state
