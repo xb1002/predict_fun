@@ -1354,7 +1354,7 @@ async fn provisional_buy_sell_quarantine_and_venue_confirmation_survive_process_
             .unwrap();
         data.matches.push(json!({"settlementId":"sale-settlement","transactionHash":format!("0x{}","fe".repeat(32)),"priceExecuted":"960000000000000000",
             "taker":{"hash":format!("0x{}","ff".repeat(32)),"quoteType":"Bid","amount":"1000000000000000000","fee":{"amount":"0","type":"SHARES"}},
-            "makers":[{"hash":sale.order_hash,"quoteType":"Ask","amount":"1000000000000000000","fee":{"amount":"0","type":"COLLATERAL"}}]}));
+        "makers":[{"hash":sale.order_hash,"quoteType":"Ask","price":"960000000000000000","amount":"1000000000000000000","fee":{"amount":"0","type":"COLLATERAL"}}]}));
         data.remote.insert(sale.order_hash.clone().unwrap(),Some(serde_json::from_value(json!({"id":d.order_id,"marketId":123,"amount":d.maker_amount,"amountFilled":d.maker_amount,"status":"FILLED",
             "order":{"hash":sale.order_hash,"maker":session.wallet.trading_account(),"signer":session.wallet.trading_account(),"tokenId":"123","side":1,"makerAmount":d.maker_amount,"takerAmount":d.taker_amount}})).unwrap()));
         data.positions

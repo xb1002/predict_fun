@@ -1804,21 +1804,21 @@ fn recover_match_fills(
     for row in rows {
         let mut parties = Vec::new();
         if let Some(taker) = row.get("taker") {
-            parties.push(taker);
+            parties.push((taker, false));
         }
         if let Some(makers) = row.get("makers").and_then(Value::as_array) {
-            parties.extend(makers);
+            parties.extend(makers.iter().map(|p| (p, true)));
         }
         let matched: Vec<_> = parties
             .into_iter()
-            .filter(|party| {
+            .filter(|(party, _)| {
                 party["hash"]
                     .as_str()
                     .is_some_and(|hash| hash.eq_ignore_ascii_case(order_hash))
             })
             .collect();
         ensure!(matched.len() <= 1, "Predict match repeats an order party");
-        let Some(party) = matched.first() else {
+        let Some(&(party, is_maker)) = matched.first() else {
             continue;
         };
         let settlement_id = row.get("settlementId").and_then(Value::as_str);
@@ -1855,6 +1855,12 @@ fn recover_match_fills(
             "COLLATERAL" => FeeAsset::Collateral,
             _ => return Ok(None),
         };
+        // 一笔吃单可跨价位和结果，priceExecuted 是吃单均价。
+        let price = if is_maker {
+            Some(integer(party["price"].as_str().context("Predict maker price missing")?)?)
+        } else {
+            row["priceExecuted"].as_str().and_then(|p| integer(p).ok())
+        };
         let fill = RecoveredMatchFill {
             settlement_id,
             gross_shares,
@@ -1862,25 +1868,12 @@ fn recover_match_fills(
                 amount: fee_amount,
                 asset: fee_asset,
             },
-            fact: row["priceExecuted"]
-                .as_str()
-                .and_then(|p| integer(p).ok())
-                .and_then(|price| {
-                    gross_shares
-                        .checked_mul(price)
-                        .map(|v| super::settlement::Fact {
-                            gross: gross_shares,
-                            price,
-                            value: v / U256::from(1_000_000_000_000_000_000u64),
-                            is_maker: row["makers"].as_array().is_some_and(|makers| {
-                                makers.iter().any(|p| {
-                                    p["hash"]
-                                        .as_str()
-                                        .is_some_and(|h| h.eq_ignore_ascii_case(order_hash))
-                                })
-                            }),
-                        })
-                }),
+            fact: price.and_then(|price| gross_shares.checked_mul(price).map(|v| super::settlement::Fact {
+                gross: gross_shares,
+                price,
+                value: v / U256::from(1_000_000_000_000_000_000u64),
+                is_maker,
+            })),
         };
         if let Some(previous) = seen.get(&fill.settlement_id) {
             if &fills[*previous] != &fill {
@@ -2182,6 +2175,26 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn recovery_prices_each_maker_at_its_own_level() {
+        let mut row = json!({
+            "settlementId":"s1", "priceExecuted":"848037383177570093",
+            "makers":[
+                {"hash":"a","price":"820000000000000000"},
+                {"hash":"b","price":"910000000000000000","quoteType":"Bid",
+                 "amount":"5000000000000000000","fee":{"amount":"0","type":"SHARES"}}
+            ]
+        });
+        let recover = |r: &Value| recover_match_fills(std::slice::from_ref(r), "b", OrderSide::Buy, None);
+        let fills = recover(&row).unwrap().unwrap();
+        let fact = fills[0].fact.as_ref().unwrap();
+        assert!(fact.is_maker);
+        assert_eq!(fact.price, U256::from(910_000_000_000_000_000u64));
+        assert_eq!(fact.value, U256::from(4_550_000_000_000_000_000u64));
+        row["makers"][1]["price"] = Value::Null;
+        assert!(recover(&row).is_err());
     }
 
     #[test]
