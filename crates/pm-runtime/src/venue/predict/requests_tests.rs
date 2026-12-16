@@ -299,6 +299,46 @@ fn maker_control(server: &Server, kind: &str) -> Value {
 }
 
 #[tokio::test]
+async fn restart_retires_only_prior_session_quotes_without_market_or_price() {
+    use super::super::super::execution_state::{PredictExecutionState, PredictStateIdentity};
+    let (mut original, dir, _, _) = super::super::tests::capture_fixture();
+    let http = server(&mut original).await;
+    let (_, id) = start_maker(&mut original);
+    until(&mut original, |s| s.requests.is_empty()).await;
+    deliver(&mut original, maker_control(&http, "orderAccepted"));
+    original.finish_refresh(vec![]).unwrap();
+    assert!(original.requests.is_empty());
+    original.assembly.state.flush_journal().unwrap();
+    let identity: PredictStateIdentity =
+        serde_json::from_slice(&std::fs::read(dir.path().join("predict-execution.json")).unwrap())
+            .unwrap();
+    drop(original);
+
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let http = server(&mut session).await;
+    session.assembly.state = PredictExecutionState::open(dir.path(), &identity).unwrap();
+    assert!(session.markets.is_empty());
+    session.retire_restored_quotes().unwrap();
+    assert!(
+        session.assembly.state.records()[&id]
+            .details
+            .as_ref()
+            .unwrap()
+            .pending_cancel
+    );
+    session.finish_refresh(vec![]).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(http.state.cancels.load(Ordering::SeqCst), 1);
+    assert!(
+        !session.assembly.state.records()["c-1"]
+            .details
+            .as_ref()
+            .unwrap()
+            .pending_cancel
+    );
+}
+
+#[tokio::test]
 async fn retired_maker_preparation_never_reaches_the_exchange() {
     let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
     let server = server(&mut session).await;

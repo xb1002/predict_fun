@@ -2104,6 +2104,7 @@ impl Session {
                 jwt,
             ));
         }
+        session.retire_restored_quotes()?;
         if let Err(error) = session.refresh().await {
             session.defer_read_error(error)?;
         }
@@ -2157,6 +2158,25 @@ impl Session {
         self.finish_refresh(updates)
     }
 
+    // 只清理本实例日志中旧会话的报价，不依赖市场发现、开盘价或策略重放。
+    fn retire_restored_quotes(&mut self) -> Result<()> {
+        let state = &self.assembly.state;
+        let ids: Vec<_> = state
+            .active_records()
+            .filter(|r| {
+                !terminal(r.status)
+                    && r.details.as_ref().is_some_and(|d| {
+                        d.intent.post_only && d.submitted_session != state.session_id
+                    })
+            })
+            .map(|r| r.client_order_id.clone())
+            .collect();
+        for id in ids {
+            self.start_cancel(&id)?;
+        }
+        Ok(())
+    }
+
     fn finish_refresh(&mut self, updates: Vec<OrderUpdate>) -> Result<Vec<OrderUpdate>> {
         // 只有已通过版本和账户校验的快照，才能允许对仍在挂的订单再次撤单。
         self.cancel_backoff.retain(|id, gate| {
@@ -2187,6 +2207,8 @@ impl Session {
         self.retry.reset();
         self.reauth_attempted = false;
         self.sync_orders()?;
+        // 对账可能刚补到旧报价的订单号。重用同一撤单计划，保留锁和重试间隔。
+        self.retire_restored_quotes()?;
         if !self.account.projection_invalid {
             if let Err(error) = self.assembly.state.save_account_baseline(&self.account) {
                 self.account.projection_invalid = true;
