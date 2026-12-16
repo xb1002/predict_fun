@@ -27,6 +27,8 @@ pub(crate) struct InventoryAdjustment {
     pub covered_settlements: HashSet<(String, String)>,
     #[serde(default)]
     pub covered_external_fills: BTreeMap<String, U256>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub zero_payout_balances: BTreeMap<String, U256>,
 }
 
 pub(crate) struct InventoryProof {
@@ -37,6 +39,7 @@ pub(crate) struct InventoryProof {
     pub contracts: BTreeMap<String, Address>,
     pub covered_settlements: HashSet<(String, String)>,
     pub covered_external_fills: BTreeMap<String, U256>,
+    pub zero_payout_balances: BTreeMap<String, U256>,
 }
 
 pub(crate) struct InventoryRequest {
@@ -52,6 +55,7 @@ pub(crate) struct InventoryRequest {
     previous_proof: Option<(ConfirmedBlock, HashSet<(String, String)>)>,
     created: BTreeMap<String, i64>,
     external_covered: BTreeMap<String, U256>,
+    zero_payout_balances: BTreeMap<String, U256>,
     signals: HashSet<(String, String)>,
     observed_hashes: HashSet<String>,
 }
@@ -88,6 +92,11 @@ impl InventoryRequest {
                 .last_inventory_adjustment
                 .as_ref()
                 .map(|a| a.covered_external_fills.clone())
+                .unwrap_or_default(),
+            zero_payout_balances: account
+                .last_inventory_adjustment
+                .as_ref()
+                .map(|a| a.zero_payout_balances.clone())
                 .unwrap_or_default(),
             signals: account
                 .external_signals
@@ -250,6 +259,7 @@ impl InventoryRequest {
                 coverage.extend(covered.iter().cloned());
             } else {
                 self.external_covered.clear();
+                self.zero_payout_balances.clear();
             }
         }
         required.extend(self.signals.iter().cloned());
@@ -342,10 +352,20 @@ impl InventoryRequest {
             let balance = rpc
                 .outcome_at(self.contracts[&token], wallet, integer(&token)?, &block)
                 .await?;
-            if balance != snapshot.positions.get(&token).copied().unwrap_or_default() {
-                return Ok(None);
+            let venue = snapshot.positions.get(&token).copied().unwrap_or_default();
+            if balance != venue {
+                // 到期后 Predict 隐藏零赔付份额，链上仍可能留有实物。保留余额供审计。
+                if !venue.is_zero()
+                    || (self.zero_payout_balances.get(&token) != Some(&balance)
+                        && !self.verified_loser(&token, rest, rpc, &block).await?)
+                {
+                    return Ok(None);
+                }
+                self.zero_payout_balances.insert(token.clone(), balance);
+            } else {
+                self.zero_payout_balances.remove(&token);
             }
-            positions.insert(token, balance);
+            positions.insert(token, venue);
         }
         let collateral = rpc.collateral_at(wallet, &block).await?;
         if collateral != snapshot.collateral || !rpc.canonical(&block).await? {
@@ -361,6 +381,54 @@ impl InventoryRequest {
             contracts: self.contracts,
             covered_settlements: coverage,
             covered_external_fills: self.external_covered,
+            zero_payout_balances: self.zero_payout_balances,
         }))
+    }
+
+    async fn verified_loser(
+        &self,
+        token: &str,
+        rest: &PredictRest,
+        rpc: &PredictRpc,
+        block: &ConfirmedBlock,
+    ) -> Result<bool> {
+        let Some(&id) = self.token_markets.get(token) else {
+            return Ok(false);
+        };
+        let Some(market) = rest.inventory_market(id).await? else {
+            return Ok(false);
+        };
+        if market["id"].as_u64() != Some(id)
+            || market["status"] != "RESOLVED"
+            || market["tradingStatus"] != "CLOSED"
+        {
+            return Ok(false);
+        }
+        let Some(outcomes) = market["outcomes"].as_array().filter(|v| v.len() == 2) else {
+            return Ok(false);
+        };
+        let mut found = outcomes
+            .iter()
+            .filter(|o| o["onChainId"].as_str() == Some(token));
+        let Some(outcome) = found.next() else {
+            return Ok(false);
+        };
+        if found.next().is_some()
+            || outcome["status"] != "LOST"
+            || outcome["settlementStatus"] != "LOST"
+            || outcome["payoutPerShare"].as_f64() != Some(0.)
+        {
+            return Ok(false);
+        }
+        let index = match outcome["indexSet"].as_u64() {
+            Some(1) => 0,
+            Some(2) => 1,
+            _ => return Ok(false),
+        };
+        let Some(condition) = market["conditionId"].as_str().and_then(|v| v.parse().ok()) else {
+            return Ok(false);
+        };
+        rpc.zero_payout_at(self.contracts[token], condition, index, block)
+            .await
     }
 }

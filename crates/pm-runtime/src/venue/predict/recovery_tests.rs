@@ -23,6 +23,7 @@ struct Remote {
     account_reads: usize,
     rest_position: U256,
     chain_position: U256,
+    payout: Option<(u64, u64)>,
     collateral: U256,
     open: Vec<Value>,
     closed: BTreeMap<String, Value>,
@@ -60,6 +61,7 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
         account_reads: 0,
         rest_position: net,
         chain_position: net,
+        payout: None,
         collateral: integer("3749400000000000000").unwrap(),
         open: vec![],
         closed: BTreeMap::new(),
@@ -107,7 +109,16 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
             let amount=s.lock().unwrap().rest_position;
             let rows=if amount.is_zero(){vec![]}else{vec![json!({"id":"p","market":{"id":123},"outcome":{"onChainId":"123"},"amount":amount.to_string()})]};
             Json(json!({"success":true,"data":rows})) }))
-        .route("/v1/markets/123", get(|| async { Json(json!({"success":true,"data":{"id":123,"tradingStatus":"OPEN","feeRateBps":200,"decimalPrecision":2,"isNegRisk":false,"isYieldBearing":false,"outcomes":[{"indexSet":1,"onChainId":"123"},{"indexSet":2,"onChainId":"456"}]}})) }))
+        .route("/v1/markets/123", get(|State(s): State<Arc<Mutex<Remote>>>| async move {
+            let mut market = json!({"id":123,"tradingStatus":"OPEN","feeRateBps":200,"decimalPrecision":2,"isNegRisk":false,"isYieldBearing":false,"outcomes":[{"indexSet":1,"onChainId":"123"},{"indexSet":2,"onChainId":"456"}]});
+            if s.lock().unwrap().payout.is_some() {
+                market["status"] = "RESOLVED".into();
+                market["tradingStatus"] = "CLOSED".into();
+                market["conditionId"] = format!("0x{}", "45".repeat(32)).into();
+                market["outcomes"][0] = json!({"indexSet":1,"onChainId":"123","status":"LOST","settlementStatus":"LOST","payoutPerShare":0.0});
+            }
+            Json(json!({"success":true,"data":market}))
+        }))
         .route("/v1/orders/matches", get(move |State(s):State<Arc<Mutex<Remote>>>| {let row=matched.clone();async move{
             let s=s.lock().unwrap();let mut rows=s.matches.clone().unwrap_or_else(||vec![row]);
             if s.external_visible {
@@ -132,6 +143,18 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
                 "eth_getTransactionReceipt"=>if s.pending {Value::Null}else{json!({"transactionHash":v["params"][0],"status":if s.failed { "0x0" } else { "0x1" },"blockNumber":"0x10","blockHash":format!("0x{}","aa".repeat(32))})},
                 "eth_call"=> {
                     let data=v["params"][0]["data"].as_str().unwrap();
+                if data.starts_with("0xdd34de67") || data.starts_with("0x0504c814") {
+                    assert_eq!(v["params"][1], "0x11");
+                    let (denominator,numerator)=s.payout.unwrap();
+                    let value = if data.starts_with("0xdd34de67") {
+                        assert_eq!(data,format!("0xdd34de67{}", "45".repeat(32)));
+                        denominator
+                    } else {
+                        assert_eq!(data,format!("0x0504c814{}{}", "45".repeat(32), "00".repeat(32)));
+                        numerator
+                    };
+                    return (axum::http::StatusCode::OK,Json(json!({"jsonrpc":"2.0","id":1,"result":format!("0x{value:064x}")})));
+                }
                     assert!(data.contains(&wallet.to_string().trim_start_matches("0x").to_ascii_lowercase()));
                     let balance=if data.starts_with("0xe985e9c5") {U256::from(1)} else if data.starts_with("0xdd62ed3e") {U256::MAX} else if data.starts_with("0x00fdd58e") { assert_ne!(v["params"][1],"latest");s.chain_position }else{s.collateral};
                     json!(format!("0x{balance:064x}"))
@@ -154,6 +177,39 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
 
 fn context() -> MarketContext {
     serde_json::from_value(json!({"market_id":"123","symbol":"fixture","yes_instrument_id":"yes","no_instrument_id":"no","start_ns":1,"expiry_ns":i64::MAX,"strike":1.0})).unwrap()
+}
+
+#[tokio::test]
+async fn resolved_residual_requires_zero_payout_in_the_same_confirmed_block() {
+    let (mut session, _dir, submitted, success) = tests::capture_fixture();
+    let h = harness(&mut session, submitted, Some(&success)).await;
+    let amount = session.account.positions["123"];
+    h.remote.lock().unwrap().rest_position = U256::ZERO;
+    for payout in [None, Some((0, 0)), Some((1, 1))] {
+        h.remote.lock().unwrap().payout = payout;
+        session.refresh().await.unwrap();
+        assert!(!session.account.ready);
+        assert_eq!(session.account.positions["123"], amount);
+    }
+    h.remote.lock().unwrap().payout = Some((1, 0));
+    session.refresh().await.unwrap();
+    assert!(session.account.ready);
+    assert_eq!(session.account.positions["123"], U256::ZERO);
+    let mut restored = Account::default();
+    restored.restore_baseline(&session.assembly.state).unwrap();
+    assert_eq!(
+        restored.positions.get("123").copied().unwrap_or_default(),
+        U256::ZERO
+    );
+    assert_eq!(
+        restored
+            .last_inventory_adjustment
+            .as_ref()
+            .unwrap()
+            .zero_payout_balances["123"],
+        amount
+    );
+    assert_eq!(h.writes.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

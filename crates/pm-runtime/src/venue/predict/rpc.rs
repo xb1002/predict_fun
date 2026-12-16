@@ -96,7 +96,7 @@ impl PredictRpc {
             == Some(canonical.hash))
     }
 
-    async fn balance_at(
+    async fn uint_at(
         &self,
         contract: Address,
         data: Vec<u8>,
@@ -106,8 +106,8 @@ impl PredictRpc {
         let bytes = result
             .as_str()
             .and_then(|s| hex::decode(s).ok())
-            .ok_or_else(|| anyhow::anyhow!("Predict pinned balance encoding invalid"))?;
-        ensure!(bytes.len() == 32, "Predict pinned balance length invalid");
+            .ok_or_else(|| anyhow::anyhow!("Predict pinned uint encoding invalid"))?;
+        ensure!(bytes.len() == 32, "Predict pinned uint length invalid");
         Ok(U256::from_be_slice(&bytes))
     }
 
@@ -116,7 +116,7 @@ impl PredictRpc {
         owner: Address,
         block: &ConfirmedBlock,
     ) -> Result<U256> {
-        self.balance_at(
+        self.uint_at(
             chain::collateral(self.chain_id)?,
             chain::balance_data(owner),
             block,
@@ -136,7 +136,31 @@ impl PredictRpc {
         data.extend_from_slice(&[0; 12]);
         data.extend_from_slice(owner.as_slice());
         data.extend_from_slice(&token.to_be_bytes::<32>());
-        self.balance_at(contract, data, block).await
+        self.uint_at(contract, data, block).await
+    }
+
+    pub(crate) async fn zero_payout_at(
+        &self,
+        contract: Address,
+        condition: B256,
+        index: u8,
+        block: &ConfirmedBlock,
+    ) -> Result<bool> {
+        let call = |signature: &str| {
+            let mut data = alloy_primitives::keccak256(signature.as_bytes())[..4].to_vec();
+            data.extend_from_slice(condition.as_slice());
+            data
+        };
+        // 未结算时分子也是零，必须在同一已确认区块校验分母。
+        let denominator = self
+            .uint_at(contract, call("payoutDenominator(bytes32)"), block)
+            .await?;
+        if denominator.is_zero() {
+            return Ok(false);
+        }
+        let mut data = call("payoutNumerators(bytes32,uint256)");
+        data.extend_from_slice(&U256::from(index).to_be_bytes::<32>());
+        Ok(self.uint_at(contract, data, block).await?.is_zero())
     }
     #[cfg(test)]
     pub(crate) fn mock(url: String, chain_id: u64) -> Self {

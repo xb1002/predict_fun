@@ -456,6 +456,7 @@ mod tests {
                     reason: "verified_test".into(),
                     covered_settlements: Default::default(),
                     covered_external_fills: Default::default(),
+                    zero_payout_balances: Default::default(),
                 })
                 .collect(),
         );
