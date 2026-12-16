@@ -1277,12 +1277,7 @@ impl Account {
             pending_no_qty: pending[1],
             free_collateral: self.free_collateral,
             opening_allowed: self.fresh(now)
-                && !state.records().values().any(|r| {
-                    r.details.as_ref().is_some_and(|d| {
-                        d.intent.market_id == context.market_id
-                            && d.needs_verification(state.session_id)
-                    })
-                }),
+                && !state.market_needs_verification(&context.market_id),
             pending_close,
             pending_reduce_yes_qty: reduce[0],
             pending_reduce_no_qty: reduce[1],

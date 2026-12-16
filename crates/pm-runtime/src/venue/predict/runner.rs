@@ -1,4 +1,9 @@
-use super::{PredictPriceToBeatSource, instruments::instrument_map, observation};
+use super::{
+    PredictPriceToBeatSource,
+    instruments::instrument_map,
+    observation,
+    rate_limit::{Limits, Route},
+};
 use crate::{
     config::RuntimeConfig,
     models::{SnapshotPrice, price_on_tick},
@@ -25,10 +30,25 @@ enum Input {
 struct Market {
     snapshots: SnapshotAssembler,
     strategy: pm_strategies::SelectedStrategy,
-    order_changed: bool,
+    maker: MakerEvents,
     decisions: u64,
     candidates: u64,
     initial_recorded: bool,
+}
+
+#[derive(Default)]
+struct MakerEvents {
+    order_changed: bool,
+    resume_pending: bool,
+}
+
+impl MakerEvents {
+    fn take_resume(&mut self, ready: bool, limits: &Limits) -> bool {
+        let available = ready && limits.allows(Route::Submit);
+        let resumed = self.resume_pending && available;
+        self.resume_pending = !available;
+        resumed
+    }
 }
 
 fn recheck_quotes(
@@ -42,8 +62,12 @@ fn recheck_quotes(
             continue;
         };
         let retire = !enabled || !session.ready(now) || !session.market_ready(id);
-        if !retire {
-            maker.recheck_limits(&session.snapshot(&child.snapshots.instruments.context, now)?);
+        if retire {
+            child.maker.resume_pending = true;
+        } else {
+            let account = session.snapshot(&child.snapshots.instruments.context, now)?;
+            child.maker.resume_pending |= !account.opening_allowed;
+            maker.recheck_limits(&account);
         }
         session.sync_quotes(&mut child.strategy, retire)?;
     }
@@ -175,8 +199,10 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         tokio::pin!(stop_request);
         loop {
             if seconds.is_some_and(|s|started.elapsed()>=Duration::from_secs(s)){break;}
+            let mut control = None;
             tokio::select! {
                 result=&mut controlling=>{result?;anyhow::bail!("Predict control service stopped");},
+                Some(command)=control_rx.recv()=>{control=Some(command);},
                 result=&mut stop_request=>{result?;break;},
                 _=tick.tick()=>{},
                 _=async { if let Some(session)=&mut execution { session.wait_for_activity().await; } }, if execution.is_some()=>{},
@@ -233,7 +259,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 for (id, child) in &mut markets {
                     if !child.strategy.is_maker() { continue; }
                     child.snapshots.advance(now)?;
-                    if !settings.order_submission_enabled || !session.ready(now) || !session.market_ready(id)
+                    let paused = !settings.order_submission_enabled || !session.ready(now) || !session.market_ready(id);
+                    child.maker.resume_pending |= paused;
+                    if paused
                         || child.snapshots.market_data_unavailable_reason(now).is_some()
                         || !pricing.rv_runtime.can_predict(now)
                         || predictions.as_ref().is_some_and(|p| p.unavailable_reason(now).is_some())
@@ -250,7 +278,8 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     for update in &updates {
                         if let Some(child) = markets.get_mut(&update.market_id) {
                             if let pm_strategies::SelectedStrategy::Maker(maker) = &mut child.strategy {
-                                child.order_changed |= maker.apply_order_update(update)?;
+                                child.maker.order_changed |= maker.apply_order_update(update)?;
+                                child.maker.resume_pending |= update.reason.starts_with("predict_rate_limit");
                             } else {
                                 child.strategy.on_order_update(update)?;
                             }
@@ -274,7 +303,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"predict_order_update","execution_semantics_version":2,"accepted_source":session.assembly.state.records().get(&update.client_order_id).and_then(|r|r.details.as_ref()).and_then(|d|d.execution_evidence.accepted_source.as_deref()),"run_id":run_id,"update":update}))?;}}
             }
             if let Some(session)=&mut execution {session.assembly.state.flush_accept()?;}
-            while let Ok(command)=control_rx.try_recv(){
+            while let Some(command)=control.take().or_else(||control_rx.try_recv().ok()){
 
                 match command {
                     crate::control::Command::Status(reply)=>{let _=reply.send(control_snapshot(&settings,&run_id,now,execution.as_ref()));}
@@ -334,25 +363,33 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                         // 恢复时尚无本轮有效盘口，旧报价不能一直等到首个行情触发。
                         session.sync_quotes(&mut strategy, true)?;
                     }
-                    markets.insert(m.market_id.clone(),Market{snapshots,strategy,order_changed:false,decisions:0,candidates:0,initial_recorded:false});
+                    markets.insert(m.market_id.clone(),Market{snapshots,strategy,maker:MakerEvents::default(),decisions:0,candidates:0,initial_recorded:false});
                 }
             }
             let refresh=last_model_tick.elapsed()>=Duration::from_millis(100);if refresh{last_model_tick=Instant::now();}
             for (id,child) in &mut markets {
-                if execution.as_ref().is_some_and(|s| !s.market_ready(id)) {continue;}
                 let now=pm_market_data::time::now_ns();
+                let market_ready = execution.as_ref().is_none_or(|s| s.market_ready(id));
+                let resume_trigger = execution.as_ref().filter(|_| child.strategy.is_maker()).is_some_and(|s| {
+                    let ready = market_ready && settings.order_submission_enabled && !s.dry_run() && s.ready(now)
+                        && (!child.maker.resume_pending || !s.assembly.state.market_needs_verification(id));
+                    child.maker.take_resume(ready, &s.rest.limits)
+                });
+                if !market_ready {continue;}
                 child.snapshots.advance(now)?;child.snapshots.drain_model_events();
                 if let Some(r)=&recorder {public_recording.quote(r,&config,&run_id,&child.snapshots,now)?;}
                 let market_trigger = child.snapshots.take_trigger();
-                let order_trigger = std::mem::take(&mut child.order_changed);
-                if !market_trigger && !order_trigger {continue;}
+                let order_trigger = std::mem::take(&mut child.maker.order_changed);
+                let execution_trigger = order_trigger || resume_trigger;
+                if !market_trigger && !execution_trigger {continue;}
                 if order_trigger {metrics.increment("maker_order_trigger");}
+                if resume_trigger {metrics.increment("maker_resume_trigger");}
                 let (received_ns, received_mono_ns) = if market_trigger {
                     (child.snapshots.last_trigger_received_ns(), child.snapshots.last_trigger_received_mono_ns())
                 } else { (None, None) };
                 metrics.increment("decision_attempts");
                 let decision_started=metrics.start();
-                let Some(snapshot)=child.snapshots.snapshot_for_decision(now, order_trigger)? else {
+                let Some(snapshot)=child.snapshots.snapshot_for_decision(now, execution_trigger)? else {
                     if let Some(session) = &mut execution {
                         session.sync_quotes(&mut child.strategy, true)?;
                     }
@@ -375,7 +412,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                         continue;
                     }
                 };
-                let account=super::auxiliary::snapshot(&config,execution.as_ref(),&child.snapshots.instruments.context,snapshot.timestamp_ns)?;
+                let account_time = if child.strategy.is_maker() && execution.is_some() {now} else {snapshot.timestamp_ns};
+                let account=super::auxiliary::snapshot(&config,execution.as_ref(),&child.snapshots.instruments.context,account_time)?;
+                child.maker.resume_pending |= child.strategy.is_maker() && !account.opening_allowed;
                 if !child.initial_recorded && execution.as_ref().is_none_or(|s|s.ready(now)) {
                     if let Some(r)=&recorder {
                         r.record_critical(serde_json::json!({"schema_version":1,"kind":"trading_initial_position","run_id":run_id,"market_id":id,"timestamp_ns":now,
@@ -387,7 +426,8 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 let context=DecisionContext{market:snapshot,pricing:fair,execution:account};
                 let (mut intents,mut reason)=observation::decide_for_mode(&mut child.strategy,&context,execution.is_some(),settings.order_submission_enabled)?;
                 // 限频期间继续检查旧报价，只抑制新单；恢复后按最新行情决策。
-                if !intents.is_empty() && execution.as_ref().is_some_and(|s| !s.rest.limits.allows(super::rate_limit::Route::Submit)) {
+                if !intents.is_empty() && execution.as_ref().is_some_and(|s| !s.rest.limits.allows(Route::Submit)) {
+                    child.maker.resume_pending |= child.strategy.is_maker();
                     intents.clear();
                     reason = Some("predict_rate_limit");
                 }
@@ -415,6 +455,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                                     if let Some(r)=&recorder {r.record_critical(row)?;}
                                     child.strategy.register_order(&client_id,intent)?;
                                     if let Some(update)=update {child.strategy.on_order_update(&update)?;
+                                        child.maker.resume_pending |= child.strategy.is_maker() && update.reason == "predict_rate_limit";
                                         if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"predict_order_update","execution_semantics_version":2,"accepted_source":session.assembly.state.records().get(&update.client_order_id).and_then(|r|r.details.as_ref()).and_then(|d|d.execution_evidence.accepted_source.as_deref()),"run_id":run_id,"update":update}))?;}}
                                     else {child.strategy.on_order_update(&pm_contracts::OrderUpdate{market_id:intent.market_id.clone(),instrument_id:intent.instrument_id.clone(),client_order_id:client_id,status:pm_contracts::OrderEventStatus::Submitted,ts_event_ns:now,ts_init_ns:now,filled_quantity:0.,fill_correction: None, average_fill_price:None,reason:"predict_unknown_submission".into()})?;}
                                 }
@@ -653,6 +694,25 @@ fn record_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn submission_recovery_triggers_once_even_without_a_tick() {
+        let mut events = MakerEvents::default();
+        let open = Limits::default();
+        let reserved = Limits::default();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("ratelimit", r#""rpm";r=20;t=30"#.parse().unwrap());
+        reserved.observe(Route::Submit, &headers, false).unwrap();
+        assert!(!events.take_resume(true, &open));
+        assert!(!events.take_resume(true, &reserved));
+        assert!(reserved.allows(Route::Cancel));
+        assert!(!events.take_resume(true, &reserved));
+        assert!(events.take_resume(true, &open));
+        assert!(!events.take_resume(true, &open));
+        assert!(!events.take_resume(false, &open));
+        assert!(events.take_resume(true, &open));
+        assert!(!events.take_resume(true, &open));
+    }
+
     #[test]
     fn control_cannot_enable_execution_or_mutate_on_rejection() {
         let dir = tempfile::tempdir().unwrap();

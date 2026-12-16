@@ -376,6 +376,14 @@ impl PredictExecutionState {
         &self.records
     }
 
+    pub(super) fn market_needs_verification(&self, market_id: &str) -> bool {
+        self.records.values().any(|r| {
+            r.details.as_ref().is_some_and(|d| {
+                d.intent.market_id == market_id && d.needs_verification(self.session_id)
+            })
+        })
+    }
+
     pub(crate) fn enable_audit(&mut self) {
         self.audit_records = Some(Vec::new());
     }

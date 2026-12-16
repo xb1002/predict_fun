@@ -326,11 +326,10 @@ impl Session {
             ensure!(!self.closing, "session_closing");
             ensure!(self.ready(now), "account_not_ready");
             ensure!(
-                !self.assembly.state.records().values().any(|r| r
-                    .details
-                    .as_ref()
-                    .is_some_and(|d| d.intent.market_id == intent.market_id
-                        && d.needs_verification(self.assembly.state.session_id))),
+                !self
+                    .assembly
+                    .state
+                    .market_needs_verification(&intent.market_id),
                 "market_requires_verification"
             );
             let snapshot = self.account.snapshot(
