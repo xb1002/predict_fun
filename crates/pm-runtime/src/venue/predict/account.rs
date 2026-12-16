@@ -2,6 +2,7 @@ use super::{
     account_stream::{AccountStreamMessage, WalletEventKind},
     execution_state::{OrderDetails, PredictExecutionState, PredictRecoveryRecord, RecoveryStatus},
     fills::{FeeAsset, FillFee, normalize_fill},
+    rate_limit::RateLimited,
     rest::{PredictRest, RemoteOrder, Removal},
     rpc::PredictRpc,
 };
@@ -1355,18 +1356,16 @@ impl Account {
         now: i64,
     ) -> Result<pm_contracts::ExecutionCommandUpdate> {
         command.ts_init_ns = now;
-        command.result = if matches!(removal, Ok(Removal::Locked)) {
-            pm_contracts::ExecutionCommandResult::Rejected
-        } else {
-            pm_contracts::ExecutionCommandResult::OutcomeUnknown
+        use pm_contracts::ExecutionCommandResult::{OutcomeUnknown, Rejected};
+        let (result, reason) = match removal {
+            Ok(Removal::Locked) => (Rejected, "locked"),
+            Err(error) if error.is::<RateLimited>() => (Rejected, "predict_rate_limit"),
+            Ok(Removal::Removed) => (OutcomeUnknown, "removed_pending_terminal"),
+            Ok(Removal::Noop) => (OutcomeUnknown, "noop_pending_terminal"),
+            _ => (OutcomeUnknown, "unknown"),
         };
-        command.reason = match removal {
-            Ok(Removal::Locked) => "locked",
-            Ok(Removal::Removed) => "removed_pending_terminal",
-            Ok(Removal::Noop) => "noop_pending_terminal",
-            _ => "unknown",
-        }
-        .into();
+        command.result = result;
+        command.reason = reason.into();
         let mut record = state
             .records()
             .get(&command.client_order_id)

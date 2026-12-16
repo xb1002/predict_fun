@@ -19,7 +19,9 @@ use tokio::sync::Semaphore;
 struct Http {
     submit_blocked: AtomicBool,
     submit_unknown: AtomicBool,
+    submit_limited: AtomicBool,
     cancel_blocked: AtomicBool,
+    cancel_limited: AtomicBool,
     get_blocked: AtomicBool,
     submits: AtomicUsize,
     cancels: AtomicUsize,
@@ -79,27 +81,38 @@ async fn server(session: &mut Session) -> Server {
             Json(json!({"success":true,"data":{"marketId":id,"updateTimestampMs":pm_market_data::time::now_ns()/1_000_000,
                 "asks":[[0.4,0.1]],"bids":[[0.35,0.1]]}}))
         }))
-        .route("/v1/orders", post(move |State(s): State<Arc<Http>>, Json(body): Json<Value>| {
+        .route("/v1/orders", get(|State(s): State<Arc<Http>>| async move {
+            s.gets.fetch_add(1, Ordering::SeqCst);
+            ([("ratelimit", r#""rpm";r=20;t=45"#)],Json(json!({"success":true,"data":[]})))
+        }).post(move |State(s): State<Arc<Http>>, Json(body): Json<Value>| {
             let gate = sg.clone(); async move {
+                use axum::response::IntoResponse;
                 let hash = body["data"]["order"]["hash"].as_str().unwrap().to_owned();
                 let id = body["data"]["order"]["salt"].as_str().unwrap().to_owned();
                 s.identities.lock().unwrap().push((id.clone(), hash.clone()));
                 s.payloads.lock().unwrap().push(body);
                 s.submits.fetch_add(1, Ordering::SeqCst);
                 if s.submit_blocked.load(Ordering::SeqCst) { gate.acquire().await.unwrap().forget(); }
-                if s.submit_unknown.load(Ordering::SeqCst) {
-                    return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({"success":false})));
+                if s.submit_limited.load(Ordering::SeqCst) {
+                    return (axum::http::StatusCode::TOO_MANY_REQUESTS, [("ratelimit",r#""rps";r=10;t=1, "rpm";r=0;t=32"#), ("ratelimit-reset","32")], "limited").into_response();
                 }
-                (axum::http::StatusCode::CREATED, Json(json!({"success":true,"data":{"code":"OK","orderId":id,"orderHash":hash}})))
+                if s.submit_unknown.load(Ordering::SeqCst) {
+                    return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({"success":false}))).into_response();
+                }
+                (axum::http::StatusCode::CREATED, Json(json!({"success":true,"data":{"code":"OK","orderId":id,"orderHash":hash}}))).into_response()
             }
         }))
         .route("/v1/orders/remove", post(move |State(s): State<Arc<Http>>, Json(body): Json<Value>| {
             let gate = cg.clone(); async move {
+                use axum::response::IntoResponse;
                 s.cancels.fetch_add(1, Ordering::SeqCst);
+                if s.cancel_limited.swap(false, Ordering::SeqCst) {
+                    return (axum::http::StatusCode::TOO_MANY_REQUESTS, [("ratelimit-reset", "1")], "limited").into_response();
+                }
                 if s.cancel_blocked.load(Ordering::SeqCst) { gate.acquire().await.unwrap().forget(); }
                 let mut value = json!({"success":true,"removed":[],"noop":[],"rejected":[]});
                 value[s.removal.lock().unwrap().as_str()] = body["data"]["ids"].clone();
-                Json(value)
+                Json(value).into_response()
             }
         }))
         .route("/rpc", post(|State(s): State<Arc<Http>>, Json(body): Json<Value>| async move {
@@ -159,6 +172,98 @@ async fn until(session: &mut Session, condition: impl Fn(&Session) -> bool) -> V
     })
     .await
     .expect("fixture progress blocked")
+}
+
+#[tokio::test]
+async fn cancel_only_blocks_preparing_quotes_and_reconciliation_but_not_removal() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let (mut order, context) = intent(&session, "456", 2.6);
+    order.post_only = true;
+    let (_, immediate) = session.start_submit(&order, &context).unwrap();
+    assert!(immediate.is_none());
+    session.rest.clone().open_orders().await.unwrap();
+    let updates = until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(updates[0].reason, "predict_rate_limit");
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+    let gets = server.state.gets.load(Ordering::SeqCst);
+    assert!(
+        session
+            .rest
+            .open_orders()
+            .await
+            .unwrap_err()
+            .is::<RateLimited>()
+    );
+    assert_eq!(server.state.gets.load(Ordering::SeqCst), gets);
+    session.last_refresh = Instant::now() - Duration::from_secs(61);
+    session.poll().await.unwrap();
+    assert!(session.recovery_task.is_none());
+    session.cancel("c-1").await.unwrap();
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn rate_limited_cancel_stays_pending_and_resumes_after_reset_without_a_tick() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    server.state.cancel_limited.store(true, Ordering::SeqCst);
+    session.cancel("c-1").await.unwrap();
+    let details = session.assembly.state.records()["c-1"]
+        .details
+        .as_ref()
+        .unwrap();
+    assert!(details.pending_cancel);
+    assert_eq!(
+        details
+            .execution_evidence
+            .last_command
+            .as_ref()
+            .unwrap()
+            .reason,
+        "predict_rate_limit"
+    );
+    assert!(session.retry.due());
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    session.poll().await.unwrap();
+    assert!(session.requests.is_empty());
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    session.poll().await.unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn http_429_rejects_the_order_and_blocks_further_requests_without_losing_cancels() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    server.state.submit_limited.store(true, Ordering::SeqCst);
+    let (order, context) = intent(&session, "456", 2.6);
+    let (id, _) = session.start_submit(&order, &context).unwrap();
+    let updates = until(&mut session, |s| s.requests.is_empty()).await;
+    assert!(updates.iter().any(|u| u.client_order_id == id
+        && u.status == OrderEventStatus::Rejected
+        && u.reason == "predict_rate_limit"));
+    assert_eq!(
+        session.assembly.state.records()[&id].status,
+        RecoveryStatus::Rejected
+    );
+    let (_, denied) = session.start_submit(&order, &context).unwrap();
+    assert_eq!(denied.unwrap().reason, "predict_rate_limit");
+    for _ in 0..3 {
+        session.start_cancel("c-1").unwrap();
+    }
+    assert!(session.requests.is_empty());
+    assert!(
+        session.assembly.state.records()["c-1"]
+            .details
+            .as_ref()
+            .unwrap()
+            .pending_cancel
+    );
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

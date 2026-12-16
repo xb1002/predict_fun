@@ -3,6 +3,7 @@ use super::{
     account_stream::{AccountStream, AccountStreamMessage},
     execution::{PredictExecutionAssembly, assemble},
     execution_config::{PredictExecutionConfig, ProcessSecretProvider},
+    rate_limit::{RateLimited, Route},
     rest::{OrderIdentity, PredictRest},
     rpc::PredictRpc,
     wallet::WalletExecution,
@@ -2243,7 +2244,12 @@ impl Session {
                 Err(error) => self.defer_read_error(error)?,
             }
         }
-        if refresh_due && self.recovery_task.is_none() && self.retry.due() && !self.reauth_attempted
+        if refresh_due
+            && self.recovery_task.is_none()
+            && self.retry.due()
+            && !self.reauth_attempted
+            && self.rest.limits.allows(Route::TradingRead)
+            && self.rest.limits.allows(Route::Other)
         {
             let request = super::recovery::ReadRequest::new(&self.account, &self.assembly.state)?;
             let (rest, rpc, wallet) = (
@@ -2280,6 +2286,10 @@ impl Session {
     }
 
     fn defer_read_error(&mut self, error: anyhow::Error) -> Result<()> {
+        // 窗口由 REST 层单独计时，不能让对账的退避同时挡住撤单。
+        if error.is::<RateLimited>() {
+            return Ok(());
+        }
         let Some(retry) = error.downcast_ref::<super::recovery::Retryable>() else {
             self.account.freeze();
             return Err(error);

@@ -153,6 +153,8 @@ impl Session {
             Some("unsupported_combination")
         } else if self.closing {
             Some("session_closing")
+        } else if !self.rest.limits.allows(Route::Submit) {
+            Some("predict_rate_limit")
         } else if self.preparing.contains(&intent.market_id) {
             Some("market_refresh_pending")
         } else if self.instruments.get(&intent.market_id).is_some_and(|m| {
@@ -290,6 +292,9 @@ impl Session {
     ) -> Result<Option<OrderUpdate>> {
         let now = pm_market_data::time::now_ns();
         telemetry::diagnostic("predict_submit", id, "owner_start");
+        if !self.rest.limits.allows(Route::Submit) {
+            return Ok(Some(self.deny(id, intent, "predict_rate_limit")?));
+        }
         let current = match (self.instruments.get(&intent.market_id), &p.instrument) {
             (Some(latest), Some(prepared)) => Arc::ptr_eq(latest, prepared),
             (None, None) => true,
@@ -510,6 +515,10 @@ impl Session {
         {
             return Ok(());
         }
+        if !self.rest.limits.allows(Route::Other) {
+            self.markets.remove(&m.market_id);
+            return Ok(());
+        }
         ensure!(
             self.requests.len() < MAX_REQUESTS,
             "Predict request queue full"
@@ -638,6 +647,7 @@ impl Session {
         if self.requests.len() >= MAX_REQUESTS
             || self.command_updates.len() + self.requests.len() + 2 > 128
             || !self.retry.due()
+            || !self.rest.limits.allows(Route::Cancel)
             || self
                 .lock_deadlines
                 .get(id)
@@ -767,8 +777,9 @@ impl Session {
                 }
                 Response::Cancelled { command, result } => {
                     if let Err(error) = &result {
-                        if let Some(retry) =
-                            error.downcast_ref::<super::super::recovery::Retryable>()
+                        if !error.is::<RateLimited>()
+                            && let Some(retry) =
+                                error.downcast_ref::<super::super::recovery::Retryable>()
                         {
                             self.retry.fail(retry);
                         }
@@ -785,10 +796,15 @@ impl Session {
                         &result,
                         pm_market_data::time::now_ns(),
                     )?;
-                    let at = retry_at(
-                        self.cancel_policy.cancel_retry_interval_ms,
-                        update.attempt.unwrap_or(1),
-                    );
+                    let at = if result.as_ref().is_err_and(|e| e.is::<RateLimited>()) {
+                        // 限频到期由共享窗口控制，避免再叠加指数退避。
+                        Instant::now()
+                    } else {
+                        retry_at(
+                            self.cancel_policy.cancel_retry_interval_ms,
+                            update.attempt.unwrap_or(1),
+                        )
+                    };
                     use super::super::rest::Removal;
                     let gate = if matches!(result, Ok(Removal::Removed | Removal::Noop)) {
                         // 重发会推进 revision，导致较慢的账户核对永远过期。
@@ -811,6 +827,13 @@ impl Session {
                         .is_some_and(|latest| Arc::ptr_eq(latest, &instrument))
                     {
                         self.preparing.remove(id);
+                        if result
+                            .as_ref()
+                            .is_err_and(|error| error.is::<RateLimited>())
+                        {
+                            self.markets.remove(id);
+                            continue;
+                        }
                         self.install_market(
                             id.clone(),
                             result.context("Predict market preparation failed")?,

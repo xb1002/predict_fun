@@ -13,6 +13,7 @@ pub mod maintenance;
 pub mod observation;
 mod price_to_beat;
 pub mod protocol;
+mod rate_limit;
 mod recovery;
 pub mod rest;
 pub mod rpc;

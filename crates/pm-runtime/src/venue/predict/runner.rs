@@ -373,7 +373,13 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     child.initial_recorded=true;
                 }
                 let context=DecisionContext{market:snapshot,pricing:fair,execution:account};
-                let (intents,reason)=observation::decide_for_mode(&mut child.strategy,&context,execution.is_some(),settings.order_submission_enabled)?;decisions+=1;candidates+=intents.len() as u64;
+                let (mut intents,mut reason)=observation::decide_for_mode(&mut child.strategy,&context,execution.is_some(),settings.order_submission_enabled)?;
+                // 限频期间继续检查旧报价，只抑制新单；恢复后按最新行情决策。
+                if !intents.is_empty() && execution.as_ref().is_some_and(|s| !s.rest.limits.allows(super::rate_limit::Route::Submit)) {
+                    intents.clear();
+                    reason = Some("predict_rate_limit");
+                }
+                decisions+=1;candidates+=intents.len() as u64;
                 child.decisions+=1;child.candidates+=intents.len() as u64;
                 metrics.increment("valid_decisions");
                 metrics.add("candidates",intents.len() as u64);

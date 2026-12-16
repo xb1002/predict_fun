@@ -1,5 +1,6 @@
 use super::execution_config::{PredictExecutionConfig, PredictExecutionSecrets};
 use super::execution_state::{PredictExecutionState, PredictRecoveryRecord, RecoveryStatus};
+use super::rate_limit::{Limits, RateLimited, Route};
 use crate::telemetry;
 use anyhow::{Result, ensure};
 use pm_nautilus::venue::predict::orders::SignedOrder;
@@ -28,6 +29,7 @@ pub(super) async fn with_input<T>(
 #[derive(Clone)]
 pub struct PredictRest {
     client: Client,
+    pub(super) limits: Limits,
     base: String,
     headers: HeaderMap,
     auth_token: Option<String>,
@@ -183,6 +185,7 @@ impl PredictRest {
     pub(crate) fn mock(base: String) -> Self {
         Self {
             client: Client::new(),
+            limits: Limits::default(),
             base,
             headers: HeaderMap::new(),
             auth_token: None,
@@ -200,6 +203,7 @@ impl PredictRest {
             headers.insert("authorization", secret_header(&format!("Bearer {jwt}"))?);
         }
         Ok(Self {
+            limits: Limits::default(),
             client: Client::builder()
                 .timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
@@ -229,6 +233,8 @@ impl PredictRest {
         query: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<(StatusCode, Value)> {
+        let route = Route::new(&method, path);
+        self.limits.take(route)?;
         let private_read = method == Method::GET && path != "/auth/message";
         let retryable_request = method == Method::GET || matches!(path, "/auth" | "/orders/remove");
         let mut request = self
@@ -265,6 +271,16 @@ impl PredictRest {
         let status = response.status();
         if let Some(observed) = &observed {
             observed.checkpoint("http_headers", status.as_u16());
+        }
+        if let Err(error) = self.limits.observe(
+            route,
+            response.headers(),
+            status == StatusCode::TOO_MANY_REQUESTS,
+        ) {
+            if let Some(observed) = observed {
+                observed.finish(Some(status.as_u16()), "http_error");
+            }
+            return Err(error);
         }
         if retryable_request {
             if let Err(error) = super::recovery::check_status(&response) {
@@ -398,6 +414,9 @@ impl PredictRest {
                     }
                     classify_submission(status, &body, &identity.order_hash)
                 }
+                Err(error) if error.is::<RateLimited>() => Submission::Rejected {
+                    reason: "predict_rate_limit".into(),
+                },
                 Err(_) => Submission::Unknown,
             };
             telemetry::business(
@@ -1146,10 +1165,7 @@ mod tests {
                 .timeout(Duration::from_secs(1))
                 .build()
                 .unwrap(),
-            base: format!("http://{}", listener.local_addr().unwrap()),
-            headers: HeaderMap::new(),
-            auth_token: None,
-            api_key: None,
+            ..PredictRest::mock(format!("http://{}", listener.local_addr().unwrap()))
         };
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let signed = signed();
@@ -1194,6 +1210,13 @@ mod tests {
                 );
             }
             assert_eq!(actual, expected);
+            if let Submission::Rejected { reason } = &actual
+                && reason == "predict_rate_limit"
+            {
+                assert!(!rest.limits.allows(Route::Submit));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(rest.limits.allows(Route::Submit));
+            }
         }
         assert_eq!(hits.load(Ordering::SeqCst), 7);
         server.abort();
@@ -1296,13 +1319,7 @@ mod tests {
             )
             .with_state(hits.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let rest = PredictRest {
-            client: Client::new(),
-            base: format!("http://{}", listener.local_addr().unwrap()),
-            headers: HeaderMap::new(),
-            auth_token: None,
-            api_key: None,
-        };
+        let rest = PredictRest::mock(format!("http://{}", listener.local_addr().unwrap()));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         for expected in [
             Removal::Removed,
@@ -1435,13 +1452,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let mut rest = PredictRest {
-            client: Client::new(),
-            base,
-            headers: HeaderMap::new(),
-            auth_token: None,
-            api_key: None,
-        };
+        let mut rest = PredictRest::mock(base);
         let wallet = super::super::wallet::tests::wallet(false);
         rest.authenticate(&wallet).await.unwrap();
         let id = OrderIdentity {

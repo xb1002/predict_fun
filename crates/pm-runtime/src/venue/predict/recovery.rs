@@ -27,25 +27,30 @@ pub(crate) fn response(error: reqwest::Error) -> anyhow::Error {
     }
 }
 
+pub(super) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.parse::<u64>().ok().or_else(|| {
+                chrono::DateTime::parse_from_rfc2822(v).ok().map(|date| {
+                    date.timestamp()
+                        .saturating_sub(chrono::Utc::now().timestamp())
+                        .max(0) as u64
+                })
+            })
+        })
+        .map(Duration::from_secs)
+        .filter(|delay| Instant::now().checked_add(*delay).is_some())
+}
+
 pub(crate) fn check_status(response: &reqwest::Response) -> anyhow::Result<()> {
     let code = response.status().as_u16();
     if code == 429 || matches!(code, 500 | 502 | 503 | 504) {
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| {
-                v.parse::<u64>().ok().or_else(|| {
-                    chrono::DateTime::parse_from_rfc2822(v).ok().map(|date| {
-                        date.timestamp()
-                            .saturating_sub(chrono::Utc::now().timestamp())
-                            .max(0) as u64
-                    })
-                })
-            })
-            .map(Duration::from_secs)
-            .filter(|delay| Instant::now().checked_add(*delay).is_some());
-        return Err(Retryable { retry_after }.into());
+        return Err(Retryable {
+            retry_after: retry_after(response.headers()),
+        }
+        .into());
     }
     Ok(())
 }
