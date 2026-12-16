@@ -14,9 +14,10 @@ fn pending_bids(
     data: &serde_json::Value,
     yes: bool,
     best: Option<u16>,
-    previous: &mut Option<(u16, f64)>,
-) -> Vec<u16> {
-    let mut at_best = None;
+    source_ns: i64,
+    previous: &mut HashMap<u16, (f64, i64)>,
+) -> Vec<(u16, i64)> {
+    let mut current = HashMap::new();
     let levels = data["settlementsPending"][if yes { "bids" } else { "asks" }]
         .as_array()
         .into_iter()
@@ -29,17 +30,16 @@ fn pending_bids(
             }
             let tick = (price * 1000.).round() as u16;
             let bid = if yes { tick } else { 1000 - tick };
-            // 连续快照里买一原有的同量待结算不归给新挂单。跌穿时仍保留风险信号。
-            if best == Some(bid) {
-                at_best = Some((bid, amount));
-                if *previous == at_best {
-                    return None;
-                }
-            }
-            (bid >= best.unwrap_or(0)).then_some(bid)
+            // 价位从深档变成买一时，原有的待结算量仍保留原来的时间。
+            let since = previous
+                .get(&bid)
+                .filter(|(prior, _)| *prior == amount)
+                .map_or(source_ns, |(_, since)| *since);
+            current.insert(bid, (amount, since));
+            (bid >= best.unwrap_or(0)).then_some((bid, since))
         })
         .collect();
-    *previous = at_best;
+    *previous = current;
     levels
 }
 
@@ -48,7 +48,7 @@ struct State {
     markets: Vec<PredictMarket>,
     sessions: HashMap<String, u64>,
     timestamps: HashMap<String, i64>,
-    pending_at_best: HashMap<String, Option<(u16, f64)>>,
+    pending_bids: HashMap<String, HashMap<u16, (f64, i64)>>,
     books: OrderBooks,
     ingestion: Ingestion,
     leases: HashMap<String, Lease>,
@@ -90,7 +90,7 @@ impl State {
         for id in retired {
             self.ingestion.retire(&self.leases.remove(&id).unwrap());
             self.books.remove(&id);
-            self.pending_at_best.remove(&id);
+            self.pending_bids.remove(&id);
             self.timestamps.remove(&id);
             for ready in self.ready.values_mut() {
                 ready.remove(&id);
@@ -241,7 +241,7 @@ fn change_session(state: &Mutex<State>, feed: &LiveDataFeed, track: &str, sessio
     }
     for (id, _) in &invalid {
         s.books.remove(id);
-        s.pending_at_best.remove(id);
+        s.pending_bids.remove(id);
     }
     for market in s
         .markets
@@ -349,7 +349,7 @@ fn handle_message(
                     }
                     accepted = true;
                     s.timestamps.insert(instrument.clone(), source_ns);
-                    s.pending_at_best.remove(instrument);
+                    s.pending_bids.remove(instrument);
                     feed.publish_book_freshness(&BookFreshness {
                         instrument_id: instrument.clone(),
                         source_ns,
@@ -446,7 +446,8 @@ fn handle_message(
                             &record.raw_payload["data"],
                             i == 0,
                             f.best_bid_milli,
-                            s.pending_at_best.entry(id).or_default(),
+                            ts,
+                            s.pending_bids.entry(id).or_default(),
                         );
                     }
                     batch.push(record);
@@ -519,26 +520,33 @@ mod tests {
             "bids":[[0.91,4.55],[0.92,1.0028],[0.54,8.0],[0.94,0.0]],
             "asks":[[0.089,0.445],[0.99,5.0]]
         }});
-        assert_eq!(pending_bids(&data, true, Some(550), &mut None), [910, 920]);
-        assert_eq!(pending_bids(&data, false, Some(900), &mut None), [911]);
-        assert!(pending_bids(&data, true, Some(960), &mut None).is_empty());
-        assert!(pending_bids(&json!({}), true, None, &mut None).is_empty());
+        let mut prior = HashMap::new();
+        assert_eq!(
+            pending_bids(&data, true, Some(550), 1, &mut prior),
+            [(910, 1), (920, 1)]
+        );
+        assert_eq!(
+            pending_bids(&data, false, Some(900), 2, &mut prior),
+            [(911, 2)]
+        );
+        assert!(pending_bids(&data, true, Some(960), 3, &mut prior).is_empty());
+        assert!(pending_bids(&json!({}), true, None, 4, &mut prior).is_empty());
     }
 
     #[test]
-    fn resting_at_best_ignores_only_unchanged_pending_amounts() {
-        let mut previous = None;
-        let mut bids = |best, price, amount| {
+    fn pending_amount_keeps_its_age_when_the_best_bid_changes() {
+        let mut previous = HashMap::new();
+        let mut bids = |ts, best, price, amount| {
             let data = json!({"settlementsPending":{"bids":[[price, amount]]}});
-            pending_bids(&data, true, Some(best), &mut previous)
+            pending_bids(&data, true, Some(best), ts, &mut previous)
         };
-        assert_eq!(bids(600, 0.60, 15.), [600]);
-        assert!(bids(600, 0.60, 15.).is_empty());
-        assert_eq!(bids(600, 0.60, 18.), [600]);
-        assert!(bids(600, 0.60, 0.).is_empty());
-        assert_eq!(bids(600, 0.60, 18.), [600]);
-        assert_eq!(bids(910, 0.91, 4.55), [910]);
-        assert_eq!(bids(550, 0.91, 4.55), [910]);
+        assert!(bids(1, 570, 0.51, 64.8216).is_empty());
+        assert_eq!(bids(2, 510, 0.51, 64.8216), [(510, 1)]);
+        assert_eq!(bids(3, 510, 0.51, 64.8216), [(510, 1)]);
+        assert_eq!(bids(4, 510, 0.51, 66.3516), [(510, 4)]);
+        assert!(bids(5, 510, 0.51, 0.).is_empty());
+        assert_eq!(bids(6, 510, 0.51, 66.3516), [(510, 6)]);
+        assert_eq!(bids(7, 550, 0.91, 4.55), [(910, 7)]);
     }
 
     const TRACK_A: &str = "predict-public";

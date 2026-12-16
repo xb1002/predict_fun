@@ -443,11 +443,11 @@ async fn cancelled_before_match_still_reserves_exposure_in_its_own_market() {
         source_ns: now,
         valid: true,
         best_bid_milli: Some(962),
-        pending_bid_milli: vec![961],
+        pending_bid_milli: vec![(961, now), (962, 0)],
     };
     session.observe_maker_book(&book, expiry).unwrap();
     assert_eq!(&session.assembly.state.records()["c-1"], &record);
-    book.pending_bid_milli.push(962);
+    book.pending_bid_milli = vec![(962, now)];
     session.observe_maker_book(&book, expiry).unwrap();
     let before = session.account.free_collateral;
     let _h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
@@ -529,7 +529,7 @@ async fn maker_early_lookup_requires_fresh_depth_and_surplus_and_never_repeats()
         assert!(session.requests.is_empty());
         book.best_bid_milli = Some(970);
         if outcome == "pending" {
-            book.pending_bid_milli.push(962);
+            book.pending_bid_milli.push((962, now));
         }
         session.observe_maker_book(&book, expiry).unwrap();
         assert_eq!(session.account.free_collateral, before);

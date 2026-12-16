@@ -2068,7 +2068,9 @@ impl Session {
                 continue;
             };
             let tick = (price * 1000.).round() as u16;
-            let pending = book.pending_bid_milli.contains(&tick);
+            let pending = book.pending_bid_milli.iter().any(|&(price, since)| {
+                price == tick && (since >= d.created_at_ns || book.best_bid_milli != Some(tick))
+            });
             let vanished = !d.pending_cancel
                 && d.execution_evidence
                     .accepted_at_ns
