@@ -6,6 +6,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::Path,
+    time::{Duration, Instant},
 };
 
 pub(crate) fn active_directory(root: &Path) -> Result<std::path::PathBuf> {
@@ -52,7 +53,7 @@ pub struct PredictExecutionState {
     chain_id: u64,
     journal: std::path::PathBuf,
     pub(super) sync_on_terminal: bool,
-    pending_journal: Option<File>,
+    pending_journal: Option<(File, Instant)>,
     #[cfg(test)]
     pub(crate) journal_syncs: usize,
     records: BTreeMap<String, PredictRecoveryRecord>,
@@ -551,8 +552,15 @@ impl PredictExecutionState {
         self.write_record(record, defer)
     }
 
-    pub(super) fn flush_control(&mut self) -> Result<()> {
-        if self.sync_on_terminal {
+    pub(super) fn flush_control(&mut self, preparing: bool) -> Result<()> {
+        // 行情可能先于已在准备的补单唤醒主循环。只合并短时间内的写入，不等待或推迟发单。
+        if self.sync_on_terminal
+            || (preparing
+                && self
+                    .pending_journal
+                    .as_ref()
+                    .is_some_and(|(_, since)| since.elapsed() < Duration::from_millis(1)))
+        {
             return Ok(());
         }
         self.flush_journal()
@@ -563,7 +571,7 @@ impl PredictExecutionState {
             !self.write_failed,
             "Predict recovery write failed; restart and reconciliation required"
         );
-        if let Some(file) = self.pending_journal.take() {
+        if let Some((file, _)) = self.pending_journal.take() {
             self.write_failed = true;
             self.sync_journal(&file)?;
             self.write_failed = false;
@@ -608,12 +616,15 @@ impl PredictExecutionState {
         }
         telemetry::diagnostic("predict_state", &record.client_order_id, "validated");
         self.write_failed = true;
-        let mut file = match self.pending_journal.take() {
-            Some(file) => file,
-            None => OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.journal)?,
+        let (mut file, since) = match self.pending_journal.take() {
+            Some(pending) => pending,
+            None => (
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.journal)?,
+                Instant::now(),
+            ),
         };
         telemetry::diagnostic("predict_state", &record.client_order_id, "opened");
         // 整行追加，避免 JSON 序列化时逐字段调用文件写入。
@@ -621,9 +632,9 @@ impl PredictExecutionState {
         line.push(b'\n');
         file.write_all(&line)?;
         telemetry::diagnostic("predict_state", &record.client_order_id, "written");
-        // 全部订单共用一个追加日志，任一终态同步此前所有记录。
+        // 全部订单共用一个追加日志，任何一次同步都覆盖此前所有记录。
         if defer || (self.sync_on_terminal && !super::account::terminal(record.status)) {
-            self.pending_journal = Some(file);
+            self.pending_journal = Some((file, since));
             telemetry::diagnostic("predict_state", &record.client_order_id, "sync_deferred");
         } else {
             self.sync_journal(&file)?;
@@ -938,6 +949,19 @@ mod tests {
         fs::write(&marker, &bytes).unwrap();
         assert!(PredictExecutionState::open(dir.path(), &identity()).is_err());
         assert_eq!(fs::read(&marker).unwrap(), bytes);
+    }
+
+    #[test]
+    fn pending_quote_cannot_defer_control_sync_indefinitely() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = PredictExecutionState::open(dir.path(), &identity()).unwrap();
+        let file = File::create(&state.journal).unwrap();
+        state.pending_journal = Some((file, Instant::now() + Duration::from_secs(1)));
+        state.flush_control(true).unwrap();
+        assert_eq!(state.journal_syncs, 0);
+        state.pending_journal.as_mut().unwrap().1 = Instant::now() - Duration::from_millis(2);
+        state.flush_control(true).unwrap();
+        assert_eq!(state.journal_syncs, 1);
     }
 
     #[test]

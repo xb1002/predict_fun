@@ -1173,7 +1173,7 @@ async fn terminal_sync_skips_submit_ack_and_cancel_until_confirmed() {
         deliver(&mut session, event.clone())[0].status,
         OrderEventStatus::Accepted
     );
-    session.assembly.state.flush_control().unwrap();
+    session.assembly.state.flush_control(false).unwrap();
     session.start_cancel(&id).unwrap();
     until(&mut session, |s| s.requests.is_empty()).await;
     assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
