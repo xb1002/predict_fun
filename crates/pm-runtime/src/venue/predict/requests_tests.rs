@@ -627,6 +627,56 @@ async fn maker_wallet_rejection_wins_over_in_flight_cancel_response() {
 }
 
 #[tokio::test]
+async fn failed_full_maker_fill_reopens_and_cancels_without_a_strategy_slot() {
+    use pm_contracts::ManagedStrategy;
+    let (mut session, _dir, mut fill, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let (mut strategy, id) = start_maker(&mut session);
+    until(&mut session, |s| s.requests.is_empty()).await;
+    let (venue_id, hash) = server.state.identities.lock().unwrap()[0].clone();
+    fill["orderHash"] = hash.into();
+    fill["orderId"] = venue_id.clone().into();
+    fill["isMaker"] = true.into();
+    fill["details"]["quantity"] = "2.600".into();
+    fill["timestamp"] = (pm_market_data::time::now_ns() / 1_000_000).into();
+    fill["fill"] = json!({"executedSizeWei":"2600000000000000000","executedPriceWei":"400000000000000000","executedValueWei":"1040000000000000000"});
+    let submitted = deliver(&mut session, fill.clone());
+    assert_eq!(submitted[0].status, OrderEventStatus::Filled);
+    strategy.on_order_update(&submitted[0]).unwrap();
+    let mut projected = session.ledgers.clone();
+    fill["type"] = "orderTransactionFailed".into();
+    fill.as_object_mut().unwrap().remove("isMaker");
+    session.account_stream = Some(AccountStream::mock(vec![AccountStreamMessage::Event(
+        WalletEvent::parse(fill.clone()).unwrap(),
+    )]));
+    let updates = session.poll().await.unwrap();
+    assert_eq!(updates[0].status, OrderEventStatus::Accepted);
+    strategy.on_order_update(&updates[0]).unwrap();
+    let record = &session.assembly.state.records()[&id];
+    let details = record.details.as_ref().unwrap();
+    assert!(details.pending_cancel);
+    assert_eq!(details.order_id.as_ref(), Some(&venue_id));
+    Session::project_order(&mut projected, &session.cancel_policy, true, record).unwrap();
+    assert!(projected["456"].cancel_due(&id, i64::MAX));
+    let (_, ctx) = intent(&session, "456", 2.6);
+    let snapshot = session
+        .snapshot(&ctx, pm_market_data::time::now_ns())
+        .unwrap();
+    assert_eq!(
+        (
+            snapshot.yes_position_qty,
+            snapshot.pending_yes_qty,
+            snapshot.rollback_no_qty
+        ),
+        (0., 2.6, 0.)
+    );
+    assert!(deliver(&mut session, fill).is_empty());
+    session.sync_quotes(&mut strategy, true).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn maker_fill_before_wallet_cancel_wins_over_late_control_events() {
     let (mut session, _dir, mut fill, _) = super::super::tests::capture_fixture();
     let server = server(&mut session).await;

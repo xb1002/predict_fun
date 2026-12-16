@@ -2224,11 +2224,12 @@ impl Session {
         let mut updates = self.apply_stream_messages()?;
         updates.extend(self.poll_requests()?);
         if !updates.is_empty() && !self.refresh_deferred {
-            if !self.manual_cancels
-                && updates
-                    .iter()
-                    .any(|u| u.status == pm_contracts::OrderEventStatus::Accepted)
-            {
+            if updates.iter().any(|u| {
+                (!self.manual_cancels && u.status == pm_contracts::OrderEventStatus::Accepted)
+                    || u.fill_correction.as_ref().is_some_and(|c| {
+                        c.reason == pm_contracts::FillCorrectionReason::SettlementFailed
+                    })
+            }) {
                 self.dispatch_due_cancels()?;
             }
             self.refresh_deferred = true;
@@ -3006,7 +3007,11 @@ impl Session {
             }
         }
         let filled = super::account::units(super::account::net_filled(d)?)?;
-        let previous = ledger.orders()[&record.client_order_id].filled;
+        let prior = &ledger.orders()[&record.client_order_id];
+        let previous = prior.filled;
+        // REST 对账直接投影最新记录，也要让已全额撮合的账本订单恢复为可撤。
+        let reopened =
+            prior.status == pm_contracts::OrderEventStatus::Filled && !terminal(record.status);
         ledger.apply_observed(
             &OrderUpdate {
                 market_id: d.intent.market_id.clone(),
@@ -3028,7 +3033,11 @@ impl Session {
                         record.updated_at_ns, d.net_filled_wei
                     ),
                     expected_filled_quantity: previous,
-                    reason: pm_contracts::FillCorrectionReason::FeeFinalized,
+                    reason: if reopened {
+                        pm_contracts::FillCorrectionReason::SettlementFailed
+                    } else {
+                        pm_contracts::FillCorrectionReason::FeeFinalized
+                    },
                 }),
                 average_fill_price: None,
                 reason: String::new(),

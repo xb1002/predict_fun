@@ -317,6 +317,8 @@ pub fn reduce(
     }
     if event.phase == Phase::Failed && record.status == RecoveryStatus::Filled && gross < amount {
         next.status = RecoveryStatus::Accepted;
+        // Maker 已在全额撮合时释放槽位，恢复的余量由执行层按原订单号撤回。
+        d.pending_cancel |= d.intent.post_only;
         d.order_status = if gross.is_zero() {
             OrderEventStatus::Accepted
         } else {
