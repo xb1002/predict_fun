@@ -270,7 +270,7 @@ async fn actual_start_submit_waits_for_business_ack_and_merges_fill_before_http(
 async fn receipt_alone_is_not_ack_and_rejection_is_separate() {
     let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
     let _server = server(&mut session).await;
-    let (intent, context) = intent(&session, "456", 1.3);
+    let (intent, context) = intent(&session, "456", 2.6);
     let (id, _) = session.start_submit(&intent, &context).unwrap();
     until(&mut session, |s| s.requests.is_empty()).await;
     let d = session.assembly.state.records()[&id]
@@ -323,7 +323,7 @@ async fn slow_cancel_and_dense_poll_keep_other_market_and_fills_live() {
     }
     assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
     assert_eq!(session.ledgers["123"].orders()["c-1"].cancel_attempts, 1);
-    let (intent, context) = intent(&session, "456", 1.3);
+    let (intent, context) = intent(&session, "456", 2.6);
     let (id, _) = session.start_submit(&intent, &context).unwrap();
     until(&mut session, |s| {
         s.assembly
@@ -358,7 +358,7 @@ async fn slow_get_and_bounded_queue_do_not_block_account_events() {
     let (mut session, _dir, submitted, _) = super::super::tests::capture_fixture();
     let server = server(&mut session).await;
     server.state.get_blocked.store(true, Ordering::SeqCst);
-    let (intent, context) = intent(&session, "456", 1.3);
+    let (intent, context) = intent(&session, "456", 2.6);
     for _ in 0..MAX_REQUESTS {
         assert!(session.start_submit(&intent, &context).unwrap().1.is_none());
     }
@@ -465,7 +465,7 @@ async fn accepted_and_immediate_cancel_share_one_sync_and_reopen_with_both_facts
     let (mut session, dir, _, _) = super::super::tests::capture_fixture();
     let server = server(&mut session).await;
     session.use_external_cancel_trigger();
-    let (intent, context) = intent(&session, "456", 1.3);
+    let (intent, context) = intent(&session, "456", 2.6);
     let (id, _) = session.start_submit(&intent, &context).unwrap();
     until(&mut session, |s| s.requests.is_empty()).await;
     let record = &session.assembly.state.records()[&id];
@@ -502,7 +502,7 @@ async fn terminal_sync_skips_submit_ack_and_cancel_until_confirmed() {
     session.use_external_cancel_trigger();
     session.assembly.state.sync_on_terminal = true;
     let before = session.assembly.state.journal_syncs;
-    let (intent, context) = intent(&session, "456", 1.3);
+    let (intent, context) = intent(&session, "456", 2.6);
     let (id, _) = session.start_submit(&intent, &context).unwrap();
     until(&mut session, |s| s.requests.is_empty()).await;
     let record = &session.assembly.state.records()[&id];
@@ -540,7 +540,7 @@ async fn terminal_sync_skips_submit_ack_and_cancel_until_confirmed() {
 async fn journal_failure_is_a_send_barrier() {
     let (mut session, dir, _, _) = super::super::tests::capture_fixture();
     let server = server(&mut session).await;
-    let (intent, context) = intent(&session, "456", 1.3);
+    let (intent, context) = intent(&session, "456", 2.6);
     session.start_submit(&intent, &context).unwrap();
     let journal = dir.path().join("execution-recovery.jsonl");
     std::fs::remove_file(&journal).unwrap();
@@ -614,7 +614,7 @@ async fn known_lock_survives_ack_and_manual_cancel_but_not_other_market() {
     }
     assert_eq!(server.state.cancels.load(Ordering::SeqCst), 0);
     assert_eq!(session.ledgers["123"].orders()["c-1"].cancel_attempts, 0);
-    let (intent, context) = intent(&session, "456", 1.3);
+    let (intent, context) = intent(&session, "456", 2.6);
     session.start_submit(&intent, &context).unwrap();
     until(&mut session, |s| s.requests.is_empty()).await;
     assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
@@ -1003,7 +1003,7 @@ async fn shutdown_schedules_late_receipt_without_resubmitting_or_faking_terminal
     let server = server(&mut session).await;
     session.cancel_policy.cancel_retry_interval_ms = 60_000;
     server.state.submit_blocked.store(true, Ordering::SeqCst);
-    let (intent, context) = intent(&session, "456", 1.3);
+    let (intent, context) = intent(&session, "456", 2.6);
     let (id, _) = session.start_submit(&intent, &context).unwrap();
     until(&mut session, |_| {
         server.state.submits.load(Ordering::SeqCst) == 1
@@ -1034,7 +1034,7 @@ async fn slow_submit_preserves_independent_market_admission_before_http_release(
     let (mut session, _dir, mut first, _) = super::super::tests::capture_fixture();
     let server = server(&mut session).await;
     server.state.submit_blocked.store(true, Ordering::SeqCst);
-    let (a, ca) = intent(&session, "456", 1.3);
+    let (a, ca) = intent(&session, "456", 2.6);
     let (id, _) = session.start_submit(&a, &ca).unwrap();
     let dispatched = until(&mut session, |_| {
         server.state.submits.load(Ordering::SeqCst) == 1
@@ -1044,7 +1044,7 @@ async fn slow_submit_preserves_independent_market_admission_before_http_release(
         && u.status == OrderEventStatus::Submitted
         && u.reason == "local_dispatched"));
     server.state.submit_blocked.store(false, Ordering::SeqCst);
-    let (b, cb) = intent(&session, "789", 1.3);
+    let (b, cb) = intent(&session, "789", 2.6);
     let (other, _) = session.start_submit(&b, &cb).unwrap();
     until(&mut session, |s| {
         s.assembly
@@ -1338,7 +1338,7 @@ async fn canonical_denials_and_unknown_submission_keep_send_and_recovery_boundar
             (OrderKind::Market, pm_contracts::TimeInForce::Ioc, true),
             (OrderKind::Market, pm_contracts::TimeInForce::Fok, true),
         ] {
-            let (mut order, context) = intent(&session, "456", 1.3);
+            let (mut order, context) = intent(&session, "456", 2.6);
             order.order_kind = kind;
             order.limit_price = (kind == OrderKind::Limit).then_some(0.4);
             order.time_in_force = tif;
@@ -1350,7 +1350,7 @@ async fn canonical_denials_and_unknown_submission_keep_send_and_recovery_boundar
         }
         assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
         server.state.submit_unknown.store(true, Ordering::SeqCst);
-        let (order, context) = intent(&session, "456", 1.3);
+        let (order, context) = intent(&session, "456", 2.6);
         let (id, _) = session.start_submit(&order, &context).unwrap();
         until(&mut session, |s| s.requests.is_empty()).await;
         let record = session.assembly.state.records()[&id].clone();

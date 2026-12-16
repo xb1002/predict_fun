@@ -267,10 +267,12 @@ impl Strategy for SymmetricMakerV1Strategy {
                 continue;
             }
             let quantity = self.config.order_quantity;
-            if quantity * target > collateral + 1e-9 {
+            let cost = quantity * target;
+            // Predict 最低买单金额为 1 USDT，不为凑金额增加固定下单量。
+            if cost < 1.0 - 1e-12 || cost > collateral + 1e-9 {
                 continue;
             }
-            collateral -= quantity * target;
+            collateral -= cost;
             let outcome = if direction == 0 {
                 Outcome::Yes
             } else {

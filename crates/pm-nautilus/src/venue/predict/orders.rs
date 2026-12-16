@@ -231,30 +231,24 @@ impl ExecutionMarket {
                 market_amounts(intent.side, quantity, book, slippage_bps)?
             }
         };
-        let now_seconds = u64::try_from(now_ns / 1_000_000_000)?;
-        let expiration = match intent.order_kind {
-            OrderKind::Market => now_seconds
-                .checked_add(300)
-                .ok_or_else(|| anyhow::anyhow!("Predict expiration overflow"))?,
-            OrderKind::Limit => u64::try_from(
-                intent
-                    .valid_until_ns
-                    .unwrap_or(self.expiry_ns)
-                    .min(self.expiry_ns)
-                    / 1_000_000_000,
-            )?,
-        }
-        .min(u64::try_from(
-            intent
-                .valid_until_ns
-                .unwrap_or(self.expiry_ns)
-                .min(self.expiry_ns)
-                / 1_000_000_000,
-        )?);
         ensure!(
-            expiration > now_seconds,
-            "Predict expiration rounded into past"
+            intent.side != OrderSide::Buy || amounts.maker_amount >= wei("1")?,
+            "create_order_min_order_value_not_met"
         );
+        // 签名按整秒过期，预留 5 秒传输时间。市场到期仍由运行层停单并撤单。
+        const MIN_TTL_SECONDS: u64 = 120;
+        const MAX_EXPIRATION: u64 = 4_102_444_800; // SDK 无截止时间时使用 2100-01-01 UTC。
+        let now_seconds = u64::try_from(now_ns)?.div_ceil(1_000_000_000);
+        let min_expiry = now_seconds + MIN_TTL_SECONDS;
+        let mut expiration = u64::try_from(self.expiry_ns / 1_000_000_000)?.max(min_expiry + 5);
+        if intent.order_kind == OrderKind::Market {
+            expiration = expiration.min(now_seconds + 300);
+        }
+        if let Some(deadline) = intent.valid_until_ns {
+            expiration = expiration.min(u64::try_from(deadline / 1_000_000_000)?);
+        }
+        expiration = expiration.min(MAX_EXPIRATION);
+        ensure!(expiration >= min_expiry, "create_order_expiry_too_soon");
         Ok(PreparedOrder {
             order: Order {
                 salt,
@@ -893,6 +887,65 @@ mod tests {
             "id":123,"tradingStatus":"OPEN","feeRateBps":200,"isNegRisk":false,"isYieldBearing":false,"decimalPrecision":3,
             "outcomes":[{"indexSet":1,"onChainId":"123"},{"indexSet":2,"onChainId":"456"}]
         })
+    }
+
+    #[test]
+    fn minimum_buy_value_is_checked_on_integer_collateral() {
+        let mut i = intent();
+        i.quantity = 5.;
+        let build = |i: &TradeIntent| {
+            market().build_order(i, Address::ZERO, U256::from(1), U256::ZERO, NOW, None, 0)
+        };
+        for post_only in [false, true] {
+            i.post_only = post_only;
+            i.limit_price = Some(0.199);
+            assert_eq!(
+                build(&i).err().unwrap().to_string(),
+                "create_order_min_order_value_not_met"
+            );
+            i.limit_price = Some(0.20);
+            assert_eq!(build(&i).unwrap().order.makerAmount, wei("1").unwrap());
+        }
+        i.side = OrderSide::Sell;
+        i.limit_price = Some(0.15);
+        assert!(build(&i).is_ok());
+    }
+
+    #[test]
+    fn short_market_lifetime_does_not_shorten_signature_or_extend_an_explicit_deadline() {
+        let mut i = intent();
+        i.post_only = true;
+        let mut m = market();
+        let now = NOW + 900_000_000;
+        let build = |m: &ExecutionMarket, i: &TradeIntent| {
+            m.build_order(i, Address::ZERO, U256::from(1), U256::ZERO, now, None, 0)
+        };
+        for seconds in [1, 60, 119, 120, 121, 180] {
+            m.expiry_ns = NOW + seconds * 1_000_000_000;
+            let p = build(&m, &i).unwrap();
+            assert_eq!(
+                p.order.expiration,
+                U256::from(NOW / 1_000_000_000 + seconds.max(126))
+            );
+        }
+        m.expiry_ns = i64::MAX;
+        assert_eq!(
+            build(&m, &i).unwrap().order.expiration,
+            U256::from(4_102_444_800u64)
+        );
+        i.time_in_force = TimeInForce::Gtd;
+        i.valid_until_ns = Some(NOW + 120_000_000_000);
+        assert_eq!(
+            build(&m, &i).err().unwrap().to_string(),
+            "create_order_expiry_too_soon"
+        );
+        i.valid_until_ns = Some(NOW + 150_000_000_000);
+        assert_eq!(
+            build(&m, &i).unwrap().order.expiration,
+            U256::from(NOW / 1_000_000_000 + 150)
+        );
+        m.expiry_ns = now;
+        assert!(build(&m, &i).is_err());
     }
 
     #[test]
