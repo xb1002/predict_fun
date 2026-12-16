@@ -3,10 +3,14 @@ use super::{
     execution_state::PredictExecutionState,
     rpc::PredictRpc,
 };
-use alloy_primitives::Address;
+use alloy_primitives::{Address, U256};
 use anyhow::{Result, ensure};
-use pm_nautilus::venue::predict::orders::{EoaSigner, PreparedOrder, SignedOrder};
+use pm_nautilus::venue::predict::{
+    chain::Approval,
+    orders::{EoaSigner, PreparedOrder, SignedOrder},
+};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub struct WalletExecution {
     signer: EoaSigner,
@@ -16,21 +20,17 @@ pub struct WalletExecution {
 }
 
 struct ApprovalProof {
-    step: pm_nautilus::venue::predict::chain::Approval,
-    capacity: alloy_primitives::U256,
-    confirmed: std::collections::BTreeMap<String, alloy_primitives::U256>,
+    step: Approval,
+    capacity: U256,
+    confirmed: BTreeMap<String, U256>,
 }
 
 fn permission_usage(
     state: &PredictExecutionState,
-    step: &pm_nautilus::venue::predict::chain::Approval,
-) -> Result<(
-    std::collections::BTreeMap<String, alloy_primitives::U256>,
-    alloy_primitives::U256,
-)> {
+    step: &Approval,
+) -> Result<(BTreeMap<String, U256>, U256)> {
     use super::account::{integer, terminal};
-    use alloy_primitives::U256;
-    let mut confirmed = std::collections::BTreeMap::new();
+    let mut confirmed = BTreeMap::new();
     let mut reserved = U256::ZERO;
     if step.erc1155 {
         return Ok((confirmed, reserved));
@@ -59,7 +59,9 @@ fn permission_usage(
                 _ => {}
             }
         }
-        confirmed.insert(r.client_order_id.clone(), consumed);
+        if consumed > U256::ZERO {
+            confirmed.insert(r.client_order_id.clone(), consumed);
+        }
         if !terminal(r.status) || d.needs_verification(state.session_id) {
             let total = integer(&d.taker_amount)?;
             let remaining = total
@@ -79,20 +81,57 @@ fn permission_usage(
 }
 
 impl ApprovalProof {
-    fn remaining(&self, state: &PredictExecutionState) -> Result<alloy_primitives::U256> {
-        use alloy_primitives::U256;
+    fn remaining(&self, state: &PredictExecutionState) -> Result<U256> {
         if self.capacity == U256::MAX {
             return Ok(U256::MAX);
         }
-        let (confirmed, mut used) = permission_usage(state, &self.step)?;
+        let (confirmed, reserved) = permission_usage(state, &self.step)?;
+        self.remaining_after(&confirmed, reserved)
+    }
+
+    fn remaining_after(&self, confirmed: &BTreeMap<String, U256>, mut used: U256) -> Result<U256> {
+        if self.capacity == U256::MAX {
+            return Ok(U256::MAX);
+        }
         for (id, amount) in confirmed {
             used = used
                 .checked_add(
-                    amount.saturating_sub(self.confirmed.get(&id).copied().unwrap_or_default()),
+                    amount.saturating_sub(self.confirmed.get(id).copied().unwrap_or_default()),
                 )
                 .ok_or_else(|| anyhow::anyhow!("Predict permission usage overflow"))?;
         }
         Ok(self.capacity.saturating_sub(used))
+    }
+
+    fn refreshed(
+        state: &PredictExecutionState,
+        step: &Approval,
+        observed: U256,
+        previous: Option<&Self>,
+    ) -> Result<(Self, U256)> {
+        let (confirmed, reserved) = permission_usage(state, step)?;
+        let mut capacity = observed;
+        if let Some(old) = previous {
+            // 未证明旧消耗已覆盖时，重复 RPC 不得重新授予同一笔有限额度。
+            capacity = capacity.min(
+                old.remaining_after(&confirmed, reserved)?
+                    .saturating_add(reserved)
+                    .saturating_add(observed.saturating_sub(old.capacity)),
+            );
+        }
+        let remaining = if capacity == U256::MAX {
+            capacity
+        } else {
+            capacity.saturating_sub(reserved)
+        };
+        Ok((
+            Self {
+                step: step.clone(),
+                capacity,
+                confirmed,
+            },
+            remaining,
+        ))
     }
 }
 enum AccountMode {
@@ -213,19 +252,12 @@ impl WalletExecution {
             .lock()
             .map_err(|_| anyhow::anyhow!("Predict permission cache unavailable"))?;
         for (step, observed) in capacities {
-            let mut capacity = *observed;
-            if let Some(old) = cache.iter().find(|p| &p.step == step) {
-                capacity = capacity.min(
-                    old.remaining(state)?
-                        .saturating_add(permission_usage(state, step)?.1)
-                        .saturating_add(capacity.saturating_sub(old.capacity)),
-                );
-            }
-            let proof = ApprovalProof {
-                step: step.clone(),
-                capacity,
-                confirmed: permission_usage(state, step)?.0,
-            };
+            let (proof, _) = ApprovalProof::refreshed(
+                state,
+                step,
+                *observed,
+                cache.iter().find(|p| &p.step == step),
+            )?;
             cache.retain(|p| &p.step != step);
             cache.push(proof);
         }
@@ -282,28 +314,20 @@ impl WalletExecution {
             if cached {
                 continue;
             }
-            let mut capacity = rpc.approval_capacity(step, self.trading_account()).await?;
-            {
+            let capacity = rpc.approval_capacity(step, self.trading_account()).await?;
+            let (proof, remaining) = {
                 let cache = self
                     .approvals
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Predict permission cache unavailable"))?;
-                if let Some(previous) = cache.iter().find(|p| &p.step == step) {
-                    // 未证明旧消耗已覆盖时，重复 RPC 不得重新授予同一笔有限额度。
-                    capacity = capacity.min(
-                        previous
-                            .remaining(state)?
-                            .saturating_add(permission_usage(state, step)?.1)
-                            .saturating_add(capacity.saturating_sub(previous.capacity)),
-                    );
-                }
-            }
-            let proof = ApprovalProof {
-                step: step.clone(),
-                capacity,
-                confirmed: permission_usage(state, step)?.0,
+                ApprovalProof::refreshed(
+                    state,
+                    step,
+                    capacity,
+                    cache.iter().find(|p| &p.step == step),
+                )?
             };
-            if proof.remaining(state)? < required {
+            if remaining < required {
                 if matches!(self.account, AccountMode::Eoa)
                     && config.allow_approval_transactions
                     && !config.dry_run

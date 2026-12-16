@@ -44,6 +44,7 @@ struct MakerEvents {
     order_changed: bool,
     resume_pending: bool,
     positions: Option<(f64, f64)>,
+    checked_account: Option<pm_contracts::ExecutionSnapshot>,
 }
 
 impl MakerEvents {
@@ -54,6 +55,17 @@ impl MakerEvents {
         self.positions
             .replace(positions)
             .is_some_and(|old| old != positions)
+    }
+
+    fn recheck_account(
+        &mut self,
+        maker: &mut pm_strategies::SymmetricMakerV1Strategy,
+        account: pm_contracts::ExecutionSnapshot,
+    ) {
+        self.order_changed |= self.observe_account(&account);
+        maker.recheck_limits(&account);
+        // 撤掉准备中的报价会改变待成交量，只复用本轮没有撤单的快照。
+        self.checked_account = maker.retiring_orders().next().is_none().then_some(account);
     }
 
     fn apply_update(
@@ -115,6 +127,7 @@ fn recheck_quotes(
 ) -> Result<()> {
     let now = pm_market_data::time::now_ns();
     for (id, child) in markets {
+        child.maker.checked_account = None;
         let pm_strategies::SelectedStrategy::Maker(maker) = &mut child.strategy else {
             continue;
         };
@@ -122,11 +135,13 @@ fn recheck_quotes(
         if retire {
             child.maker.resume_pending = true;
         } else {
-            let account = session.snapshot(&child.snapshots.instruments.context, now)?;
-            if child.maker.observe_account(&account) {
-                child.maker.order_changed = true;
+            child.maker.recheck_account(
+                maker,
+                session.snapshot(&child.snapshots.instruments.context, now)?,
+            );
+            if child.maker.checked_account.is_some() {
+                continue;
             }
-            maker.recheck_limits(&account);
         }
         session.sync_quotes(&mut child.strategy, retire)?;
     }
@@ -396,6 +411,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                         let mut snapshots=assembly.assembler(instrument_map(m,context.strike,now)?)?;
                         snapshots.inherit_price_stream(&history)?;
                         child.snapshots=snapshots;
+                        child.maker.checked_account = None;
                     }
                     continue;
                 }
@@ -424,6 +440,8 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
             }
             let refresh=last_model_tick.elapsed()>=Duration::from_millis(100);if refresh{last_model_tick=Instant::now();}
             for (id,child) in &mut markets {
+                // 所有提前退出分支也要消耗本轮快照，不能跨 poll 使用。
+                let checked = child.maker.checked_account.take();
                 let now=pm_market_data::time::now_ns();
                 let market_ready = execution.as_ref().is_none_or(|s| s.market_ready(id));
                 let resume_trigger = execution.as_ref().filter(|_| child.strategy.is_maker()).is_some_and(|s| {
@@ -469,10 +487,16 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     }
                 };
                 let account_time = if child.strategy.is_maker() && execution.is_some() {now} else {snapshot.timestamp_ns};
-                let account=super::auxiliary::snapshot(&config,execution.as_ref(),&child.snapshots.instruments.context,account_time)?;
-                if child.strategy.is_maker() && execution.is_some() {
-                    child.maker.observe_account(&account);
-                }
+                let account = if let Some(mut account) = checked.filter(|_| execution.as_ref().is_some_and(|s| s.ready(now))) {
+                    account.timestamp_ns = account_time;
+                    account
+                } else {
+                    let account=super::auxiliary::snapshot(&config,execution.as_ref(),&child.snapshots.instruments.context,account_time)?;
+                    if child.strategy.is_maker() && execution.is_some() {
+                        child.maker.observe_account(&account);
+                    }
+                    account
+                };
                 if !child.initial_recorded && execution.as_ref().is_none_or(|s|s.ready(now)) {
                     if let Some(r)=&recorder {
                         r.record_critical(serde_json::json!({"schema_version":1,"kind":"trading_initial_position","run_id":run_id,"market_id":id,"timestamp_ns":now,
@@ -760,6 +784,27 @@ mod common;
 mod tests {
     use super::*;
     use pm_contracts::{Outcome, Strategy};
+
+    #[test]
+    fn maker_reuses_the_checked_snapshot_only_while_no_quote_needs_retiring() {
+        let mut strategy =
+            pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V1, None).unwrap();
+        let ctx = common::context(0.60, 0.60);
+        let quote = strategy.decide(&ctx).unwrap().remove(0);
+        strategy.register_order("yes", &quote).unwrap();
+        let pm_strategies::SelectedStrategy::Maker(maker) = &mut strategy else {
+            unreachable!()
+        };
+        let mut events = MakerEvents::default();
+        let mut account = ctx.execution;
+        events.recheck_account(maker, account.clone());
+        assert_eq!(events.checked_account.as_ref(), Some(&account));
+        account.yes_position_qty = 30.;
+        events.recheck_account(maker, account);
+        assert!(events.checked_account.is_none());
+        assert!(events.order_changed);
+        assert_eq!(maker.retiring_orders().count(), 1);
+    }
 
     #[test]
     fn late_fills_trigger_once_without_a_working_order() {

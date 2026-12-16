@@ -324,6 +324,28 @@ mod tests {
     }
 
     #[test]
+    fn single_order_projection_keeps_other_orders_until_full_reconciliation() {
+        let (mut session, _dir) = fixture(true, false);
+        for id in ["c-1", "c-2"] {
+            session.assembly.state.append(&order(id)).unwrap();
+        }
+        session.sync_order("c-1").unwrap();
+        assert_eq!(session.ledgers["123"].orders().len(), 1);
+        let mut ended = order("c-1");
+        ended.status = RecoveryStatus::Canceled;
+        ended.details.as_mut().unwrap().order_status = OrderEventStatus::Canceled;
+        session.assembly.state.append(&ended).unwrap();
+        session.sync_order("c-1").unwrap();
+        assert_eq!(
+            session.ledgers["123"].orders()["c-1"].status,
+            OrderEventStatus::Canceled
+        );
+        assert_eq!(session.assembly.state.active_records().count(), 1);
+        session.sync_orders().unwrap();
+        assert_eq!(session.ledgers["123"].orders().len(), 2);
+    }
+
+    #[test]
     fn unresolved_recovery_window_survives_refresh_and_restart() {
         use super::super::{account::Account, account_stream::WalletEvent};
         let (mut session, dir, submitted, _) = capture_fixture();
@@ -1949,6 +1971,11 @@ mod tests {
             }
             let position = session.account.positions["123"];
             assert_eq!(session.account.free_collateral, 3.7494);
+            assert_eq!(session.assembly.state.active_records().count(), 1);
+            let session_id = session.assembly.state.session_id;
+            session.assembly.state.session_id += 1;
+            assert!(session.assembly.state.market_needs_verification("123"));
+            session.assembly.state.session_id = session_id;
             assert!(
                 !session.assembly.state.records()["c-1"]
                     .details
@@ -2209,7 +2236,7 @@ impl Session {
         }
         let mut refresh_due = self.last_refresh.elapsed()
             >= if self.account.ready
-                && !self.assembly.state.records().values().any(|r| {
+                && !self.assembly.state.active_records().any(|r| {
                     r.details.as_ref().is_some_and(|d| {
                         d.needs_verification(self.assembly.state.session_id)
                             || (d.pending_cancel
@@ -2297,10 +2324,17 @@ impl Session {
 
     fn dispatch_due_cancels(&mut self) -> Result<()> {
         let now = pm_market_data::time::now_ns();
-        let ids: std::collections::BTreeSet<_> = self
-            .ledgers
-            .values()
-            .flat_map(|ledger| ledger.due_cancels(now))
+        let ids: Vec<_> = self
+            .assembly
+            .state
+            .active_records()
+            .filter(|r| !terminal(r.status))
+            .filter_map(|r| {
+                let ledger = self.ledgers.get(&r.details.as_ref()?.intent.market_id)?;
+                ledger
+                    .cancel_due(&r.client_order_id, now)
+                    .then(|| r.client_order_id.clone())
+            })
             .collect();
 
         for id in ids {
@@ -2379,14 +2413,14 @@ impl Session {
                 }
                 if event.kind == super::account_stream::WalletEventKind::OrderTransactionSuccess {
                     if let Some(id) = event.event_id.as_deref() {
-                        let confirmed = self.assembly.state.records().values().any(|r| {
-                            r.details
-                                .as_ref()
-                                .and_then(|d| d.settlements.get(id))
-                                .is_some_and(|e| {
-                                    e.evidence.verified == Some(super::settlement::Phase::Confirmed)
-                                })
-                        });
+                        let confirmed = event.data["orderHash"]
+                            .as_str()
+                            .and_then(|hash| self.assembly.state.record_by_hash(hash))
+                            .and_then(|r| r.details.as_ref())
+                            .and_then(|d| d.settlements.get(id))
+                            .is_some_and(|e| {
+                                e.evidence.verified == Some(super::settlement::Phase::Confirmed)
+                            });
                         if confirmed {
                             self.account.record_confirmation(id);
                             continue;
@@ -2413,18 +2447,9 @@ impl Session {
             !self.account.projection_invalid,
             "Predict journal projection requires restart"
         );
-        let record = self
-            .assembly
-            .state
-            .records()
-            .values()
-            .find(|record| {
-                record.order_hash.as_deref().is_some_and(|hash| {
-                    event.data["orderHash"]
-                        .as_str()
-                        .is_some_and(|remote| hash.eq_ignore_ascii_case(remote))
-                })
-            })
+        let record = event.data["orderHash"]
+            .as_str()
+            .and_then(|hash| self.assembly.state.record_by_hash(hash))
             .cloned();
         let Some(record) = record else {
             use super::account_stream::WalletEventKind;
@@ -2627,12 +2652,18 @@ impl Session {
             return Ok(Some(update));
         };
         self.revision = self.revision.wrapping_add(1);
-        self.sync_orders()?;
         fill.session = self.assembly.state.session_id;
         let d = record
             .details
             .as_ref()
             .context("Predict order details missing")?;
+        if !self
+            .ledgers
+            .get(&d.intent.market_id)
+            .is_some_and(|l| l.orders().contains_key(&record.client_order_id))
+        {
+            self.sync_order(&record.client_order_id)?;
+        }
         if matches!(
             fill.phase,
             super::settlement::Phase::Confirmed | super::settlement::Phase::Failed
@@ -2732,8 +2763,8 @@ impl Session {
         if let Some(ledger) = self.ledgers.get_mut(&update.market_id) {
             ledger.apply(&update)?;
         }
-        self.account.recompute_available(&self.assembly.state)?;
-        self.sync_orders()?;
+        // candidate 已用同一条 next 算过预留资金。
+        self.sync_order(&next.client_order_id)?;
         if fill.phase == super::settlement::Phase::Confirmed {
             let d = next.details.as_ref().expect("settlement details");
             let entry = &d.settlements[&fill.settlement_id];
@@ -2853,14 +2884,18 @@ impl Session {
             self.lock_deadlines.remove(&next.client_order_id);
         }
         self.account.recompute_available(&self.assembly.state)?;
-        self.sync_orders()?;
+        self.sync_order(&next.client_order_id)?;
         self.account.projection_invalid = false;
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
-    fn sync_balances(&mut self) -> Result<()> {
+    fn sync_balances(&mut self, changed_market: Option<&str>) -> Result<()> {
         for (market_id, ledger) in &mut self.ledgers {
+            if changed_market.is_some_and(|id| id != market_id) {
+                ledger.free_collateral = self.account.free_collateral;
+                continue;
+            }
             let position = |outcome| -> Result<f64> {
                 let token = self
                     .markets
@@ -2896,97 +2931,128 @@ impl Session {
 
     fn sync_orders(&mut self) -> Result<()> {
         for record in self.assembly.state.records().values() {
-            let Some(d) = &record.details else { continue };
-            let ledger = self
-                .ledgers
-                .entry(d.intent.market_id.clone())
-                .or_insert_with(|| {
-                    let mut ledger =
-                        pm_nautilus::ledger::ExecutionLedger::new(d.intent.market_id.clone());
-                    ledger.gtc_cancel_mode = self.cancel_policy.cancel_mode;
-                    ledger.gtc_cancel_after_ns =
-                        (self.cancel_policy.cancel_after_ms * 1_000_000) as i64;
-                    ledger.cancel_retry_ns =
-                        (self.cancel_policy.cancel_retry_interval_ms * 1_000_000) as i64;
-                    ledger
-                });
-            if !ledger.orders().contains_key(&record.client_order_id) {
-                if terminal(record.status) && d.fee_rate_bps.is_none() && d.settlements.is_empty() {
-                    continue;
-                }
-                ledger.register(
-                    record.client_order_id.clone(),
-                    d.intent.clone(),
-                    d.created_at_ns,
-                )?;
-                if self.manual_cancels {
-                    ledger.hold_quote(&record.client_order_id);
-                }
-            }
-            let filled = super::account::units(super::account::net_filled(d)?)?;
-            let previous = ledger.orders()[&record.client_order_id].filled;
-            ledger.apply_observed(
-                &OrderUpdate {
-                    market_id: d.intent.market_id.clone(),
-                    instrument_id: d.intent.instrument_id.clone(),
-                    client_order_id: record.client_order_id.clone(),
-                    status: if d.order_status == pm_contracts::OrderEventStatus::Accepted
-                        && d.execution_evidence.accepted_source.is_none()
-                    {
-                        pm_contracts::OrderEventStatus::Submitted
-                    } else {
-                        d.order_status
-                    },
-                    ts_event_ns: record.updated_at_ns,
-                    ts_init_ns: record.updated_at_ns,
-                    filled_quantity: filled,
-                    fill_correction: (filled < previous).then(|| pm_contracts::FillCorrection {
-                        correction_id: format!(
-                            "projection:{}:{}",
-                            record.updated_at_ns, d.net_filled_wei
-                        ),
-                        expected_filled_quantity: previous,
-                        reason: pm_contracts::FillCorrectionReason::FeeFinalized,
-                    }),
-                    average_fill_price: None,
-                    reason: String::new(),
-                },
-                d.execution_evidence.accepted_source.is_some(),
+            Self::project_order(
+                &mut self.ledgers,
+                &self.cancel_policy,
+                self.manual_cancels,
+                record,
             )?;
-            if !self.manual_cancels && d.execution_evidence.accepted_source.is_some() {
-                ledger.arm_ack_cancel(&record.client_order_id, record.updated_at_ns)?;
+        }
+        self.sync_balances(None)
+    }
+
+    fn sync_order(&mut self, id: &str) -> Result<()> {
+        let record = self
+            .assembly
+            .state
+            .records()
+            .get(id)
+            .context("Predict order missing")?;
+        Self::project_order(
+            &mut self.ledgers,
+            &self.cancel_policy,
+            self.manual_cancels,
+            record,
+        )?;
+        let market = record.details.as_ref().map(|d| d.intent.market_id.clone());
+        self.sync_balances(market.as_deref())
+    }
+
+    fn project_order(
+        ledgers: &mut BTreeMap<String, pm_nautilus::ledger::ExecutionLedger>,
+        policy: &pm_control::GtcSettings,
+        manual_cancels: bool,
+        record: &super::execution_state::PredictRecoveryRecord,
+    ) -> Result<()> {
+        let Some(d) = &record.details else {
+            return Ok(());
+        };
+        let ledger = ledgers
+            .entry(d.intent.market_id.clone())
+            .or_insert_with(|| {
+                let mut ledger =
+                    pm_nautilus::ledger::ExecutionLedger::new(d.intent.market_id.clone());
+                ledger.gtc_cancel_mode = policy.cancel_mode;
+                ledger.gtc_cancel_after_ns = (policy.cancel_after_ms * 1_000_000) as i64;
+                ledger.cancel_retry_ns = (policy.cancel_retry_interval_ms * 1_000_000) as i64;
+                ledger
+            });
+        if !ledger.orders().contains_key(&record.client_order_id) {
+            if terminal(record.status) && d.fee_rate_bps.is_none() && d.settlements.is_empty() {
+                return Ok(());
             }
-            if let Some(command) = &d.execution_evidence.last_command {
-                if command
-                    .attempt
-                    .is_some_and(|n| n > ledger.orders()[&record.client_order_id].cancel_attempts)
-                {
-                    ledger.restore_cancel_dispatch(
-                        &record.client_order_id,
-                        d.execution_evidence.cancel_attempts,
-                        d.execution_evidence
-                            .cancel_dispatched_ns
-                            .unwrap_or(command.ts_init_ns),
-                    )?;
-                }
-                ledger.apply_command(command)?;
-            }
-            if let (Some(received), Some(delay)) = (
-                d.execution_evidence.lock_received_ns,
-                d.execution_evidence.lock_delay_ns,
-            ) {
-                if let Some(at) = i64::try_from(delay)
-                    .ok()
-                    .and_then(|delay| received.checked_add(delay))
-                {
-                    ledger.constrain_cancel(&record.client_order_id, at)?;
-                }
-            }
-            if d.pending_cancel {
-                ledger.plan_cancel(&record.client_order_id, pm_market_data::time::now_ns())?;
+            ledger.register(
+                record.client_order_id.clone(),
+                d.intent.clone(),
+                d.created_at_ns,
+            )?;
+            if manual_cancels {
+                ledger.hold_quote(&record.client_order_id);
             }
         }
-        self.sync_balances()
+        let filled = super::account::units(super::account::net_filled(d)?)?;
+        let previous = ledger.orders()[&record.client_order_id].filled;
+        ledger.apply_observed(
+            &OrderUpdate {
+                market_id: d.intent.market_id.clone(),
+                instrument_id: d.intent.instrument_id.clone(),
+                client_order_id: record.client_order_id.clone(),
+                status: if d.order_status == pm_contracts::OrderEventStatus::Accepted
+                    && d.execution_evidence.accepted_source.is_none()
+                {
+                    pm_contracts::OrderEventStatus::Submitted
+                } else {
+                    d.order_status
+                },
+                ts_event_ns: record.updated_at_ns,
+                ts_init_ns: record.updated_at_ns,
+                filled_quantity: filled,
+                fill_correction: (filled < previous).then(|| pm_contracts::FillCorrection {
+                    correction_id: format!(
+                        "projection:{}:{}",
+                        record.updated_at_ns, d.net_filled_wei
+                    ),
+                    expected_filled_quantity: previous,
+                    reason: pm_contracts::FillCorrectionReason::FeeFinalized,
+                }),
+                average_fill_price: None,
+                reason: String::new(),
+            },
+            d.execution_evidence.accepted_source.is_some(),
+        )?;
+        if !manual_cancels && d.execution_evidence.accepted_source.is_some() {
+            ledger.arm_ack_cancel(&record.client_order_id, record.updated_at_ns)?;
+        }
+        if let Some(command) = &d.execution_evidence.last_command {
+            if command
+                .attempt
+                .is_some_and(|n| n > ledger.orders()[&record.client_order_id].cancel_attempts)
+            {
+                ledger.restore_cancel_dispatch(
+                    &record.client_order_id,
+                    d.execution_evidence.cancel_attempts,
+                    d.execution_evidence
+                        .cancel_dispatched_ns
+                        .unwrap_or(command.ts_init_ns),
+                )?;
+            }
+            ledger.apply_command(command)?;
+        }
+        if let (Some(received), Some(delay)) = (
+            d.execution_evidence.lock_received_ns,
+            d.execution_evidence.lock_delay_ns,
+        ) {
+            if let Some(at) = i64::try_from(delay)
+                .ok()
+                .and_then(|delay| received.checked_add(delay))
+            {
+                ledger.constrain_cancel(&record.client_order_id, at)?;
+            }
+        }
+        if d.pending_cancel {
+            ledger.plan_cancel(&record.client_order_id, pm_market_data::time::now_ns())?;
+        }
+        Ok(())
     }
 
     pub async fn prepare_market(&mut self, m: &PredictMarket, now: i64) -> Result<()> {
@@ -3048,8 +3114,7 @@ impl Session {
     pub fn replay(&self, market_id: &str) -> Result<Vec<(TradeIntent, OrderUpdate)>> {
         self.assembly
             .state
-            .records()
-            .values()
+            .active_records()
             .filter_map(|record| {
                 let d = record.details.as_ref()?;
                 if d.intent.market_id != market_id || terminal(record.status) {
@@ -3174,8 +3239,7 @@ impl Session {
         let ids: Vec<_> = self
             .assembly
             .state
-            .records()
-            .values()
+            .active_records()
             .filter(|r| !terminal(r.status))
             .map(|r| r.client_order_id.clone())
             .collect();
@@ -3241,8 +3305,7 @@ impl Session {
         let ids: Vec<_> = self
             .assembly
             .state
-            .records()
-            .values()
+            .active_records()
             .filter(|r| {
                 !terminal(r.status)
                     && r.details

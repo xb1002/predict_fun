@@ -345,22 +345,22 @@ impl Session {
                     .market_needs_verification(&intent.market_id),
                 "market_requires_verification"
             );
-            let snapshot = self.account.snapshot(
-                context,
-                [
-                    p.metadata.token(Outcome::Yes),
-                    p.metadata.token(Outcome::No),
-                ],
-                &self.assembly.state,
-                now,
-            )?;
             if intent.side == OrderSide::Buy {
                 ensure!(
                     super::super::account::units(p.order.order.makerAmount)?
-                        <= snapshot.free_collateral,
+                        <= self.account.free_collateral,
                     "insufficient_free_collateral"
                 );
             } else {
+                let snapshot = self.account.snapshot(
+                    context,
+                    [
+                        p.metadata.token(Outcome::Yes),
+                        p.metadata.token(Outcome::No),
+                    ],
+                    &self.assembly.state,
+                    now,
+                )?;
                 let (qty, pending) = if intent.outcome == Outcome::Yes {
                     (snapshot.yes_position_qty, snapshot.pending_reduce_yes_qty)
                 } else {
@@ -473,7 +473,7 @@ impl Session {
         self.account.recompute_available(&self.assembly.state)?;
         telemetry::diagnostic("predict_submit", id, "account_recomputed");
         self.install_market(intent.market_id.clone(), p.metadata)?;
-        self.sync_orders()?;
+        self.sync_order(id)?;
         self.revision = self.revision.wrapping_add(1);
         let dispatched_ns = pm_market_data::time::now_ns();
         let rest = self.rest.clone();
@@ -575,27 +575,28 @@ impl Session {
         Ok(())
     }
 
-    fn refresh_deadlines(&mut self) {
-        for (id, r) in self.assembly.state.records() {
-            let Some(d) = &r.details else { continue };
-            let e = &d.execution_evidence;
-            if e.cancel_attempts > 0 && !terminal(r.status) {
-                self.cancel_backoff.entry(id.clone()).or_insert_with(|| {
-                    CancelGate::RetryAt(retry_at(
-                        self.cancel_policy.cancel_retry_interval_ms,
-                        e.cancel_attempts,
-                    ))
-                });
-            }
-            if let (Some(received), Some(delay)) = (e.lock_received_ns, e.lock_delay_ns) {
-                if self
-                    .lock_deadlines
-                    .get(id)
-                    .is_none_or(|(old, _)| *old != received)
-                {
-                    if let Some(at) = Instant::now().checked_add(Duration::from_nanos(delay)) {
-                        self.lock_deadlines.insert(id.clone(), (received, at));
-                    }
+    fn refresh_deadline(&mut self, id: &str) {
+        let Some(r) = self.assembly.state.records().get(id) else {
+            return;
+        };
+        let Some(d) = &r.details else { return };
+        let e = &d.execution_evidence;
+        if e.cancel_attempts > 0 && !terminal(r.status) {
+            self.cancel_backoff.entry(id.into()).or_insert_with(|| {
+                CancelGate::RetryAt(retry_at(
+                    self.cancel_policy.cancel_retry_interval_ms,
+                    e.cancel_attempts,
+                ))
+            });
+        }
+        if let (Some(received), Some(delay)) = (e.lock_received_ns, e.lock_delay_ns) {
+            if self
+                .lock_deadlines
+                .get(id)
+                .is_none_or(|(old, _)| *old != received)
+            {
+                if let Some(at) = Instant::now().checked_add(Duration::from_nanos(delay)) {
+                    self.lock_deadlines.insert(id.into(), (received, at));
                 }
             }
         }
@@ -638,7 +639,6 @@ impl Session {
         ) {
             return Ok(());
         }
-        self.sync_orders()?;
         let record = self
             .assembly
             .state
@@ -652,14 +652,27 @@ impl Session {
             .details
             .as_ref()
             .context("Predict cancel details missing")?;
+        if !self
+            .ledgers
+            .get(&details.intent.market_id)
+            .is_some_and(|l| l.orders().contains_key(id))
+        {
+            Self::project_order(
+                &mut self.ledgers,
+                &self.cancel_policy,
+                self.manual_cancels,
+                record,
+            )?;
+        }
         let ledger = self
             .ledgers
             .get_mut(&details.intent.market_id)
             .context("Predict cancel ledger missing")?;
         // 先在内存中排期。能发送时由 begin_cancel 在同一条恢复记录中保存意图和派发证据。
         ledger.plan_cancel(id, pm_market_data::time::now_ns())?;
-        self.refresh_deadlines();
         let now = pm_market_data::time::now_ns();
+        let due = ledger.cancel_due(id, now);
+        self.refresh_deadline(id);
         // 每个在途请求预留结果观察槽，禁止记下派发后因观察队列已满而未发送。
         if self.requests.len() >= MAX_REQUESTS
             || self.command_updates.len() + self.requests.len() + 2 > 128
@@ -672,10 +685,7 @@ impl Session {
             || self.cancel_backoff.get(id).is_some_and(
                 |gate| !matches!(gate, CancelGate::RetryAt(at) if *at <= Instant::now()),
             )
-            || !self
-                .ledgers
-                .values()
-                .any(|l| l.due_cancels(now).iter().any(|i| i == id))
+            || !due
         {
             return self.mark_cancel_pending(id);
         }
@@ -947,8 +957,8 @@ impl Session {
                     )?;
                     self.revision = self.revision.wrapping_add(1);
                     self.account.recompute_available(&self.assembly.state)?;
-                    self.refresh_deadlines();
-                    self.sync_orders()?;
+                    self.refresh_deadline(&identity.client_order_id);
+                    self.sync_order(&identity.client_order_id)?;
                     let record = &self.assembly.state.records()[&identity.client_order_id];
                     if record
                         .details

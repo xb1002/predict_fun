@@ -2,7 +2,7 @@ use crate::telemetry;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::Write,
     path::Path,
@@ -56,6 +56,8 @@ pub struct PredictExecutionState {
     #[cfg(test)]
     pub(crate) journal_syncs: usize,
     records: BTreeMap<String, PredictRecoveryRecord>,
+    by_hash: HashMap<String, String>,
+    active: BTreeSet<String>,
     write_failed: bool,
     transactions: BTreeMap<String, ChainRecord>,
     audit_records: Option<Vec<PredictRecoveryRecord>>,
@@ -84,6 +86,19 @@ pub struct PredictRecoveryRecord {
     pub status: RecoveryStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<OrderDetails>,
+}
+
+impl PredictRecoveryRecord {
+    // 终态后的临时成交仍占用资金，断线后还会变成待核对成交。
+    fn needs_tracking(&self, session: i64) -> bool {
+        !super::account::terminal(self.status)
+            || self.details.as_ref().is_some_and(|d| {
+                d.needs_verification(session)
+                    || d.settlements
+                        .values()
+                        .any(|e| e.phase == super::settlement::Phase::Provisional)
+            })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -276,12 +291,14 @@ impl PredictExecutionState {
             } else {
                 BTreeMap::new()
             };
-        let mut retired_hashes = std::collections::HashSet::new();
+        let mut by_hash = HashMap::new();
         for (id, r) in &retired {
             r.validate()?;
             ensure!(
                 id == &r.client_order_id
-                    && retired_hashes.insert(r.order_hash.to_ascii_lowercase()),
+                    && by_hash
+                        .insert(r.order_hash.to_ascii_lowercase(), id.clone())
+                        .is_none(),
                 "Predict retired identity duplicate"
             );
         }
@@ -355,8 +372,23 @@ impl PredictExecutionState {
             fs::rename(&pending, &marker)?;
             pm_archive::files::sync_parent(&marker)?;
         }
+        let session_id = pm_market_data::time::now_ns();
+        let mut active = BTreeSet::new();
+        for (id, record) in &records {
+            if let Some(hash) = &record.order_hash {
+                ensure!(
+                    by_hash
+                        .insert(hash.to_ascii_lowercase(), id.clone())
+                        .is_none(),
+                    "Predict recovery hash already reserved"
+                );
+            }
+            if record.needs_tracking(session_id) {
+                active.insert(id.clone());
+            }
+        }
         Ok(Self {
-            session_id: pm_market_data::time::now_ns(),
+            session_id,
             _lock: lock,
             chain_id: identity.chain_id,
             journal,
@@ -365,6 +397,8 @@ impl PredictExecutionState {
             #[cfg(test)]
             journal_syncs: 0,
             records,
+            by_hash,
+            active,
             write_failed: false,
             transactions,
             audit_records: None,
@@ -376,8 +410,20 @@ impl PredictExecutionState {
         &self.records
     }
 
+    pub(super) fn active_records(&self) -> impl Iterator<Item = &PredictRecoveryRecord> {
+        self.active.iter().map(|id| &self.records[id])
+    }
+
+    pub(super) fn id_by_hash(&self, hash: &str) -> Option<&String> {
+        self.by_hash.get(&hash.to_ascii_lowercase())
+    }
+
+    pub(super) fn record_by_hash(&self, hash: &str) -> Option<&PredictRecoveryRecord> {
+        self.records.get(self.id_by_hash(hash)?)
+    }
+
     pub(super) fn market_needs_verification(&self, market_id: &str) -> bool {
-        self.records.values().any(|r| {
+        self.active_records().any(|r| {
             r.details.as_ref().is_some_and(|d| {
                 d.intent.market_id == market_id && d.needs_verification(self.session_id)
             })
@@ -432,11 +478,7 @@ impl PredictExecutionState {
 
     pub fn reserve(&mut self, record: &PredictRecoveryRecord) -> Result<()> {
         ensure!(
-            !self
-                .retired
-                .values()
-                .any(|r| r.client_order_id == record.client_order_id
-                    || Some(&r.order_hash) == record.order_hash.as_ref()),
+            !self.retired.contains_key(&record.client_order_id),
             "Predict retired order cannot be reserved again"
         );
         ensure!(
@@ -448,14 +490,7 @@ impl PredictExecutionState {
             "Predict client id already reserved"
         );
         ensure!(
-            !self
-                .records
-                .values()
-                .any(|r| r.order_hash == record.order_hash),
-            "Predict hash already reserved"
-        );
-        ensure!(
-            !self.records.values().any(|r| r.details.is_none()
+            !self.active_records().any(|r| r.details.is_none()
                 && matches!(
                     r.status,
                     RecoveryStatus::Prepared | RecoveryStatus::Submitted | RecoveryStatus::Unknown
@@ -524,11 +559,20 @@ impl PredictExecutionState {
             retired.check_record(record)?;
             return Ok(());
         }
-        if let Some(previous) = self.records.get(&record.client_order_id) {
+        let id = &record.client_order_id;
+        let mut new_hash = None;
+        if let Some(previous) = self.records.get(id) {
             ensure!(
                 previous.order_hash == record.order_hash,
                 "Predict recovery identity changed"
             );
+        } else if let Some(hash) = &record.order_hash {
+            let hash = hash.to_ascii_lowercase();
+            ensure!(
+                !self.by_hash.contains_key(&hash),
+                "Predict hash already reserved"
+            );
+            new_hash = Some(hash);
         }
         telemetry::diagnostic("predict_state", &record.client_order_id, "validated");
         self.write_failed = true;
@@ -553,8 +597,15 @@ impl PredictExecutionState {
             self.sync_journal(&file)?;
             telemetry::diagnostic("predict_state", &record.client_order_id, "synced");
         }
-        self.records
-            .insert(record.client_order_id.clone(), record.clone());
+        if let Some(hash) = new_hash {
+            self.by_hash.insert(hash, id.clone());
+        }
+        if record.needs_tracking(self.session_id) {
+            self.active.insert(id.clone());
+        } else {
+            self.active.remove(id);
+        }
+        self.records.insert(id.clone(), record.clone());
         if let Some(records) = &mut self.audit_records {
             records.push(record.clone());
         }
@@ -887,6 +938,21 @@ mod tests {
             })
             .unwrap();
         state.reserve(&next).unwrap();
+        drop(state);
+        let mut state = PredictExecutionState::open(dir.path(), &identity()).unwrap();
+        assert_eq!(state.active_records().collect::<Vec<_>>(), [&next]);
+        let upper_hash = format!("0x{}", "AB".repeat(32));
+        assert_eq!(
+            state.record_by_hash(&upper_hash).unwrap().status,
+            RecoveryStatus::Rejected
+        );
+        let duplicate = PredictRecoveryRecord {
+            client_order_id: "order-3".into(),
+            order_hash: Some(upper_hash),
+            ..next.clone()
+        };
+        assert!(state.append(&duplicate).is_err());
+        assert_eq!(state.active_records().count(), 1);
         drop(state);
         let mut file = OpenOptions::new()
             .append(true)

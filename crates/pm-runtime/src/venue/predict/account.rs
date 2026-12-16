@@ -341,10 +341,12 @@ impl Account {
     ) -> Result<()> {
         use super::settlement::Phase;
         let mut reserved = U256::ZERO;
-        for r in state.records().values().map(|r| {
-            next.filter(|n| n.client_order_id == r.client_order_id)
-                .unwrap_or(r)
-        }) {
+        // 迟到成交可能重新占用已经退出活跃集合的订单，候选记录必须恰好计算一次。
+        for r in state
+            .active_records()
+            .filter(|r| next.is_none_or(|n| n.client_order_id != r.client_order_id))
+            .chain(next)
+        {
             let Some(d) = &r.details else { continue };
             if d.intent.side != OrderSide::Buy {
                 if d.needs_verification(state.session_id) {
@@ -390,14 +392,8 @@ impl Account {
                     .context("Predict provisional reservation overflow")?;
             }
         }
-        let known: HashSet<_> = state
-            .records()
-            .values()
-            .filter_map(|r| r.order_hash.as_ref())
-            .map(|hash| hash.to_ascii_lowercase())
-            .collect();
         for (hash, order) in &self.orders {
-            if known.contains(hash) || order.status != "OPEN" || order.side() != 0 {
+            if state.record_by_hash(hash).is_some() || order.status != "OPEN" || order.side() != 0 {
                 continue;
             }
             let amount = integer(&order.amount)?;
@@ -656,11 +652,6 @@ impl Account {
             }
             match_ids.push(id);
         }
-        let known: HashSet<_> = state
-            .records()
-            .values()
-            .filter_map(|r| r.order_hash.as_ref().map(|h| h.to_ascii_lowercase()))
-            .collect();
         let mut orders = BTreeMap::new();
         let mut external = 0;
         let mut reserved = U256::ZERO;
@@ -676,7 +667,7 @@ impl Account {
                     .is_none(),
                 "Predict duplicate open order"
             );
-            if !known.contains(&order.hash().to_ascii_lowercase()) {
+            if state.record_by_hash(order.hash()).is_none() {
                 external += 1;
             }
             if order.side() == 0 {
@@ -1223,9 +1214,14 @@ impl Account {
         let mut pending = [0.; 2];
         let mut reduce = [0.; 2];
         let mut pending_close = false;
-        for record in state.records().values().filter(|r| !terminal(r.status)) {
+        let mut opening_allowed = self.fresh(now);
+        for record in state.active_records() {
             let Some(d) = &record.details else { continue };
             if d.intent.market_id != context.market_id {
+                continue;
+            }
+            opening_allowed &= !d.needs_verification(state.session_id);
+            if terminal(record.status) {
                 continue;
             }
             let index = if d.intent.outcome == pm_contracts::Outcome::Yes {
@@ -1241,14 +1237,8 @@ impl Account {
                 pending_close = true;
             }
         }
-        let known: HashSet<_> = state
-            .records()
-            .values()
-            .filter_map(|r| r.order_hash.as_ref())
-            .map(|hash| hash.to_ascii_lowercase())
-            .collect();
         for (hash, order) in &self.orders {
-            if known.contains(hash)
+            if state.record_by_hash(hash).is_some()
                 || order.status != "OPEN"
                 || order.market_id.to_string() != context.market_id
             {
@@ -1276,8 +1266,7 @@ impl Account {
             pending_yes_qty: pending[0],
             pending_no_qty: pending[1],
             free_collateral: self.free_collateral,
-            opening_allowed: self.fresh(now)
-                && !state.market_needs_verification(&context.market_id),
+            opening_allowed,
             pending_close,
             pending_reduce_yes_qty: reduce[0],
             pending_reduce_no_qty: reduce[1],

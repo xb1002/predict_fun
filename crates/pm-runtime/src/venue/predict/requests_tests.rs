@@ -789,7 +789,7 @@ async fn known_lock_survives_ack_and_manual_cancel_but_not_other_market() {
     until(&mut session, |s| s.requests.is_empty()).await;
     assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
     session.lock_deadlines.clear();
-    session.refresh_deadlines();
+    session.refresh_deadline("c-1");
     assert!(session.lock_deadlines["c-1"].1 > Instant::now());
 }
 

@@ -484,13 +484,17 @@ impl ExecutionLedger {
     pub fn due_cancels(&self, now: i64) -> Vec<String> {
         self.active_order_ids()
             .iter()
-            .filter(|id| {
-                let order = &self.orders[*id];
-                order.cancel_at.is_some_and(|at| at <= now)
-                    && order.cancel_not_before_ns.is_none_or(|at| at <= now)
-            })
+            .filter(|id| self.cancel_due(id, now))
             .cloned()
             .collect()
+    }
+
+    pub fn cancel_due(&self, id: &str, now: i64) -> bool {
+        self.orders.get(id).is_some_and(|order| {
+            !terminal(order.status)
+                && order.cancel_at.is_some_and(|at| at <= now)
+                && order.cancel_not_before_ns.is_none_or(|at| at <= now)
+        })
     }
     fn active_order_ids(&self) -> std::cell::Ref<'_, std::collections::BTreeSet<String>> {
         let mut active = self.active_orders.borrow_mut();
