@@ -2291,10 +2291,22 @@ impl Session {
         }
     }
 
+    pub(super) fn flush_idle_controls(&mut self) -> Result<()> {
+        if self.preparing_quotes.is_empty() {
+            self.assembly.state.flush_control()?;
+        }
+        Ok(())
+    }
+
     pub async fn poll(&mut self) -> Result<Vec<OrderUpdate>> {
-        self.assembly.state.flush_accept()?;
+        let preparing = !self.preparing_quotes.is_empty();
+        self.flush_idle_controls()?;
         let mut updates = self.apply_stream_messages()?;
         updates.extend(self.poll_requests()?);
+        // 仅给本轮补单一次合并机会，准备失败或仍未完成也要同步。
+        if preparing {
+            self.assembly.state.flush_control()?;
+        }
         if !updates.is_empty() && !self.refresh_deferred {
             if updates.iter().any(|u| {
                 (!self.manual_cancels && u.status == pm_contracts::OrderEventStatus::Accepted)
@@ -2958,15 +2970,7 @@ impl Session {
         next: &super::execution_state::PredictRecoveryRecord,
     ) -> Result<()> {
         self.account.projection_invalid = true;
-        if next
-            .details
-            .as_ref()
-            .is_some_and(|d| d.order_status == pm_contracts::OrderEventStatus::Accepted)
-        {
-            self.assembly.state.append_accept(next)?;
-        } else {
-            self.assembly.state.append(next)?;
-        }
+        self.assembly.state.append_control(next)?;
         self.account.recompute_available(&self.assembly.state)?;
         self.sync_order(&next.client_order_id)?;
         self.account.projection_invalid = false;

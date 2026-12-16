@@ -426,7 +426,6 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     }
                     if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"predict_order_update","execution_semantics_version":2,"accepted_source":session.assembly.state.records().get(&update.client_order_id).and_then(|r|r.details.as_ref()).and_then(|d|d.execution_evidence.accepted_source.as_deref()),"run_id":run_id,"update":update}))?;}}
             }
-            if let Some(session)=&mut execution {session.assembly.state.flush_accept()?;}
             // 先撤回失效报价并处理执行回报，再启动唯一的补柱任务。退出作用域自动中止下载。
             if repairing && backfill.is_empty() {
                 backfill.spawn(backfill_bars(config.clone(), pricing.required_history_rows(),
@@ -606,6 +605,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     }
                 }
             }
+            if let Some(session)=&mut execution {session.flush_idle_controls()?;}
         }
         if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"run_stopped","run_id":run_id,"timestamp_ns":pm_market_data::time::now_ns(),"cancel_open_orders":true}))?;}
         if let (Some(r),Some(s))=(&recorder,&mut execution) {s.cancel_all().await?;economics.record(r,&config,&run_id,&mut s.account,&mut s.assembly.state,pm_market_data::time::now_ns())?;}

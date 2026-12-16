@@ -520,22 +520,38 @@ impl PredictExecutionState {
         self.write_record(record, false)
     }
 
-    pub(super) fn append_accept(&mut self, record: &PredictRecoveryRecord) -> Result<()> {
-        // 仅已持久化交易所订单号的纯确认可以和本轮撤单合并同步。
+    pub(super) fn append_control(&mut self, record: &PredictRecoveryRecord) -> Result<()> {
+        // 空撤在补单前崩溃时最多恢复为待撤，补单的 reserve 会先同步两条记录。
+        use pm_contracts::OrderEventStatus;
         let previous = self
             .records
             .get(&record.client_order_id)
             .and_then(|r| r.details.as_ref());
-        let defer = record.status == RecoveryStatus::Accepted
-            && record.details.as_ref().is_some_and(|d| {
-                d.order_status == pm_contracts::OrderEventStatus::Accepted
-                    && d.order_id.is_some()
-                    && previous.is_some_and(|old| old.order_id == d.order_id)
+        let defer = previous
+            .zip(record.details.as_ref())
+            .is_some_and(|(old, d)| {
+                if d.order_id.is_none() || old.order_id != d.order_id {
+                    return false;
+                }
+                match (record.status, d.order_status) {
+                    (RecoveryStatus::Accepted, OrderEventStatus::Accepted) => true,
+                    (RecoveryStatus::Canceled, OrderEventStatus::Canceled) => {
+                        !self.sync_on_terminal
+                            && old.pending_cancel
+                            && d.intent.post_only
+                            && d.filled_wei == "0"
+                            && d.settlements.is_empty()
+                            && d.applied_settlement_ids.is_empty()
+                            && d.execution_evidence.match_hold_until_ns.is_none()
+                            && !d.needs_verification(self.session_id)
+                    }
+                    _ => false,
+                }
             });
         self.write_record(record, defer)
     }
 
-    pub(super) fn flush_accept(&mut self) -> Result<()> {
+    pub(super) fn flush_control(&mut self) -> Result<()> {
         if self.sync_on_terminal {
             return Ok(());
         }

@@ -523,6 +523,46 @@ async fn maker_receipt_allows_cancel_before_ack_but_keeps_reservation_until_conf
 }
 
 #[tokio::test]
+async fn empty_maker_cancel_shares_one_sync_with_replacement_or_flushes_when_idle() {
+    for replace in [true, false] {
+        let (mut session, dir, _, _) = super::super::tests::capture_fixture();
+        let server = server(&mut session).await;
+        *server.state.removal.lock().unwrap() = "removed".into();
+        let (_, id) = start_maker(&mut session);
+        until(&mut session, |s| s.requests.is_empty()).await;
+        session.start_cancel(&id).unwrap();
+        until(&mut session, |s| s.requests.is_empty()).await;
+        let before = session.assembly.state.journal_syncs;
+        let updates = deliver(&mut session, maker_control(&server, "orderCancelled"));
+        assert_eq!(updates[0].status, OrderEventStatus::Canceled);
+        assert_eq!(session.assembly.state.journal_syncs, before);
+        let replacement = replace.then(|| start_maker(&mut session).1);
+        session.flush_idle_controls().unwrap();
+        if replace {
+            assert_eq!(session.assembly.state.journal_syncs, before);
+            session.wait_for_activity().await;
+            let updates = session.poll().await.unwrap();
+            assert_eq!(updates[0].reason, "local_dispatched");
+        }
+        assert_eq!(session.assembly.state.journal_syncs, before + 1);
+        let identity = serde_json::from_slice(
+            &std::fs::read(dir.path().join("predict-execution.json")).unwrap(),
+        )
+        .unwrap();
+        drop(session);
+        let reopened = super::super::super::execution_state::PredictExecutionState::open(
+            dir.path(),
+            &identity,
+        )
+        .unwrap();
+        assert_eq!(reopened.records()[&id].status, RecoveryStatus::Canceled);
+        if let Some(next) = replacement {
+            assert!(reopened.records()[&next].order_hash.is_some());
+        }
+    }
+}
+
+#[tokio::test]
 async fn retiring_during_post_cancels_on_receipt_and_buffers_early_wallet_cancel() {
     let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
     let server = server(&mut session).await;
@@ -1130,7 +1170,7 @@ async fn terminal_sync_skips_submit_ack_and_cancel_until_confirmed() {
         deliver(&mut session, event.clone())[0].status,
         OrderEventStatus::Accepted
     );
-    session.assembly.state.flush_accept().unwrap();
+    session.assembly.state.flush_control().unwrap();
     session.start_cancel(&id).unwrap();
     until(&mut session, |s| s.requests.is_empty()).await;
     assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
