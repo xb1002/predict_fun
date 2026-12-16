@@ -5,16 +5,57 @@ use pm_strategies::{
     SelectedStrategy, StrategyState, SymmetricMakerV1Config, SymmetricMakerV1Strategy,
 };
 
+fn two_sided_config() -> SymmetricMakerV1Config {
+    SymmetricMakerV1Config {
+        start_edge: 0.05,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn midpoint_band_uses_final_price_and_retires_quotes_outside_ten_cents() {
+    let mut maker = SymmetricMakerV1Strategy::new(Default::default()).unwrap();
+    assert!(maker.decide(&common::context(0.5, 0.5)).unwrap().is_empty());
+    let orders = maker.decide(&common::context(0.44, 0.44)).unwrap();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].outcome, Outcome::No);
+
+    let mut ctx = common::context(0.55, 0.55);
+    ctx.market.yes_ask = 0.51;
+    ctx.market.no_bid = 0.49;
+    ctx.market.tick_size = Some(0.001);
+    let orders = maker.decide(&ctx).unwrap();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].outcome, Outcome::Yes);
+    assert_eq!(orders[0].limit_price, Some(0.40));
+    maker.register_order("yes", &orders[0]).unwrap();
+    maker
+        .on_order_update(&common::update(OrderEventStatus::Accepted, "yes", 100))
+        .unwrap();
+    ctx.market.yes_ask = 0.511;
+    ctx.market.no_bid = 0.489;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert_eq!(maker.cancel_orders(), ["yes"]);
+}
+
 #[test]
 fn minimum_buy_value_filters_only_the_undersized_side_without_sizing_up() {
-    let mut maker = SymmetricMakerV1Strategy::new(Default::default()).unwrap();
-    for (fair, allowed) in [(0.30, Outcome::No), (0.70, Outcome::Yes)] {
-        let orders = maker.decide(&common::context(fair, fair)).unwrap();
+    let mut maker = SymmetricMakerV1Strategy::new(two_sided_config()).unwrap();
+    let context = |fair, bid: f64| {
+        let mut ctx = common::context(fair, fair);
+        ctx.market.yes_bid = bid;
+        ctx.market.yes_ask = bid + 0.01;
+        ctx.market.no_bid = 1. - ctx.market.yes_ask;
+        ctx.market.no_ask = 1. - bid;
+        ctx
+    };
+    for (fair, bid, allowed) in [(0.24, 0.24, Outcome::No), (0.76, 0.75, Outcome::Yes)] {
+        let orders = maker.decide(&context(fair, bid)).unwrap();
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].outcome, allowed);
         assert_eq!(orders[0].quantity, 5.0);
     }
-    let orders = maker.decide(&common::context(0.35, 0.35)).unwrap();
+    let orders = maker.decide(&context(0.25, 0.24)).unwrap();
     assert_eq!(orders.len(), 2);
     assert_eq!(orders[0].limit_price, Some(0.20));
     assert_eq!(orders[0].quantity, 5.0);
@@ -22,7 +63,7 @@ fn minimum_buy_value_filters_only_the_undersized_side_without_sizing_up() {
 
 #[test]
 fn reduced_cap_retires_only_the_excess_side_at_an_unchanged_price() {
-    let mut maker = SymmetricMakerV1Strategy::new(Default::default()).unwrap();
+    let mut maker = SymmetricMakerV1Strategy::new(two_sided_config()).unwrap();
     let mut ctx = common::context(0.5, 0.5);
     for order in maker.decide(&ctx).unwrap() {
         let id = if order.outcome == Outcome::Yes {
@@ -43,7 +84,7 @@ fn reduced_cap_retires_only_the_excess_side_at_an_unchanged_price() {
     ] {
         let mut changed = SymmetricMakerV1Strategy::new(SymmetricMakerV1Config {
             net_cap: 20.,
-            ..Default::default()
+            ..two_sided_config()
         })
         .unwrap();
         changed.restore_state(maker.snapshot_state()).unwrap();
@@ -59,13 +100,13 @@ fn reduced_cap_retires_only_the_excess_side_at_an_unchanged_price() {
 #[test]
 fn smaller_order_size_preserves_original_fills_and_reserves_until_terminal() {
     let mut ctx = common::context(0.5, 0.5);
-    let mut maker = SymmetricMakerV1Strategy::new(Default::default()).unwrap();
+    let mut maker = SymmetricMakerV1Strategy::new(two_sided_config()).unwrap();
     let order = maker.decide(&ctx).unwrap().remove(0);
     let mut changed = SelectedStrategy::Maker(
         SymmetricMakerV1Strategy::new(SymmetricMakerV1Config {
             order_quantity: 4.,
             net_cap: 8.,
-            ..Default::default()
+            ..two_sided_config()
         })
         .unwrap(),
     );

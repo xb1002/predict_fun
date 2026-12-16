@@ -118,7 +118,10 @@ fn quote(fair: f64, bid: f64, ask: f64, tick: f64, edge: f64) -> Option<f64> {
     let raw = ((fair - edge) / tick + 1e-12).floor() * tick;
     let price = (raw.min(bid + tick).min(ask - tick) / tick + 1e-12).floor() * tick;
     let price = (price * 1e12).round() / 1e12;
-    (price >= tick - 1e-12 && price < ask && price < 1.0).then_some(price)
+    // 固定 10 美分，按最终挂单价过滤，不向中间价抬价牺牲 edge。
+    let mid = (bid + ask) / 2.0;
+    (price >= tick - 1e-12 && price < ask && price < 1.0 && (price - mid).abs() <= 0.10 + 1e-12)
+        .then_some(price)
 }
 
 impl SymmetricMakerV1Strategy {

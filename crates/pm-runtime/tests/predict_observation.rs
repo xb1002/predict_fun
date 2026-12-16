@@ -64,8 +64,16 @@ fn live_paused_keeps_fair_context_but_emits_no_new_candidates() {
 
 #[test]
 fn pausing_live_maker_retires_both_sides_without_releasing_orders() {
-    let mut strategy =
-        pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V1, None).unwrap();
+    let mut strategy = pm_strategies::create_strategy(
+        pm_strategies::SYMMETRIC_MAKER_V1,
+        Some(pm_strategies::StrategyConfig::Maker(
+            pm_strategies::SymmetricMakerV1Config {
+                start_edge: 0.05,
+                ..Default::default()
+            },
+        )),
+    )
+    .unwrap();
     let context = common::context(0.5, 0.5);
     let (orders, _) = observation::decide_for_mode(&mut strategy, &context, true, true).unwrap();
     assert_eq!(orders.len(), 2);
