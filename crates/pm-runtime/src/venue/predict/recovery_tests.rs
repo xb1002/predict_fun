@@ -1,6 +1,7 @@
 use super::super::{
     account::{Account, integer},
     account_stream::{AccountStreamMessage, WalletEvent},
+    execution_state::RecoveryStatus,
     recovery::ReadRequest,
 };
 use super::*;
@@ -375,6 +376,41 @@ async fn cancel_harness(session: &mut Session, submitted: &Value, status: &str) 
     session.wait_for_activity().await;
     session.poll_requests().unwrap();
     h
+}
+
+#[tokio::test]
+async fn stream_recovery_skips_empty_cancels_but_checks_active_and_reappearing_orders() {
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    let h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
+    session.account.freeze();
+    session.refresh().await.unwrap();
+    assert_eq!(h.remote.lock().unwrap().lookups, 1);
+    assert_eq!(
+        session.assembly.state.records()["c-1"].status,
+        RecoveryStatus::Canceled
+    );
+
+    // 重连期间没有成交证据，无需对每笔已撤的零成交单再发一次 GET。
+    session.account.freeze();
+    session.refresh().await.unwrap();
+    assert_eq!(h.remote.lock().unwrap().lookups, 1);
+
+    // 即使订单已撤，迟到的成交仍应触发按哈希复核。
+    h.remote.lock().unwrap().matches = None;
+    let data = ReadRequest::new(&session.account, &session.assembly.state)
+        .unwrap()
+        .read(
+            session.rest.clone(),
+            session.rpc.clone(),
+            session.wallet.trading_account(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.remote.lock().unwrap().lookups, 2);
+    assert!(
+        data.remote
+            .contains_key(submitted["orderHash"].as_str().unwrap())
+    );
 }
 
 #[tokio::test]

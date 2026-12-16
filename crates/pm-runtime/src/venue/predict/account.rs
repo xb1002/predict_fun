@@ -41,7 +41,7 @@ pub struct Account {
     pub confirmed_fills: Vec<ConfirmedFill>,
     matches_watermark_ns: i64,
     recovery_since_ns: Option<i64>,
-    unresolved_orders: BTreeMap<String, i64>,
+    pub(super) unresolved_orders: BTreeMap<String, i64>,
     pub(crate) token_contracts: BTreeMap<String, Address>,
     inventory_sequence: u64,
     pub(crate) last_inventory_adjustment: Option<super::inventory::InventoryAdjustment>,

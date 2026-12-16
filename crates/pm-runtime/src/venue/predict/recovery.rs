@@ -114,7 +114,8 @@ impl ReadRequest {
         let mut known = HashSet::new();
         for r in state.records().values() {
             let Some(hash) = &r.order_hash else { continue };
-            known.insert(hash.to_ascii_lowercase());
+            let hash = hash.to_ascii_lowercase();
+            known.insert(hash.clone());
             let needs = r.details.as_ref().is_some_and(|d| {
                 (integer(&d.filled_wei).is_ok_and(|v| v > U256::ZERO)
                     && d.applied_settlement_ids.is_empty())
@@ -123,12 +124,23 @@ impl ReadRequest {
                         .any(|e| e.phase == super::settlement::Phase::Provisional)
                     || d.needs_verification(state.session_id)
             });
+            // 断流或重启不能逐笔重查全部历史空撤单，否则一轮对账会耗尽整个限频窗口。
+            // 保留 known 中的哈希，迟到的 matches 仍会将该订单加入查询集合。
+            let empty_cancel = r.status == super::execution_state::RecoveryStatus::Canceled
+                && !account.unresolved_orders.contains_key(&hash)
+                && r.details.as_ref().is_some_and(|d| {
+                    d.filled_wei == "0"
+                        && d.net_filled_wei == "0"
+                        && d.settlements.is_empty()
+                        && d.applied_settlement_ids.is_empty()
+                        && !d.pending_cancel
+                });
             if account.updated_at_ns == 0
-                || account.stream_fill_recovery_required
+                || (account.stream_fill_recovery_required && !empty_cancel)
                 || !terminal(r.status)
                 || needs
             {
-                hashes.insert(hash.to_ascii_lowercase());
+                hashes.insert(hash);
             }
         }
         known.extend(
