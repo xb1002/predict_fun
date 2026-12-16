@@ -26,6 +26,7 @@ struct Http {
     submits: AtomicUsize,
     cancels: AtomicUsize,
     gets: AtomicUsize,
+    approval_reads: AtomicUsize,
     books: AtomicUsize,
     matching_disabled: AtomicBool,
     approval: Mutex<Option<U256>>,
@@ -129,6 +130,7 @@ async fn server(session: &mut Session) -> Server {
         }))
         .route("/rpc", post(|State(s): State<Arc<Http>>, Json(body): Json<Value>| async move {
             assert_eq!(body["method"], "eth_call", "fixtures must not broadcast");
+            s.approval_reads.fetch_add(1, Ordering::SeqCst);
             let cap = s.approval.lock().unwrap().unwrap_or(U256::MAX);
             Json(json!({"jsonrpc":"2.0","id":1,"result":format!("0x{cap:064x}")}))
         })).with_state(state.clone());
@@ -1111,7 +1113,6 @@ async fn instrument_refresh_reuses_unchanged_metadata_and_discards_late_response
     server.get_gate.add_permits(1);
     until(&mut session, |s| s.requests.is_empty()).await;
     assert!(session.markets["456"].matches_instruments("new-yes", "no-456", m.expiry_ns));
-    session.prepare_probe_buy("456").await.unwrap();
     assert!(
         !session
             .wallet
@@ -1122,6 +1123,32 @@ async fn instrument_refresh_reuses_unchanged_metadata_and_discards_late_response
     session.start_prepare_market(&m).unwrap();
     assert!(session.requests.is_empty());
     assert_eq!(server.state.gets.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn maker_prepares_buy_permission_once_for_both_outcomes() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let (mut order, context) = intent(&session, "456", 2.6);
+    let market = serde_json::from_value(json!({
+        "market_id":"456","slug":"btc","category_id":"1","start_ns":context.start_ns,
+        "expiry_ns":context.expiry_ns,"yes_id":"yes-456","no_id":"no-456",
+        "price_feed_id":1,"symbol":"btc","decimal_precision":2,"trading_enabled":true
+    }))
+    .unwrap();
+    session.start_prepare_market(&market).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert!(session.market_ready("456"));
+    assert_eq!(server.state.approval_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+    order.post_only = true;
+    session.start_submit(&order, &context).unwrap();
+    order.outcome = Outcome::No;
+    order.instrument_id = context.no_instrument_id.clone();
+    session.start_submit(&order, &context).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(server.state.approval_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

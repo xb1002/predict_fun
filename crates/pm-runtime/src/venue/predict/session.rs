@@ -2013,29 +2013,6 @@ mod tests {
 }
 
 impl Session {
-    #[cfg(test)]
-    pub(crate) async fn prepare_probe_buy(&mut self, market_id: &str) -> Result<()> {
-        ensure!(
-            !self.config.allow_approval_transactions,
-            "Probe requires read-only approvals"
-        );
-        let (neg, yield_bearing) = self
-            .markets
-            .get(market_id)
-            .context("Probe market missing")?
-            .flags();
-        let steps = chain::approvals(self.rpc.chain_id(), neg, yield_bearing, OrderSide::Buy)?;
-        self.wallet
-            .check_approvals(
-                &self.rpc,
-                &steps,
-                U256::from(1_000_000_000_000_000_000u64),
-                &self.config,
-                &mut self.assembly.state,
-            )
-            .await
-    }
-
     /// probe 在收到公共业务回调后启动撤单，其余重试继续使用同一计划。
     pub fn use_external_cancel_trigger(&mut self) {
         self.manual_cancels = true;

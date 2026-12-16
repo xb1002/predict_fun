@@ -531,6 +531,24 @@ async fn cancelled_before_match_still_reserves_exposure_in_its_own_market() {
     assert_eq!(pending(&session, "123", now), 1.3);
     assert_eq!(pending(&session, "124", now), 0.);
     assert_eq!(pending(&session, "123", expiry), 0.);
+    let step = chain::approvals(56, false, false, OrderSide::Buy)
+        .unwrap()
+        .remove(0);
+    session
+        .wallet
+        .apply_capacities(
+            &[(step, integer("2000000000000000000").unwrap())],
+            &session.assembly.state,
+        )
+        .unwrap();
+    assert_eq!(
+        session
+            .wallet
+            .permission_snapshot(&session.assembly.state)
+            .unwrap()[0]
+            .1,
+        integer("749400000000000000").unwrap()
+    );
     session
         .apply_execution_event(&WalletEvent::parse(submitted).unwrap())
         .unwrap();

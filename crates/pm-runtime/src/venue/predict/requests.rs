@@ -65,6 +65,7 @@ pub(super) enum Response {
     Market {
         instrument: Arc<PredictMarket>,
         result: Result<ExecutionMarket>,
+        capacities: Vec<(chain::Approval, U256)>,
     },
     ApprovalReady {
         id: String,
@@ -536,6 +537,10 @@ impl Session {
             "Predict request queue full"
         );
         let (rest, m, chain_id) = (self.rest.clone(), Arc::new(m.clone()), self.chain_id());
+        let warm = (self.manual_cancels && !self.config.dry_run)
+            .then(|| self.wallet.permission_snapshot(&self.assembly.state))
+            .transpose()?;
+        let (rpc, owner) = (self.rpc.clone(), self.wallet.trading_account());
         self.preparing.insert(m.market_id.clone());
         self.instruments.insert(m.market_id.clone(), m.clone());
         self.requests.spawn(async move {
@@ -550,9 +555,24 @@ impl Session {
                 )?)
             }
             .await;
+            // 两边首单共用同一买入授权。只预读未缓存的额度，失败仍由发单路径校验。
+            let mut capacities = Vec::new();
+            if let (Ok(market), Some(cached)) = (&result, warm) {
+                let (neg, yield_bearing) = market.flags();
+                if let Ok(steps) = chain::approvals(chain_id, neg, yield_bearing, OrderSide::Buy) {
+                    for step in steps {
+                        if !cached.iter().any(|(s, _)| *s == step)
+                            && let Ok(capacity) = rpc.approval_capacity(&step, owner).await
+                        {
+                            capacities.push((step, capacity));
+                        }
+                    }
+                }
+            }
             Response::Market {
                 instrument: m,
                 result,
+                capacities,
             }
         });
         Ok(())
@@ -1145,7 +1165,11 @@ impl Session {
                 } => {
                     updates.extend(self.finish_cancel_check(&id, session, updated_at, result)?);
                 }
-                Response::Market { instrument, result } => {
+                Response::Market {
+                    instrument,
+                    result,
+                    capacities,
+                } => {
                     let id = &instrument.market_id;
                     if self
                         .instruments
@@ -1160,10 +1184,10 @@ impl Session {
                             self.markets.remove(id);
                             continue;
                         }
-                        self.install_market(
-                            id.clone(),
-                            result.context("Predict market preparation failed")?,
-                        )?;
+                        let market = result.context("Predict market preparation failed")?;
+                        self.wallet
+                            .apply_capacities(&capacities, &self.assembly.state)?;
+                        self.install_market(id.clone(), market)?;
                     }
                 }
                 Response::ApprovalReady {
