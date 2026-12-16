@@ -192,6 +192,10 @@ pub async fn backfill(
         let values = response
             .as_array()
             .ok_or_else(|| crate::Error::Invalid("invalid kline response".into()))?;
+        // 最后一根秒线刚闭合时 REST 可能还未发布，交给下面的单根补查。
+        if values.is_empty() && cursor == end {
+            break;
+        }
         ensure(!values.is_empty(), "empty kline backfill")?;
         let prior = cursor;
         for row in values {
@@ -217,7 +221,10 @@ pub async fn backfill(
         .filter(|t| !rows.contains_key(t))
         .collect();
     for timestamp in missing {
-        for _ in 0..3 {
+        for attempt in 0..3 {
+            if timestamp == end {
+                tokio::time::sleep(std::time::Duration::from_millis(100 << attempt)).await;
+            }
             let response: Value = client
                 .get(format!("{}/api/v3/klines", rest.trim_end_matches('/')))
                 .query(&[

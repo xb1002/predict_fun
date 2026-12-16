@@ -972,13 +972,17 @@ async fn blocked_binance_backfill_keeps_cancels_and_wallet_fills_live() {
             move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
                 let (blocked, started) = (blocked.clone(), started.clone());
                 async move {
+                    let end: i64 = q["endTime"].parse().unwrap();
+                    if q["startTime"] == q["endTime"] {
+                        return if q["limit"] == "1000" {
+                            Json(json!([]))
+                        } else {
+                            Json(json!([[end, "1", "1", "1", "1", "1", end + 999]]))
+                        };
+                    }
                     started.send(()).await.unwrap();
                     blocked.acquire().await.unwrap().forget();
-                    let end: i64 = q["endTime"].parse().unwrap();
-                    Json(json!([
-                        [end - 1000, "1", "1", "1", "1", "1", end - 1],
-                        [end, "1", "1", "1", "1", "1", end + 999]
-                    ]))
+                    Json(json!([[end - 1000, "1", "1", "1", "1", "1", end - 1]]))
                 }
             },
         ),
