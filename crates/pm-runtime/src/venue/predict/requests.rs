@@ -1,3 +1,9 @@
+use super::super::{
+    account::{apply_remote, integer},
+    account_stream::WalletEvent,
+    execution_state::{OrderDetails, PredictRecoveryRecord},
+    rest::Lookup,
+};
 use super::*;
 use pm_contracts::{ExecutionCommandUpdate, OrderEventStatus, Validate};
 use pm_nautilus::venue::predict::orders::{MarketBook, PreparedOrder};
@@ -7,8 +13,10 @@ const MAX_REQUESTS: usize = 32;
 const INVALID_ORDER: &str = "preparation_expired_or_invalid";
 
 pub(super) enum CancelGate {
-    InFlight,
+    InFlight(Option<Box<WalletEvent>>),
     Verifying(Instant),
+    Checking,
+    Reconcile(Instant),
     RetryAt(Instant),
 }
 
@@ -47,6 +55,12 @@ pub(super) enum Response {
     Cancelled {
         command: ExecutionCommandUpdate,
         result: Result<super::super::rest::Removal>,
+    },
+    CancelChecked {
+        id: String,
+        session: i64,
+        updated_at: i64,
+        result: Result<Lookup>,
     },
     Market {
         instrument: Arc<PredictMarket>,
@@ -615,7 +629,12 @@ impl Session {
         }
         if matches!(
             self.cancel_backoff.get(id),
-            Some(CancelGate::InFlight | CancelGate::Verifying(_))
+            Some(
+                CancelGate::InFlight(_)
+                    | CancelGate::Verifying(_)
+                    | CancelGate::Checking
+                    | CancelGate::Reconcile(_)
+            )
         ) {
             return Ok(());
         }
@@ -669,7 +688,8 @@ impl Session {
             return Ok(());
         };
         self.publish_command(command.clone())?;
-        self.cancel_backoff.insert(id.into(), CancelGate::InFlight);
+        self.cancel_backoff
+            .insert(id.into(), CancelGate::InFlight(None));
         self.revision = self.revision.wrapping_add(1);
         let rest = self.rest.clone();
         self.requests.spawn(async move {
@@ -679,6 +699,174 @@ impl Session {
             Response::Cancelled { command, result }
         });
         Ok(())
+    }
+
+    fn can_verify_cancel(&self, d: &OrderDetails) -> bool {
+        let session = self.assembly.state.session_id;
+        d.pending_cancel
+            && d.intent.order_kind == OrderKind::Limit
+            && d.submitted_session == session
+            && d.order_id.is_some()
+            && d.execution_evidence.accepted_source.is_some()
+            && !d.needs_verification(session)
+            && d.settlements
+                .values()
+                .all(|e| e.phase == super::super::settlement::Phase::Confirmed)
+            && (d.filled_wei == "0" || !d.settlements.is_empty())
+            && self.ready(pm_market_data::time::now_ns())
+            && !self.account.stream_fill_recovery_required
+    }
+
+    /// 普通 orderCancelled 也可能是 INVALIDATED。只有本次 removed 与同一笔 WS 回报相互印证才直接释放余量。
+    pub(super) fn confirm_cancel(
+        &mut self,
+        record: &PredictRecoveryRecord,
+        event: &WalletEvent,
+    ) -> Result<bool> {
+        let id = &record.client_order_id;
+        let d = record
+            .details
+            .as_ref()
+            .context("Predict cancel details missing")?;
+        if let Some(CancelGate::InFlight(early)) = self.cancel_backoff.get_mut(id) {
+            early.get_or_insert_with(|| Box::new(event.clone()));
+            return Ok(false);
+        }
+        let info = &event.data["details"];
+        let qty = if d.intent.side == OrderSide::Buy {
+            &d.taker_amount
+        } else {
+            &d.maker_amount
+        };
+        let (quantity, filled) = event.cancel_quantities();
+        let market = info["marketId"].as_u64().map(|n| n.to_string());
+        let side = if d.intent.side == OrderSide::Buy {
+            "BID"
+        } else {
+            "ASK"
+        };
+        let clean = self.can_verify_cancel(d)
+            && (quantity.is_none() || quantity == Some(integer(qty)?))
+            && (filled.is_none() || filled == Some(integer(&d.filled_wei)?))
+            && market.as_ref().is_none_or(|m| m == &d.intent.market_id)
+            && info["quoteType"].as_str().is_none_or(|s| s == side);
+        if clean
+            && matches!(
+                self.cancel_backoff.get(id),
+                Some(CancelGate::Verifying(_) | CancelGate::Checking)
+            )
+        {
+            if quantity.is_some()
+                && filled.is_some()
+                && market.is_some()
+                && info["quoteType"] == side
+                && event.data["reason"].is_null()
+                && event.data["timestamp"]
+                    .as_i64()
+                    .is_some_and(|ms| ms > 0 && ms >= d.created_at_ns / 1_000_000)
+                && d.execution_evidence
+                    .last_command
+                    .as_ref()
+                    .is_some_and(|c| c.reason == "removed_pending_terminal")
+            {
+                return Ok(true);
+            }
+            if let Some(CancelGate::Verifying(at)) = self.cancel_backoff.get_mut(id) {
+                *at = Instant::now();
+            }
+        } else {
+            self.escalate_cancel(id);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn escalate_cancel(&mut self, id: &str) {
+        if let Some(gate @ (CancelGate::Verifying(_) | CancelGate::Checking)) =
+            self.cancel_backoff.get_mut(id)
+        {
+            *gate = CancelGate::Reconcile(Instant::now());
+        }
+        self.last_refresh = Instant::now() - Duration::from_secs(61);
+    }
+
+    // WS 未到或字段不全时，只补查原订单。整轮账户核对仍由 poll 的周期和异常门禁控制。
+    pub(super) fn check_due_cancels(&mut self) {
+        if self.cancel_backoff.is_empty() || !self.retry.due() {
+            return;
+        }
+        let now = Instant::now();
+        let state = &self.assembly.state;
+        let session = state.session_id;
+        for (id, gate) in &mut self.cancel_backoff {
+            if self.requests.len() >= MAX_REQUESTS {
+                break;
+            }
+            if !matches!(gate, CancelGate::Verifying(at) if *at <= now) {
+                continue;
+            }
+            if !self.rest.limits.allows(Route::TradingRead) {
+                break;
+            }
+            let Some(record) = state.records().get(id).filter(|r| !terminal(r.status)) else {
+                continue;
+            };
+            let Some(hash) = record.order_hash.clone() else {
+                continue;
+            };
+            let updated_at = record.updated_at_ns;
+            let rest = self.rest.clone();
+            let id = id.clone();
+            *gate = CancelGate::Checking;
+            self.requests.spawn(async move {
+                Response::CancelChecked {
+                    id,
+                    session,
+                    updated_at,
+                    result: rest.order(&hash).await,
+                }
+            });
+        }
+    }
+
+    fn finish_cancel_check(
+        &mut self,
+        id: &str,
+        session: i64,
+        updated_at: i64,
+        result: Result<Lookup>,
+    ) -> Result<Option<OrderUpdate>> {
+        if !matches!(self.cancel_backoff.get(id), Some(CancelGate::Checking)) {
+            return Ok(None);
+        }
+        let state = &self.assembly.state;
+        let Some(record) = state.records().get(id).filter(|r| !terminal(r.status)) else {
+            self.cancel_backoff.remove(id);
+            return Ok(None);
+        };
+        let d = record
+            .details
+            .as_ref()
+            .context("Predict cancel details missing")?;
+        if session == state.session_id
+            && updated_at == record.updated_at_ns
+            && self.can_verify_cancel(d)
+            && let Ok(Lookup::Found(remote)) = &result
+            && matches!(remote.status.as_str(), "CANCELLED" | "EXPIRED")
+            && d.order_id.as_ref() == Some(&remote.id)
+            && integer(&remote.amount_filled)? == integer(&d.filled_wei)?
+            && let Some((next, update)) = apply_remote(
+                record,
+                remote,
+                self.wallet.trading_account(),
+                pm_market_data::time::now_ns(),
+            )?
+        {
+            self.commit_order_control(&next)?;
+            return Ok(Some(update));
+        }
+        // 查无记录、成交推进、会话切换或结果矛盾都不能释放原单。
+        self.escalate_cancel(id);
+        Ok(None)
     }
 
     pub(super) fn poll_requests(&mut self) -> Result<Vec<OrderUpdate>> {
@@ -813,16 +1001,35 @@ impl Session {
                     use super::super::rest::Removal;
                     let gate = if matches!(result, Ok(Removal::Removed | Removal::Noop)) {
                         // 重发会推进 revision，导致较慢的账户核对永远过期。
-                        // 普通 WS 撤单事件会立即触发核对；丢失时由 pending_cancel 定时补查。
+                        // 等待 WS 佐证，超时再按订单哈希补查。
                         CancelGate::Verifying(at)
                     } else {
                         CancelGate::RetryAt(at)
                     };
-                    self.cancel_backoff
-                        .insert(update.client_order_id.clone(), gate);
+                    let id = update.client_order_id.clone();
+                    let previous = self.cancel_backoff.insert(id.clone(), gate);
                     self.publish_command(update)?;
                     self.revision = self.revision.wrapping_add(1);
-                    // 无可信终态的请求保留占用，后台补查由已有恢复节流负责。
+                    let record = self.assembly.state.records().get(&id);
+                    if record.is_none_or(|r| terminal(r.status)) {
+                        self.cancel_backoff.remove(&id);
+                    } else if let Some(CancelGate::InFlight(Some(event))) = previous {
+                        updates.extend(self.apply_execution_event(&event)?);
+                    } else if matches!(self.cancel_backoff.get(&id), Some(CancelGate::Verifying(_)))
+                        && !record
+                            .and_then(|r| r.details.as_ref())
+                            .is_some_and(|d| self.can_verify_cancel(d))
+                    {
+                        self.escalate_cancel(&id);
+                    }
+                }
+                Response::CancelChecked {
+                    id,
+                    session,
+                    updated_at,
+                    result,
+                } => {
+                    updates.extend(self.finish_cancel_check(&id, session, updated_at, result)?);
                 }
                 Response::Market { instrument, result } => {
                     let id = &instrument.market_id;

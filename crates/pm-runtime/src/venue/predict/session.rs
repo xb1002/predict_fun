@@ -2139,7 +2139,8 @@ impl Session {
             if terminal(record.status) {
                 return false;
             }
-            if let requests::CancelGate::Verifying(at) = gate {
+            if let requests::CancelGate::Verifying(at) | requests::CancelGate::Reconcile(at) = gate
+            {
                 let open = record
                     .order_hash
                     .as_ref()
@@ -2211,7 +2212,16 @@ impl Session {
                 && !self.assembly.state.records().values().any(|r| {
                     r.details.as_ref().is_some_and(|d| {
                         d.needs_verification(self.assembly.state.session_id)
-                            || (d.pending_cancel && !terminal(r.status))
+                            || (d.pending_cancel
+                                && !terminal(r.status)
+                                && !matches!(
+                                    self.cancel_backoff.get(&r.client_order_id),
+                                    Some(
+                                        requests::CancelGate::InFlight(_)
+                                            | requests::CancelGate::Verifying(_)
+                                            | requests::CancelGate::Checking
+                                    )
+                                ))
                     })
                 })
             {
@@ -2254,6 +2264,9 @@ impl Session {
                 }
                 Err(error) => self.defer_read_error(error)?,
             }
+        }
+        if !refresh_due && self.recovery_task.is_none() && !self.reauth_attempted {
+            self.check_due_cancels();
         }
         if refresh_due
             && self.recovery_task.is_none()
@@ -2498,14 +2511,7 @@ impl Session {
             use super::account_stream::WalletEventKind;
             let status = match event.kind {
                 WalletEventKind::OrderAccepted => pm_contracts::OrderEventStatus::Accepted,
-                WalletEventKind::OrderCancelled => {
-                    // 此消息也可表示 INVALIDATED；只有明确取消原因才直接归一。
-                    if event.data["reason"] != "selfTradePrevention" {
-                        self.last_refresh = Instant::now() - Duration::from_secs(61);
-                        return Ok(None);
-                    }
-                    pm_contracts::OrderEventStatus::Canceled
-                }
+                WalletEventKind::OrderCancelled => pm_contracts::OrderEventStatus::Canceled,
                 WalletEventKind::OrderExpired => pm_contracts::OrderEventStatus::Expired,
                 WalletEventKind::OrderNotAccepted => pm_contracts::OrderEventStatus::Rejected,
                 _ => {
@@ -2520,6 +2526,14 @@ impl Session {
                 .details
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Predict control event missing local order"))?;
+            if event.kind == WalletEventKind::OrderCancelled
+                && event.order_id.as_deref().is_none_or(str::is_empty)
+            {
+                if !terminal(record.status) {
+                    self.escalate_cancel(&record.client_order_id);
+                }
+                return Ok(None);
+            }
             ensure!(
                 d.order_id
                     .as_ref()
@@ -2530,6 +2544,12 @@ impl Session {
                 || (d.order_status == status
                     && (status != pm_contracts::OrderEventStatus::Accepted
                         || d.execution_evidence.accepted_source.is_some()))
+            {
+                return Ok(None);
+            }
+            if event.kind == WalletEventKind::OrderCancelled
+                && event.data["reason"] != "selfTradePrevention"
+                && !self.confirm_cancel(&record, event)?
             {
                 return Ok(None);
             }
@@ -2593,22 +2613,17 @@ impl Session {
                 filled_quantity: super::account::units(super::account::net_filled(d)?)?,
                 fill_correction: None,
                 average_fill_price: None,
-                reason: if status == pm_contracts::OrderEventStatus::Canceled {
+                reason: if event.data["reason"] == "selfTradePrevention"
+                    && status == pm_contracts::OrderEventStatus::Canceled
+                {
                     "selfTradePrevention".into()
+                } else if status == pm_contracts::OrderEventStatus::Canceled {
+                    "removed_confirmed_by_wallet".into()
                 } else {
                     d.rejection_reason.clone().unwrap_or_default()
                 },
             };
-            self.account.projection_invalid = true;
-            if status == pm_contracts::OrderEventStatus::Accepted {
-                self.assembly.state.append_accept(&next)?;
-            } else {
-                self.assembly.state.append(&next)?;
-            }
-            self.account.recompute_available(&self.assembly.state)?;
-            self.sync_orders()?;
-            self.account.projection_invalid = false;
-            self.revision = self.revision.wrapping_add(1);
+            self.commit_order_control(&next)?;
             return Ok(Some(update));
         };
         self.revision = self.revision.wrapping_add(1);
@@ -2817,6 +2832,31 @@ impl Session {
         self.last_refresh = Instant::now() - Duration::from_secs(61);
         tracing::warn!(target: "predict_execution", order = %record.client_order_id, %reason, "execution evidence quarantined");
         Ok(Some(update))
+    }
+
+    fn commit_order_control(
+        &mut self,
+        next: &super::execution_state::PredictRecoveryRecord,
+    ) -> Result<()> {
+        self.account.projection_invalid = true;
+        if next
+            .details
+            .as_ref()
+            .is_some_and(|d| d.order_status == pm_contracts::OrderEventStatus::Accepted)
+        {
+            self.assembly.state.append_accept(next)?;
+        } else {
+            self.assembly.state.append(next)?;
+        }
+        if terminal(next.status) {
+            self.cancel_backoff.remove(&next.client_order_id);
+            self.lock_deadlines.remove(&next.client_order_id);
+        }
+        self.account.recompute_available(&self.assembly.state)?;
+        self.sync_orders()?;
+        self.account.projection_invalid = false;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
     }
 
     fn sync_balances(&mut self) -> Result<()> {
@@ -3151,11 +3191,14 @@ impl Session {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut updates = Vec::new();
         while Instant::now() < deadline {
-            if self
-                .cancel_backoff
-                .values()
-                .any(|gate| matches!(gate, requests::CancelGate::Verifying(_)))
-            {
+            if self.cancel_backoff.values().any(|gate| {
+                matches!(
+                    gate,
+                    requests::CancelGate::Verifying(_)
+                        | requests::CancelGate::Checking
+                        | requests::CancelGate::Reconcile(_)
+                )
+            }) {
                 updates.extend(
                     self.poll()
                         .await

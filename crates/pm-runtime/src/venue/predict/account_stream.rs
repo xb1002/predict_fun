@@ -57,6 +57,17 @@ pub struct WalletSettlement {
 }
 
 impl WalletEvent {
+    // WS 数量是十进制份额，订单账本和 REST 记录的是成交毛额的 wei。
+    pub(super) fn cancel_quantities(&self) -> (Option<U256>, Option<U256>) {
+        let details = &self.data["details"];
+        (
+            details["quantity"].as_str().and_then(parse_decimal_shares),
+            details["quantityFilled"]
+                .as_str()
+                .and_then(parse_decimal_shares),
+        )
+    }
+
     pub fn execution(&self) -> Result<Option<super::settlement::Event>> {
         self.execution_with_prior(None)
     }

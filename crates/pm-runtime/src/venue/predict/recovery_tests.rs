@@ -17,6 +17,8 @@ use std::sync::{
 };
 
 struct Remote {
+    lookups: usize,
+    account_reads: usize,
     rest_position: U256,
     chain_position: U256,
     collateral: U256,
@@ -51,6 +53,8 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
     }
     let net = integer("1298972972972972973").unwrap();
     let remote = Arc::new(Mutex::new(Remote {
+        lookups: 0,
+        account_reads: 0,
         rest_position: net,
         chain_position: net,
         collateral: integer("3749400000000000000").unwrap(),
@@ -74,7 +78,10 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
     let blocks_for_rpc = blocks.clone();
     let writes_for_rpc = writes.clone();
     let app = Router::new()
-        .route("/v1/account", get(move || async move { Json(json!({"success":true,"data":{"address":wallet}})) }))
+        .route("/v1/account", get(move |State(s):State<Arc<Mutex<Remote>>>| async move {
+            s.lock().unwrap().account_reads+=1;
+            Json(json!({"success":true,"data":{"address":wallet}}))
+        }))
         .route("/v1/orders/remove", post(|State(s):State<Arc<Mutex<Remote>>>, Json(v):Json<Value>| async move {
             let noop = s.lock().unwrap().closed.values().any(|o| o["status"] == "OPEN");
             let mut result = json!({"success":true,"removed":[],"noop":[],"rejected":[]});
@@ -85,7 +92,8 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
             (axum::http::StatusCode::CREATED,Json(json!({"success":true,"data":{"code":"OK","orderId":v["data"]["order"]["salt"],"orderHash":v["data"]["order"]["hash"]}})))
         }))
         .route("/v1/orders/{hash}", get(move |Path(hash):Path<String>,State(s):State<Arc<Mutex<Remote>>>| {let order=order.clone();async move {
-            let s=s.lock().unwrap();
+            let mut s=s.lock().unwrap();
+            s.lookups+=1;
             let data=if s.absent {None} else {s.closed.get(&hash).cloned().or_else(|| (order["order"]["hash"].as_str()==Some(&hash)).then_some(order))};
             if let Some(data)=data {(axum::http::StatusCode::OK,Json(json!({"success":true,"data":data})))}
             else {(axum::http::StatusCode::NOT_FOUND,Json(json!({"success":false,"error":"not_found"})))} }}))
@@ -381,9 +389,107 @@ async fn noop_waits_for_positive_open_lookup_before_retrying() {
 }
 
 #[tokio::test]
+async fn removed_and_matching_wallet_cancel_release_once_in_either_order_without_reads() {
+    for ws_first in [false, true] {
+        let (mut session, _dir, submitted, _) = tests::capture_fixture();
+        let h = harness(&mut session, submitted.clone(), None).await;
+        let event = WalletEvent::parse(json!({
+            "type":"orderCancelled","orderHash":submitted["orderHash"],"orderId":submitted["orderId"],
+            "timestamp":pm_market_data::time::now_ns()/1_000_000,
+            "details":{"marketId":123,"quoteType":"BID","quantity":"1.300","quantityFilled":"0.000"}
+        })).unwrap();
+        let before = session.account.free_collateral;
+        session.last_refresh = Instant::now() - Duration::from_secs(10);
+        session.start_cancel("c-1").unwrap();
+        if ws_first {
+            assert!(session.apply_execution_event(&event).unwrap().is_none());
+        }
+        assert_eq!(before, session.account.free_collateral);
+        session.wait_for_activity().await;
+        let mut updates = session.poll().await.unwrap();
+        if !ws_first {
+            assert!(updates.is_empty());
+            assert_eq!(before, session.account.free_collateral);
+            assert!(session.recovery_task.is_none());
+            updates.extend(session.apply_execution_event(&event).unwrap());
+        }
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].status, pm_contracts::OrderEventStatus::Canceled);
+        assert_eq!(updates[0].reason, "removed_confirmed_by_wallet");
+        assert_eq!(session.account.free_collateral, 5.);
+        assert!(session.apply_execution_event(&event).unwrap().is_none());
+        assert!(session.poll().await.unwrap().is_empty());
+        assert!(session.recovery_task.is_none() && session.requests.is_empty());
+        assert!(session.ledgers["123"].due_cancels(i64::MAX).is_empty());
+        {
+            let remote = h.remote.lock().unwrap();
+            assert_eq!((remote.lookups, remote.account_reads), (0, 0));
+        }
+        session
+            .apply_execution_event(&WalletEvent::parse(submitted).unwrap())
+            .unwrap();
+        assert!(session.account.positions["123"] > U256::ZERO);
+    }
+}
+
+#[tokio::test]
+async fn conflicting_fill_or_lost_stream_never_releases_on_wallet_cancel() {
+    for lost in [false, true] {
+        let (mut session, _dir, submitted, _) = tests::capture_fixture();
+        let _h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
+        if lost {
+            session
+                .account
+                .apply_stream_message(AccountStreamMessage::Disconnected);
+        }
+        let event=WalletEvent::parse(json!({
+            "type":"orderCancelled","orderHash":submitted["orderHash"],"orderId":submitted["orderId"],
+            "timestamp":pm_market_data::time::now_ns()/1_000_000,
+            "details":{"marketId":123,"quoteType":"BID","quantity":"1.300","quantityFilled":if lost {"0.0"} else {"0.1"}}
+        })).unwrap();
+        let before = session.account.free_collateral;
+        assert!(session.apply_execution_event(&event).unwrap().is_none());
+        assert_eq!(before, session.account.free_collateral);
+        assert!(
+            session.assembly.state.records()["c-1"]
+                .details
+                .as_ref()
+                .unwrap()
+                .pending_cancel
+        );
+        assert!(session.poll().await.unwrap().is_empty());
+        assert!(session.recovery_task.is_some());
+    }
+}
+
+#[tokio::test]
+async fn missing_wallet_event_escalates_absence_or_unseen_fill_without_release() {
+    for absent in [true, false] {
+        let (mut session, _dir, submitted, _) = tests::capture_fixture();
+        let h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
+        {
+            let mut remote = h.remote.lock().unwrap();
+            remote.absent = absent;
+            remote.closed.values_mut().next().unwrap()["amountFilled"] =
+                "100000000000000000".into();
+        }
+        let before = session.account.free_collateral;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(session.poll().await.unwrap().is_empty());
+        assert_eq!(session.requests.len(), 1);
+        session.wait_for_activity().await;
+        assert!(session.poll().await.unwrap().is_empty());
+        assert!(session.recovery_task.is_some());
+        assert_eq!(session.account.free_collateral, before);
+        assert!(!terminal(session.assembly.state.records()["c-1"].status));
+        assert_eq!(h.remote.lock().unwrap().lookups, 1);
+    }
+}
+
+#[tokio::test]
 async fn slow_cancel_verification_survives_due_retries_and_ambiguous_ws() {
     let (mut session, _dir, submitted, _) = tests::capture_fixture();
-    let _h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
+    let h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
     let event = WalletEvent::parse(
         json!({"type":"orderCancelled","orderHash":submitted["orderHash"],
         "orderId":submitted["orderId"],"timestamp":1794050000000i64}),
@@ -393,12 +499,14 @@ async fn slow_cancel_verification_survives_due_retries_and_ambiguous_ws() {
         event,
     )]));
     assert!(session.poll().await.unwrap().is_empty());
-    assert!(session.recovery_task.is_some());
+    assert!(session.recovery_task.is_none());
+    assert_eq!(session.requests.len(), 1);
+    let revision = session.revision;
     tokio::time::sleep(Duration::from_millis(10)).await;
     for _ in 0..72 {
         session.start_cancel("c-1").unwrap();
     }
-    assert_eq!(session.recovery_revision, session.revision);
+    assert_eq!(revision, session.revision);
     tokio::time::timeout(Duration::from_secs(3), async {
         while !terminal(session.assembly.state.records()["c-1"].status) {
             session.poll().await.unwrap();
@@ -415,6 +523,8 @@ async fn slow_cancel_verification_survives_due_retries_and_ambiguous_ws() {
     assert!(!d.pending_cancel);
     assert_eq!(d.filled_wei, "0");
     assert_eq!(d.execution_evidence.cancel_attempts, 1);
+    let remote = h.remote.lock().unwrap();
+    assert_eq!((remote.lookups, remote.account_reads), (1, 0));
 }
 
 #[tokio::test]
