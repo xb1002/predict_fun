@@ -23,11 +23,13 @@ target/release/pm-live check --config configs/predict-v1.json
 
 ## 交易 REST 地址
 
-在实例配置的 `predictExecution` 中设置 `apiBaseUrl`，重启后生效。主网默认使用 `https://api.predict.fun`。使用做市商专线时，在已有的 `predictExecution` 对象中加入以下字段，保留原有账户和执行开关。
+主网执行默认使用做市商专线 `https://api.d.predict.fun/v1`。升级后，未设置 `predictExecution.apiBaseUrl` 的实例将在下次启动时使用专线。已有的显式配置优先，切换地址不会启用交易或发单。
+
+如需切回公网，在已有的 `predictExecution` 对象中设置以下字段并重启实例，保留原有账户和执行开关。
 
 ```json
 {
-  "apiBaseUrl": "https://api.d.predict.fun/v1"
+  "apiBaseUrl": "https://api.predict.fun/v1"
 }
 ```
 

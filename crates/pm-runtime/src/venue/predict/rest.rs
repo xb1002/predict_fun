@@ -1051,15 +1051,14 @@ mod tests {
     const ADDRESS: &str = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf";
 
     #[test]
-    fn execution_client_uses_direct_origin_from_instance_config() {
+    fn execution_client_defaults_to_direct_and_respects_instance_override() {
         crate::initialize_tls();
-        let config: crate::config::RuntimeConfig = serde_json::from_value(json!({
+        let mut instance = json!({
             "venue":"predict","dataConfig":"unused","rvArtifact":"unused","pricingArtifact":"unused",
             "modelKind":"har_fhs","predictExecution":{
-                "enabled":true,"stateDir":"predict-state","walletAddress":ADDRESS,
-                "apiBaseUrl":"https://api.d.predict.fun/v1"
+                "enabled":true,"stateDir":"predict-state","walletAddress":ADDRESS
             }
-        })).unwrap();
+        });
         let secrets = PredictExecutionSecrets {
             wallet_mode: Default::default(),
             api_key: None,
@@ -1068,12 +1067,29 @@ mod tests {
             private_key: String::new(),
             predict_account: None,
         };
-        let rest = PredictRest::new(&config.predict_execution, &secrets).unwrap();
-        assert_eq!(rest.base, "https://api.d.predict.fun");
-        assert_eq!(
-            config.predict_execution.websocket_url.as_deref(),
-            Some("wss://ws.predict.fun/ws")
-        );
+        for (url, expected) in [
+            (None, "https://api.d.predict.fun"),
+            (
+                Some("https://api.d.predict.fun/v1"),
+                "https://api.d.predict.fun",
+            ),
+            (
+                Some("https://api.predict.fun/v1"),
+                "https://api.predict.fun",
+            ),
+        ] {
+            if let Some(url) = url {
+                instance["predictExecution"]["apiBaseUrl"] = json!(url);
+            }
+            let config: crate::config::RuntimeConfig =
+                serde_json::from_value(instance.clone()).unwrap();
+            let rest = PredictRest::new(&config.predict_execution, &secrets).unwrap();
+            assert_eq!(rest.base, expected);
+            assert_eq!(
+                config.predict_execution.websocket_url.as_deref(),
+                Some("wss://ws.predict.fun/ws")
+            );
+        }
     }
 
     #[tokio::test]

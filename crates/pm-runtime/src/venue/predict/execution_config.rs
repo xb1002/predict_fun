@@ -20,7 +20,7 @@ impl PredictNetwork {
 
     pub fn api_base_url(self) -> &'static str {
         match self {
-            Self::Mainnet => "https://api.predict.fun",
+            Self::Mainnet => "https://api.d.predict.fun",
             Self::Testnet => "https://api-testnet.predict.fun",
         }
     }
@@ -91,11 +91,11 @@ impl PredictExecutionConfig {
             .context("Predict execution requires apiBaseUrl")?;
         let parsed = reqwest::Url::parse(api_url).context("Predict apiBaseUrl is invalid")?;
         let origin = parsed.origin().ascii_serialization();
-        let direct =
-            self.network == PredictNetwork::Mainnet && origin == "https://api.d.predict.fun";
+        let public_mainnet =
+            self.network == PredictNetwork::Mainnet && origin == "https://api.predict.fun";
         ensure!(
             parsed.scheme() == "https"
-                && (origin == self.network.api_base_url() || direct)
+                && (origin == self.network.api_base_url() || public_mainnet)
                 && parsed.username().is_empty()
                 && parsed.password().is_none()
                 && parsed.query().is_none()
@@ -438,7 +438,7 @@ mod tests {
     #[test]
     fn execution_api_allows_only_the_selected_network_and_known_paths() {
         let mut config = enabled_config();
-        assert_eq!(config.api_origin().unwrap(), "https://api.predict.fun");
+        assert_eq!(config.api_origin().unwrap(), "https://api.d.predict.fun");
         for host in ["https://api.predict.fun", "https://api.d.predict.fun"] {
             for suffix in ["", "/", "/v1", "/v1/"] {
                 config.api_base_url = Some(format!("{host}{suffix}"));
@@ -460,8 +460,10 @@ mod tests {
         }
         config.network = PredictNetwork::Testnet;
         config.chain_id = Some(97);
-        config.api_base_url = Some("https://api.d.predict.fun/v1".into());
-        assert!(config.validate().is_err());
+        for url in ["https://api.d.predict.fun/v1", "https://api.predict.fun/v1"] {
+            config.api_base_url = Some(url.into());
+            assert!(config.validate().is_err(), "{url}");
+        }
         config.api_base_url = Some("https://api-testnet.predict.fun/v1".into());
         config.validate().unwrap();
     }
