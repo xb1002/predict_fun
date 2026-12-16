@@ -1857,7 +1857,11 @@ fn recover_match_fills(
         };
         // 一笔吃单可跨价位和结果，priceExecuted 是吃单均价。
         let price = if is_maker {
-            Some(integer(party["price"].as_str().context("Predict maker price missing")?)?)
+            Some(integer(
+                party["price"]
+                    .as_str()
+                    .context("Predict maker price missing")?,
+            )?)
         } else {
             row["priceExecuted"].as_str().and_then(|p| integer(p).ok())
         };
@@ -1868,12 +1872,16 @@ fn recover_match_fills(
                 amount: fee_amount,
                 asset: fee_asset,
             },
-            fact: price.and_then(|price| gross_shares.checked_mul(price).map(|v| super::settlement::Fact {
-                gross: gross_shares,
-                price,
-                value: v / U256::from(1_000_000_000_000_000_000u64),
-                is_maker,
-            })),
+            fact: price.and_then(|price| {
+                gross_shares
+                    .checked_mul(price)
+                    .map(|v| super::settlement::Fact {
+                        gross: gross_shares,
+                        price,
+                        value: v / U256::from(1_000_000_000_000_000_000u64),
+                        is_maker,
+                    })
+            }),
         };
         if let Some(previous) = seen.get(&fill.settlement_id) {
             if &fills[*previous] != &fill {
@@ -2187,7 +2195,8 @@ mod tests {
                  "amount":"5000000000000000000","fee":{"amount":"0","type":"SHARES"}}
             ]
         });
-        let recover = |r: &Value| recover_match_fills(std::slice::from_ref(r), "b", OrderSide::Buy, None);
+        let recover =
+            |r: &Value| recover_match_fills(std::slice::from_ref(r), "b", OrderSide::Buy, None);
         let fills = recover(&row).unwrap().unwrap();
         let fact = fills[0].fact.as_ref().unwrap();
         assert!(fact.is_maker);
