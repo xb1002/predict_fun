@@ -1521,10 +1521,30 @@ pub fn apply_remote(
         if market && (known == U256::ZERO || (!ioc && known < amount)) {
             return Ok(None);
         }
-        ensure!(
-            market && (ioc || known == amount),
-            "Predict filled order amount inconsistent"
-        );
+        if !market && details.intent.post_only && amount - filled == U256::from(1) {
+            // 实盘分笔成交可能比委托少 1 wei。先等逐笔结算核实，不能把余量补成成交。
+            use super::settlement::Phase;
+            let confirmed = details
+                .settlements
+                .values()
+                .try_fold(U256::ZERO, |sum, entry| {
+                    if entry.phase != Phase::Confirmed
+                        || entry.evidence.verified != Some(Phase::Confirmed)
+                        || entry.evidence.quarantine.is_some()
+                    {
+                        return None;
+                    }
+                    sum.checked_add(entry.fact.as_ref()?.gross)
+                });
+            if filled == U256::ZERO || previous != filled || confirmed != Some(filled) {
+                return Ok(None);
+            }
+        } else {
+            ensure!(
+                market && (ioc || known == amount),
+                "Predict filled order amount inconsistent"
+            );
+        }
     }
     if filled < previous && details.settlements.is_empty() {
         return Ok(None);
@@ -2403,6 +2423,61 @@ mod tests {
             server.abort();
         }
     }
+    #[test]
+    fn post_only_filled_one_wei_short_requires_exact_confirmed_fills() {
+        use super::super::settlement::{Event, Fact, Phase, Source, reduce};
+        let wallet = "0x0000000000000000000000000000000000000001"
+            .parse()
+            .unwrap();
+        let mut order = record();
+        order.details.as_mut().unwrap().intent.post_only = true;
+        let filled = "9999999999999999999";
+        let venue = remote("FILLED", filled);
+        assert!(apply_remote(&order, &venue, wallet, 2).unwrap().is_none());
+        for (index, gross) in ["3030303030303030302", "6969696969696969697"]
+            .iter()
+            .enumerate()
+        {
+            let event = Event {
+                source: Source::Wallet,
+                session: 1,
+                timestamp_ns: Some(1),
+                settlement_id: index.to_string(),
+                order_id: "1".into(),
+                order_hash: order.order_hash.clone().unwrap(),
+                side: OrderSide::Buy,
+                phase: Phase::Confirmed,
+                fact: Some(Fact {
+                    gross: integer(gross).unwrap(),
+                    price: integer("400000000000000000").unwrap(),
+                    value: integer(gross).unwrap() * U256::from(2) / U256::from(5),
+                    is_maker: true,
+                }),
+                fee: Some(FillFee {
+                    asset: FeeAsset::Collateral,
+                    amount: U256::ZERO,
+                }),
+            };
+            order = reduce(&order, &event, 3).unwrap().unwrap().0;
+        }
+        let done = apply_remote(&order, &venue, wallet, 4).unwrap().unwrap().0;
+        assert_eq!(done.status, RecoveryStatus::Filled);
+        assert_eq!(done.details.as_ref().unwrap().filled_wei, filled);
+        assert!(!done.details.as_ref().unwrap().pending_cancel);
+        assert!(apply_remote(&done, &venue, wallet, 5).unwrap().is_none());
+        assert!(apply_remote(&order, &remote("FILLED", "9999999999999999998"), wallet, 4).is_err());
+        order
+            .details
+            .as_mut()
+            .unwrap()
+            .settlements
+            .get_mut("1")
+            .unwrap()
+            .evidence
+            .verified = None;
+        assert!(apply_remote(&order, &venue, wallet, 5).unwrap().is_none());
+    }
+
     #[test]
     fn market_filled_keeps_partial_ioc_and_pending_settlement_facts_separate() {
         let wallet = "0x0000000000000000000000000000000000000001"
