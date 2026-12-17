@@ -28,6 +28,9 @@ mod requests;
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
 
+pub(super) const INSUFFICIENT_COLLATERAL: &str =
+    "predict_validation:create_order_insufficient_collateral_balance";
+
 pub struct Session {
     requests: tokio::task::JoinSet<requests::Response>,
     ready_request: Option<Result<requests::Response, tokio::task::JoinError>>,
@@ -47,6 +50,7 @@ pub struct Session {
     preparing_quotes: BTreeMap<String, (String, OrderSide, Outcome, f64)>,
     sequence: u64,
     last_refresh: Instant,
+    maker_balance_rejected_at: Option<Instant>,
     ledgers: BTreeMap<String, pm_nautilus::ledger::ExecutionLedger>,
     cancel_policy: pm_control::GtcSettings,
     manual_cancels: bool,
@@ -126,6 +130,7 @@ mod tests {
                 preparing_quotes: Default::default(),
                 sequence: 1,
                 last_refresh: Instant::now(),
+                maker_balance_rejected_at: None,
                 ledgers: BTreeMap::new(),
                 cancel_policy: pm_control::GtcSettings {
                     cancel_mode: pm_contracts::GtcCancelMode::OnAckOnly,
@@ -2053,6 +2058,7 @@ impl Session {
             preparing_quotes: Default::default(),
             sequence,
             last_refresh: Instant::now() - Duration::from_secs(3),
+            maker_balance_rejected_at: None,
             ledgers: BTreeMap::new(),
             cancel_policy: pm_control::GtcSettings {
                 cancel_mode: config.gtc_cancel_mode,
@@ -2106,6 +2112,16 @@ impl Session {
 
     pub fn ready(&self, now: i64) -> bool {
         self.account.fresh(now) && self.assembly.state.check_journal().is_ok()
+    }
+
+    pub(super) fn submit_block_reason(&self, maker_buy: bool) -> Option<&'static str> {
+        if maker_buy && self.maker_balance_rejected_at.is_some() {
+            Some("predict_collateral_pending")
+        } else if !self.rest.limits.allows(Route::Submit) {
+            Some("predict_rate_limit")
+        } else {
+            None
+        }
     }
 
     pub async fn refresh(&mut self) -> Result<Vec<OrderUpdate>> {
@@ -2194,6 +2210,7 @@ impl Session {
         });
         self.revision = self.revision.wrapping_add(1);
         self.last_refresh = Instant::now();
+        self.maker_balance_rejected_at = None;
         self.retry.reset();
         self.reauth_attempted = false;
         self.sync_orders()?;
@@ -2289,12 +2306,16 @@ impl Session {
                     )
                 )
             });
-        let mut refresh_due = self.last_refresh.elapsed()
-            >= if recovering {
-                RECOVERY_INTERVAL
-            } else {
-                Duration::from_secs(60)
-            };
+        // 余额拒单优先等结算事件。没有后续回报时，复用现有账户核对流程。
+        let mut refresh_due = self
+            .maker_balance_rejected_at
+            .is_some_and(|at| at.elapsed() >= RECOVERY_INTERVAL)
+            || self.last_refresh.elapsed()
+                >= if recovering {
+                    RECOVERY_INTERVAL
+                } else {
+                    Duration::from_secs(60)
+                };
         let recovery = self.ready_recovery.take().or_else(|| {
             self.recovery_task
                 .as_mut()
@@ -2814,6 +2835,9 @@ impl Session {
         }
         // candidate 已用同一条 next 算过预留资金。
         self.sync_order(&next.client_order_id)?;
+        if fill.phase != super::settlement::Phase::Provisional {
+            self.maker_balance_rejected_at = None;
+        }
         if fill.phase == super::settlement::Phase::Confirmed {
             let d = next.details.as_ref().expect("settlement details");
             let entry = &d.settlements[&fill.settlement_id];

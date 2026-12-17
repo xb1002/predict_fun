@@ -20,6 +20,7 @@ struct Http {
     submit_blocked: AtomicBool,
     submit_unknown: AtomicBool,
     submit_limited: AtomicBool,
+    insufficient_balance: AtomicBool,
     cancel_blocked: AtomicBool,
     cancel_limited: AtomicBool,
     get_blocked: AtomicBool,
@@ -101,6 +102,9 @@ async fn server(session: &mut Session) -> Server {
                 if s.submit_unknown.load(Ordering::SeqCst) {
                     return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({"success":false}))).into_response();
                 }
+        if s.insufficient_balance.load(Ordering::SeqCst) {
+            return (axum::http::StatusCode::BAD_REQUEST, Json(json!({"success":false,"code":400,"error":"create_order_insufficient_collateral_balance"}))).into_response();
+        }
                 (axum::http::StatusCode::CREATED, Json(json!({"success":true,"data":{"code":"OK","orderId":id,"orderHash":hash}}))).into_response()
             }
         }))
@@ -197,6 +201,10 @@ async fn cancel_only_blocks_preparing_quotes_and_reconciliation_but_not_removal(
     let (_, immediate) = session.start_submit(&order, &context).unwrap();
     assert!(immediate.is_none());
     session.rest.clone().open_orders().await.unwrap();
+    assert_eq!(
+        session.submit_block_reason(true),
+        Some("predict_rate_limit")
+    );
     let updates = until(&mut session, |s| s.requests.is_empty()).await;
     assert_eq!(updates[0].reason, "predict_rate_limit");
     assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
@@ -278,6 +286,71 @@ async fn http_429_rejects_the_order_and_blocks_further_requests_without_losing_c
     );
     assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
     assert_eq!(server.state.cancels.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn maker_balance_rejection_waits_for_cash_evidence_across_prices_and_markets() {
+    let (mut session, _dir, mut fill, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let _ = start_maker(&mut session);
+    until(&mut session, |s| s.requests.is_empty()).await;
+    fill = maker_match(&server, fill, false);
+    deliver(&mut session, fill.clone());
+
+    server
+        .state
+        .insufficient_balance
+        .store(true, Ordering::SeqCst);
+    let (_, id) = start_maker(&mut session);
+    let updates = until(&mut session, |s| s.requests.is_empty()).await;
+    assert!(updates.iter().any(|u| u.client_order_id == id
+        && u.status == OrderEventStatus::Rejected
+        && u.reason == INSUFFICIENT_COLLATERAL));
+    let (mut other, context) = intent(&session, "789", 5.);
+    other.post_only = true;
+    other.limit_price = Some(0.38);
+    let (_, denied) = session.start_submit(&other, &context).unwrap();
+    assert_eq!(denied.unwrap().reason, "predict_collateral_pending");
+    assert_eq!(session.submit_block_reason(false), None);
+    session.cancel("c-1").await.unwrap();
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        session.submit_block_reason(true),
+        Some("predict_collateral_pending")
+    );
+
+    fill["type"] = "orderTransactionSuccess".into();
+    fill["fee"] = json!({"amountWei":"0","type":"SHARES"});
+    deliver(&mut session, fill);
+    assert_eq!(session.submit_block_reason(true), None);
+    server
+        .state
+        .insufficient_balance
+        .store(false, Ordering::SeqCst);
+    let _ = start_maker(&mut session);
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn maker_balance_rejection_rechecks_account_if_no_settlement_arrives() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    server
+        .state
+        .insufficient_balance
+        .store(true, Ordering::SeqCst);
+    let _ = start_maker(&mut session);
+    until(&mut session, |s| s.requests.is_empty()).await;
+    session.poll().await.unwrap();
+    assert!(session.recovery_task.is_none());
+    session.maker_balance_rejected_at = Some(Instant::now() - Duration::from_secs(3));
+    session.poll().await.unwrap();
+    assert!(session.recovery_task.is_some());
+    session.recovery_task.take().unwrap().abort();
+    session.finish_refresh(vec![]).unwrap();
+    assert_eq!(session.submit_block_reason(true), None);
 }
 
 #[tokio::test]

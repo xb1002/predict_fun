@@ -169,8 +169,10 @@ impl Session {
             Some("unsupported_combination")
         } else if self.closing {
             Some("session_closing")
-        } else if !self.rest.limits.allows(Route::Submit) {
-            Some("predict_rate_limit")
+        } else if let Some(reason) =
+            self.submit_block_reason(intent.post_only && intent.side == OrderSide::Buy)
+        {
+            Some(reason)
         } else if self.preparing.contains(&intent.market_id) {
             Some("market_refresh_pending")
         } else if self.instruments.get(&intent.market_id).is_some_and(|m| {
@@ -310,8 +312,10 @@ impl Session {
     ) -> Result<Option<OrderUpdate>> {
         let now = pm_market_data::time::now_ns();
         telemetry::diagnostic("predict_submit", id, "owner_start");
-        if !self.rest.limits.allows(Route::Submit) {
-            return Ok(Some(self.deny(id, intent, "predict_rate_limit")?));
+        if let Some(reason) =
+            self.submit_block_reason(intent.post_only && intent.side == OrderSide::Buy)
+        {
+            return Ok(Some(self.deny(id, intent, reason)?));
         }
         let current = match (self.instruments.get(&intent.market_id), &p.instrument) {
             (Some(latest), Some(prepared)) => Arc::ptr_eq(latest, prepared),
@@ -1037,6 +1041,13 @@ impl Session {
                         .context("Predict submission details missing")?;
                     if details.verification_required.is_some() {
                         self.last_refresh = Instant::now() - Duration::from_secs(61);
+                    } else if awaiting_submission
+                        && details.intent.post_only
+                        && details.intent.side == OrderSide::Buy
+                        && details.rejection_reason.as_deref() == Some(INSUFFICIENT_COLLATERAL)
+                    {
+                        // 余额是账户级约束，换价和换方向都不能绕过。撤单不受影响。
+                        self.maker_balance_rejected_at = Some(Instant::now());
                     }
                     // 迟到的 POST 仍须校验身份并合并撤单锁，避免重发 WS 已报告的状态。
                     if awaiting_submission {

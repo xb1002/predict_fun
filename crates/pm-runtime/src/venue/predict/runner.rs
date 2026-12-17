@@ -1,8 +1,6 @@
 use super::{
-    PredictPriceToBeatSource,
-    instruments::instrument_map,
-    observation,
-    rate_limit::{Limits, Route},
+    PredictPriceToBeatSource, instruments::instrument_map, observation,
+    session::INSUFFICIENT_COLLATERAL,
 };
 use crate::{
     config::RuntimeConfig,
@@ -125,9 +123,14 @@ impl MakerEvents {
         ) {
             return Ok(());
         }
+        if update.reason == INSUFFICIENT_COLLATERAL {
+            self.resume_pending = true;
+            return Ok(());
+        }
         let reason = update.reason.split(':').next().unwrap_or_default();
         match reason {
             "predict_rate_limit"
+            | "predict_collateral_pending"
             | "account_not_ready"
             | "market_refresh_pending"
             | "market_requires_verification" => {
@@ -153,8 +156,7 @@ impl MakerEvents {
         Ok(())
     }
 
-    fn take_resume(&mut self, ready: bool, limits: &Limits) -> bool {
-        let available = ready && limits.allows(Route::Submit);
+    fn take_resume(&mut self, available: bool) -> bool {
         let resumed = self.resume_pending && available;
         self.resume_pending = !available;
         resumed
@@ -499,7 +501,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 let resume_trigger = execution.as_ref().filter(|_| child.strategy.is_maker()).is_some_and(|s| {
                     let ready = !repairing && market_ready && settings.order_submission_enabled && !s.dry_run() && s.ready(now)
                         && (!child.maker.resume_pending || !s.assembly.state.market_needs_verification(id));
-                    child.maker.take_resume(ready, &s.rest.limits)
+                    child.maker.take_resume(ready && s.submit_block_reason(true).is_none())
                 });
                 if !market_ready {continue;}
                 child.snapshots.advance(now)?;child.snapshots.drain_model_events();
@@ -560,11 +562,13 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 }
                 let context=DecisionContext{market:snapshot,pricing:fair,execution:account};
                 let (mut intents,mut reason)=observation::decide_for_mode(&mut child.strategy,&context,execution.is_some(),settings.order_submission_enabled)?;
-                // 限频期间继续检查旧报价，只抑制新单；恢复后按最新行情决策。
-                if !intents.is_empty() && execution.as_ref().is_some_and(|s| !s.rest.limits.allows(Route::Submit)) {
+                // 限频或待核实余额时继续管理旧报价，恢复后按最新行情决策。
+                if !intents.is_empty()
+                    && let Some(block) = execution.as_ref().and_then(|s| s.submit_block_reason(child.strategy.is_maker()))
+                {
                     child.maker.resume_pending |= child.strategy.is_maker();
                     intents.clear();
-                    reason = Some("predict_rate_limit");
+                    reason = Some(block);
                 }
                 decisions+=1;candidates+=intents.len() as u64;
                 child.decisions+=1;child.candidates+=intents.len() as u64;
@@ -956,40 +960,39 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_rejection_waits_for_resume_without_blocking_the_quote() {
-        let mut strategy =
-            pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V1, None).unwrap();
-        let ctx = common::context(0.60, 0.60);
-        let quote = strategy.decide(&ctx).unwrap().remove(0);
-        strategy.register_order("yes", &quote).unwrap();
-        let mut events = MakerEvents::default();
-        let mut update = common::update(OrderEventStatus::Rejected, "yes", 100);
-        update.reason = "predict_rate_limit:too_many_requests".into();
-        events
-            .apply_update(&mut strategy, &update, Some(&quote))
-            .unwrap();
-        assert!(!events.order_changed);
-        assert!(events.take_resume(true, &Limits::default()));
-        assert_eq!(strategy.decide(&ctx).unwrap(), [quote]);
+    fn transient_rejection_waits_for_resume_without_blocking_the_quote() {
+        for reason in [
+            "predict_rate_limit:too_many_requests",
+            INSUFFICIENT_COLLATERAL,
+            "predict_collateral_pending",
+        ] {
+            let mut strategy =
+                pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V1, None).unwrap();
+            let ctx = common::context(0.60, 0.60);
+            let quote = strategy.decide(&ctx).unwrap().remove(0);
+            strategy.register_order("yes", &quote).unwrap();
+            let mut events = MakerEvents::default();
+            let mut update = common::update(OrderEventStatus::Rejected, "yes", 100);
+            update.reason = reason.into();
+            events
+                .apply_update(&mut strategy, &update, Some(&quote))
+                .unwrap();
+            assert!(!events.order_changed);
+            assert!(events.resume_pending);
+            assert!(!events.take_resume(false));
+            assert!(events.take_resume(true));
+            assert_eq!(strategy.decide(&ctx).unwrap(), [quote]);
+        }
     }
 
     #[test]
     fn submission_recovery_triggers_once_even_without_a_tick() {
         let mut events = MakerEvents::default();
-        let open = Limits::default();
-        let reserved = Limits::default();
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("ratelimit", r#""rpm";r=20;t=30"#.parse().unwrap());
-        reserved.observe(Route::Submit, &headers, false).unwrap();
-        assert!(!events.take_resume(true, &open));
-        assert!(!events.take_resume(true, &reserved));
-        assert!(reserved.allows(Route::Cancel));
-        assert!(!events.take_resume(true, &reserved));
-        assert!(events.take_resume(true, &open));
-        assert!(!events.take_resume(true, &open));
-        assert!(!events.take_resume(false, &open));
-        assert!(events.take_resume(true, &open));
-        assert!(!events.take_resume(true, &open));
+        assert!(!events.take_resume(true));
+        assert!(!events.take_resume(false));
+        assert!(!events.take_resume(false));
+        assert!(events.take_resume(true));
+        assert!(!events.take_resume(true));
     }
 
     #[test]
