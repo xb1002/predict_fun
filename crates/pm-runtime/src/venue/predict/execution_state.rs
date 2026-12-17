@@ -1,3 +1,6 @@
+mod journal_sync;
+use journal_sync::JournalSync;
+
 use crate::telemetry;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -49,6 +52,8 @@ pub(crate) fn active_directory(root: &Path) -> Result<std::path::PathBuf> {
 
 pub struct PredictExecutionState {
     pub(crate) session_id: i64,
+    // 后台同步结束后才能释放目录锁。
+    background: Option<JournalSync>,
     _lock: File,
     chain_id: u64,
     journal: std::path::PathBuf,
@@ -225,6 +230,10 @@ impl PredictExecutionState {
     }
 
     pub(crate) fn save_account_baseline(&self, account: &super::account::Account) -> Result<()> {
+        self.check_journal()?;
+        if let Some(worker) = &self.background {
+            worker.flush()?;
+        }
         let baseline = account.baseline(self)?;
         let target = self.journal.with_file_name("predict-account-baseline.json");
         if target.exists() {
@@ -404,6 +413,7 @@ impl PredictExecutionState {
         }
         Ok(Self {
             session_id,
+            background: None,
             _lock: lock,
             chain_id: identity.chain_id,
             journal,
@@ -499,7 +509,38 @@ impl PredictExecutionState {
         Ok(())
     }
 
+    pub(super) fn start_journal_sync(&mut self, interval: Duration) -> Result<()> {
+        if self.sync_on_terminal || interval.is_zero() {
+            return Ok(());
+        }
+        ensure!(
+            self.background.is_none() && self.pending_journal.is_none(),
+            "Predict journal already active"
+        );
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.journal)?;
+        pm_archive::files::sync_parent(&self.journal)?;
+        let sync_file = file.try_clone()?;
+        self.background = Some(JournalSync::start(interval, move || sync_file.sync_data())?);
+        self.pending_journal = Some((file, Instant::now()));
+        Ok(())
+    }
+
+    pub(super) fn check_journal(&self) -> Result<()> {
+        ensure!(
+            !self.write_failed,
+            "Predict recovery write failed; restart and reconciliation required"
+        );
+        if let Some(worker) = &self.background {
+            worker.check()?;
+        }
+        Ok(())
+    }
+
     pub fn reserve(&mut self, record: &PredictRecoveryRecord) -> Result<()> {
+        self.check_journal()?;
         ensure!(
             !self.retired.contains_key(&record.client_order_id),
             "Predict retired order cannot be reserved again"
@@ -520,7 +561,8 @@ impl PredictExecutionState {
                 )),
             "Predict unresolved submission blocks new orders"
         );
-        self.append(record)
+        self.append(record)?;
+        self.check_journal()
     }
 
     pub fn append(&mut self, record: &PredictRecoveryRecord) -> Result<()> {
@@ -528,7 +570,10 @@ impl PredictExecutionState {
     }
 
     pub(super) fn append_control(&mut self, record: &PredictRecoveryRecord) -> Result<()> {
-        // 空撤在补单前崩溃时最多恢复为待撤，补单的 reserve 会先同步两条记录。
+        if self.background.is_some() {
+            return self.append(record);
+        }
+        // 同步模式下，空撤和补单的 reserve 可共用一次刷盘。
         use pm_contracts::OrderEventStatus;
         let previous = self
             .records
@@ -558,6 +603,9 @@ impl PredictExecutionState {
     }
 
     pub(super) fn flush_control(&mut self, preparing: bool) -> Result<()> {
+        if self.background.is_some() {
+            return self.check_journal();
+        }
         // 行情可能先于已在准备的补单唤醒主循环。只合并短时间内的写入，不等待或推迟发单。
         if self.sync_on_terminal
             || (preparing
@@ -572,10 +620,10 @@ impl PredictExecutionState {
     }
 
     pub(super) fn flush_journal(&mut self) -> Result<()> {
-        ensure!(
-            !self.write_failed,
-            "Predict recovery write failed; restart and reconciliation required"
-        );
+        self.check_journal()?;
+        if let Some(worker) = &self.background {
+            return worker.flush();
+        }
         if let Some((file, _)) = self.pending_journal.take() {
             self.write_failed = true;
             self.sync_journal(&file)?;
@@ -638,7 +686,12 @@ impl PredictExecutionState {
         file.write_all(&line)?;
         telemetry::diagnostic("predict_state", &record.client_order_id, "written");
         // 全部订单共用一个追加日志，任何一次同步都覆盖此前所有记录。
-        if defer || (self.sync_on_terminal && !super::account::terminal(record.status)) {
+        // 后台失败时禁止新单，清理撤单仍可尝试同步保存。
+        let deferred = match &self.background {
+            Some(worker) => worker.notify(),
+            None => defer || (self.sync_on_terminal && !super::account::terminal(record.status)),
+        };
+        if deferred {
             self.pending_journal = Some((file, since));
             telemetry::diagnostic("predict_state", &record.client_order_id, "sync_deferred");
         } else {
@@ -959,6 +1012,46 @@ mod tests {
         fs::write(&marker, &bytes).unwrap();
         assert!(PredictExecutionState::open(dir.path(), &identity()).is_err());
         assert_eq!(fs::read(&marker).unwrap(), bytes);
+    }
+
+    #[test]
+    fn failed_background_sync_blocks_new_orders_but_preserves_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = PredictExecutionState::open(dir.path(), &identity()).unwrap();
+        state.background = Some(
+            JournalSync::start(Duration::from_secs(60), || {
+                Err(std::io::Error::other("disk error"))
+            })
+            .unwrap(),
+        );
+        let mut order = PredictRecoveryRecord {
+            schema_version: 1,
+            updated_at_ns: 10,
+            client_order_id: "order-1".into(),
+            order_hash: Some(format!("0x{}", "ab".repeat(32))),
+            status: RecoveryStatus::Unknown,
+            details: None,
+        };
+        state.reserve(&order).unwrap();
+        assert!(
+            state
+                .flush_journal()
+                .unwrap_err()
+                .to_string()
+                .contains("disk error")
+        );
+        assert!(state.flush_control(false).is_err());
+        order.status = RecoveryStatus::Canceled;
+        state.append(&order).unwrap();
+        assert_eq!(state.journal_syncs, 1);
+        let new_order = PredictRecoveryRecord {
+            client_order_id: "order-2".into(),
+            order_hash: Some(format!("0x{}", "cd".repeat(32))),
+            status: RecoveryStatus::Unknown,
+            ..order
+        };
+        assert!(state.reserve(&new_order).is_err());
+        assert!(!state.records().contains_key("order-2"));
     }
 
     #[test]
