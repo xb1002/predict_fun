@@ -2020,6 +2020,15 @@ impl Session {
         self.manual_cancels = true;
     }
 
+    fn configure_journal(&mut self) -> Result<()> {
+        if self.manual_cancels && !self.dry_run() {
+            self.assembly
+                .state
+                .start_journal_sync(Duration::from_millis(self.config.journal_sync_interval_ms))?;
+        }
+        Ok(())
+    }
+
     pub async fn start(config: &crate::config::RuntimeConfig) -> Result<Option<Self>> {
         let Some(assembly) = assemble(config, &ProcessSecretProvider)? else {
             return Ok(None);
@@ -2070,6 +2079,7 @@ impl Session {
             cancel_backoff: Default::default(),
             closing: false,
         };
+        session.configure_journal()?;
         session.account.restore_baseline(&session.assembly.state)?;
         if let Some(jwt) = session.rest.auth_token().map(str::to_owned) {
             session.account.stream_required = true;
@@ -2095,7 +2105,7 @@ impl Session {
     }
 
     pub fn ready(&self, now: i64) -> bool {
-        self.account.fresh(now)
+        self.account.fresh(now) && self.assembly.state.check_journal().is_ok()
     }
 
     pub async fn refresh(&mut self) -> Result<Vec<OrderUpdate>> {
@@ -2782,7 +2792,7 @@ impl Session {
         if !update.reason.is_empty() {
             return self.quarantine_event(&record, event, &update.reason);
         }
-        // journal 是恢复依据，投影或通知只能发生在写盘成功之后。
+        // 先追加恢复日志，再更新投影和发送通知。
         self.account.projection_invalid = true;
         if self.assembly.state.load_account_baseline()?.is_none() {
             self.assembly.state.save_account_baseline(&self.account)?;

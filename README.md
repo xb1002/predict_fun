@@ -35,6 +35,14 @@ target/release/pm-live check --config configs/predict-v1.json
 
 地址可带或省略末尾的 `/v1`。登录、下单、撤单、查单和账户对账共用该地址。测试网仅允许 `https://api-testnet.predict.fun`。行情发现仍使用 `configs/data.json` 中的 `predictPublic.apiBaseUrl`，行情和钱包 WebSocket 保持原地址。
 
+## Maker 恢复日志
+
+实盘 Maker 在派发下单和撤单请求前先将恢复记录追加到操作系统缓存。后台线程从首条未同步记录起计时，默认合并 10 ms 内的写入。账户快照保存前和正常停机时会等待刷盘完成。后台刷盘报错后停止新单，清理撤单时尝试同步保存。
+
+在 `predictExecution` 中设置 `journalSyncIntervalMs`（0–1000），设为 `0` 可恢复原同步方式。显式启用 `syncOnTerminal` 时仍按原终态同步逻辑运行。上述后台模式不用于 Taker 或模拟执行。
+
+合并间隔不含线程调度和磁盘耗时。主机断电可能丢失最近尚未刷盘的记录。重启后先核对交易所挂单和仓位，缺少本地记录的挂单按外部订单计入占用，不会自动撤销。日志尾部不完整时需人工核对后恢复。
+
 ## 行情观察
 
 通过环境变量 `PREDICT_API_KEY` 提供行情凭据。配置文件内的相对路径以配置文件所在目录为基准。两个示例分开保存日志和状态，但共用 `configs/data.json` 的采集目录。并行运行时请分别配置不同的 `dataDir`。

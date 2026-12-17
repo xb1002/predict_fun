@@ -519,9 +519,12 @@ async fn maker_removed_releases_before_wallet_ack_and_ignores_late_controls() {
 }
 
 #[tokio::test]
-async fn empty_maker_cancel_shares_one_sync_with_replacement_or_flushes_when_idle() {
-    for replace in [true, false] {
+async fn maker_cancel_and_replacement_recover_with_foreground_or_background_sync() {
+    for (replace, interval) in [(true, 0), (false, 0), (true, 10), (false, 10)] {
         let (mut session, dir, _, _) = super::super::tests::capture_fixture();
+        session.config.journal_sync_interval_ms = interval;
+        session.configure_journal().unwrap();
+        let initial = session.assembly.state.journal_syncs;
         let server = server(&mut session).await;
         *server.state.removal.lock().unwrap() = "removed".into();
         let (_, id) = start_maker(&mut session);
@@ -540,7 +543,12 @@ async fn empty_maker_cancel_shares_one_sync_with_replacement_or_flushes_when_idl
             let updates = session.poll().await.unwrap();
             assert_eq!(updates[0].reason, "local_dispatched");
         }
-        assert_eq!(session.assembly.state.journal_syncs, before + 1);
+        if interval == 0 {
+            assert_eq!(session.assembly.state.journal_syncs, before + 1);
+        } else {
+            session.assembly.state.flush_journal().unwrap();
+            assert_eq!(session.assembly.state.journal_syncs, initial);
+        }
         let identity = serde_json::from_slice(
             &std::fs::read(dir.path().join("predict-execution.json")).unwrap(),
         )
@@ -1378,6 +1386,7 @@ async fn terminal_sync_skips_submit_ack_and_cancel_until_confirmed() {
     let server = server(&mut session).await;
     session.use_external_cancel_trigger();
     session.assembly.state.sync_on_terminal = true;
+    session.configure_journal().unwrap();
     let before = session.assembly.state.journal_syncs;
     let (intent, context) = intent(&session, "456", 2.6);
     let (id, _) = session.start_submit(&intent, &context).unwrap();

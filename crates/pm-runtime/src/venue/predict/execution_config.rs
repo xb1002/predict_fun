@@ -54,6 +54,8 @@ pub struct PredictExecutionConfig {
     pub dry_run: bool,
     pub allow_approval_transactions: bool,
     pub sync_on_terminal: bool,
+    /// 实盘 Maker 从首条追加起合并刷盘，0 恢复同步模式，syncOnTerminal 优先。
+    pub journal_sync_interval_ms: u64,
     pub slippage_bps: u16,
 }
 
@@ -77,6 +79,7 @@ impl Default for PredictExecutionConfig {
             dry_run: true,
             allow_approval_transactions: false,
             sync_on_terminal: false,
+            journal_sync_interval_ms: 10,
             slippage_bps: 0,
         }
     }
@@ -110,6 +113,10 @@ impl PredictExecutionConfig {
         ensure!(
             self.slippage_bps <= 10_000,
             "Predict slippageBps exceeds 10000"
+        );
+        ensure!(
+            self.journal_sync_interval_ms <= 1_000,
+            "Predict journalSyncIntervalMs exceeds 1000"
         );
         if !self.enabled {
             return Ok(());
@@ -323,6 +330,19 @@ mod tests {
     #[test]
     fn disabled_predict_execution_keeps_observation_defaults_valid() {
         assert!(PredictExecutionConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn maker_journal_interval_defaults_to_ten_ms_and_allows_sync_fallback() {
+        assert_eq!(
+            PredictExecutionConfig::default().journal_sync_interval_ms,
+            10
+        );
+        for ms in [0, 1_000, 1_001] {
+            let config: PredictExecutionConfig =
+                serde_json::from_value(serde_json::json!({"journalSyncIntervalMs": ms})).unwrap();
+            assert_eq!(config.validate().is_ok(), ms <= 1_000);
+        }
     }
 
     #[test]
