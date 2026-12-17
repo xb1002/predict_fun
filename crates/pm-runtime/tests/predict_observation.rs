@@ -68,7 +68,7 @@ fn pausing_live_maker_retires_both_sides_without_releasing_orders() {
         pm_strategies::SYMMETRIC_MAKER_V1,
         Some(pm_strategies::StrategyConfig::Maker(
             pm_strategies::SymmetricMakerV1Config {
-                start_edge: 0.05,
+                start_edge: 0.04,
                 ..Default::default()
             },
         )),

@@ -7,21 +7,29 @@ use pm_strategies::{
 
 fn two_sided_config() -> SymmetricMakerV1Config {
     SymmetricMakerV1Config {
-        start_edge: 0.05,
+        start_edge: 0.04,
+        net_cap: 30.0,
         ..Default::default()
     }
+}
+
+fn deep_context(fair: f64, raw: f64) -> pm_contracts::DecisionContext {
+    let mut ctx = common::context(fair, raw);
+    ctx.market.yes_bid = 0.44;
+    ctx.market.yes_ask = 0.45;
+    ctx.market.no_bid = 0.55;
+    ctx.market.no_ask = 0.56;
+    ctx
 }
 
 fn maker_with_deep_bid() -> SymmetricMakerV1Strategy {
     let mut maker = SymmetricMakerV1Strategy::new(SymmetricMakerV1Config {
         start_edge: 0.10,
+        net_cap: 10.0,
         ..Default::default()
     })
     .unwrap();
-    let quote = maker
-        .decide(&common::context(0.50, 0.50))
-        .unwrap()
-        .remove(0);
+    let quote = maker.decide(&deep_context(0.50, 0.50)).unwrap().remove(0);
     assert_eq!(
         (quote.outcome, quote.limit_price),
         (Outcome::Yes, Some(0.40))
@@ -32,7 +40,7 @@ fn maker_with_deep_bid() -> SymmetricMakerV1Strategy {
 
 #[test]
 fn opposite_provisional_fill_does_not_fund_a_new_quote() {
-    let mut ctx = common::context(0.50, 0.50);
+    let mut ctx = deep_context(0.50, 0.50);
     let mut maker = SymmetricMakerV1Strategy::new(SymmetricMakerV1Config {
         start_edge: 0.10,
         net_cap: 15.,
@@ -57,26 +65,16 @@ fn opposite_provisional_fill_does_not_fund_a_new_quote() {
 fn deep_bid_keeps_priority_across_the_inclusive_edge_band() {
     let mut maker = maker_with_deep_bid();
     // 未确认时也保留原单，即使较高的新报价无法满足原始 Edge。
-    assert!(
-        maker
-            .decide(&common::context(0.51, 0.50))
-            .unwrap()
-            .is_empty()
-    );
+    assert!(maker.decide(&deep_context(0.51, 0.50)).unwrap().is_empty());
     assert_eq!(maker.retiring_orders().count(), 0);
     maker
         .on_order_update(&common::update(OrderEventStatus::Accepted, "yes", 100))
         .unwrap();
     for fair in [0.50, 0.51, 0.52, 0.51] {
-        assert!(
-            maker
-                .decide(&common::context(fair, fair))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(maker.decide(&deep_context(fair, fair)).unwrap().is_empty());
         assert!(maker.cancel_orders().is_empty());
     }
-    let improved = maker.decide(&common::context(0.520001, 0.520001)).unwrap();
+    let improved = maker.decide(&deep_context(0.520001, 0.520001)).unwrap();
     assert_eq!(maker.cancel_orders(), ["yes"]);
     assert_eq!(improved.len(), 1);
     assert_eq!(improved[0].limit_price, Some(0.42));
@@ -113,11 +111,11 @@ fn either_edge_outside_the_band_retires_the_order_even_before_ack() {
         (0.51, 0.520001),
     ] {
         let mut maker = maker_with_deep_bid();
-        maker.decide(&common::context(fair, raw)).unwrap();
+        maker.decide(&deep_context(fair, raw)).unwrap();
         assert_eq!(maker.retiring_orders().count(), 1, "{fair} / {raw}");
         assert!(maker.cancel_orders().is_empty());
         // 回到区间内也不能恢复已进入撤单流程的订单。
-        maker.decide(&common::context(0.50, 0.50)).unwrap();
+        maker.decide(&deep_context(0.50, 0.50)).unwrap();
         maker
             .on_order_update(&common::update(OrderEventStatus::Accepted, "yes", 100))
             .unwrap();
@@ -130,21 +128,25 @@ fn partially_filled_no_bid_uses_absolute_edge_width_and_still_obeys_net_cap() {
     let mut maker = SymmetricMakerV1Strategy::new(two_sided_config()).unwrap();
     let mut ctx = common::context(0.50, 0.50);
     ctx.market.tick_size = Some(0.001);
+    ctx.market.yes_bid = 0.44;
+    ctx.market.yes_ask = 0.536;
+    ctx.market.no_bid = 0.464;
+    ctx.market.no_ask = 0.56;
     let no = maker
         .decide(&ctx)
         .unwrap()
         .into_iter()
         .find(|q| q.outcome == Outcome::No)
         .unwrap();
-    assert_eq!(no.limit_price, Some(0.45));
+    assert_eq!(no.limit_price, Some(0.46));
     maker.register_order("no", &no).unwrap();
     let mut fill = common::update(OrderEventStatus::PartiallyFilled, "no", 100);
     fill.instrument_id = no.instrument_id;
     fill.filled_quantity = 2.;
     maker.on_order_update(&fill).unwrap();
 
-    // NO 的 Edge 为 0.07，恰好等于当前 start_edge + 0.02。
-    ctx.pricing = common::context(0.48, 0.48).pricing;
+    // NO 的 Edge 为 0.06，原始 Edge 为 0.04，原始价格不支持买一。
+    ctx.pricing = common::context(0.48, 0.50).pricing;
     ctx.execution.no_position_qty = 27.;
     let intents = maker.decide(&ctx).unwrap();
     assert_eq!(intents.len(), 1);
@@ -157,7 +159,7 @@ fn partially_filled_no_bid_uses_absolute_edge_width_and_still_obeys_net_cap() {
 
 #[test]
 fn deep_edge_band_cannot_override_trading_or_book_guards() {
-    let mut paused = common::context(0.51, 0.51);
+    let mut paused = deep_context(0.51, 0.51);
     let mut expired = paused.clone();
     let mut crossed = paused.clone();
     paused.execution.opening_allowed = false;
@@ -201,29 +203,60 @@ fn only_new_fills_and_normal_terminals_trigger_repricing() {
 }
 
 #[test]
-fn midpoint_band_uses_final_price_and_retires_quotes_outside_ten_cents() {
-    let mut maker = SymmetricMakerV1Strategy::new(Default::default()).unwrap();
-    assert!(maker.decide(&common::context(0.5, 0.5)).unwrap().is_empty());
-    let orders = maker.decide(&common::context(0.44, 0.44)).unwrap();
-    assert_eq!(orders.len(), 1);
-    assert_eq!(orders[0].outcome, Outcome::No);
+fn fifth_level_opens_sixth_only_keeps_and_seventh_retires() {
+    for tick in [0.01, 0.001] {
+        let mut maker = SymmetricMakerV1Strategy::new(Default::default()).unwrap();
+        let mut ctx = common::context(0.46, 0.46);
+        ctx.market.tick_size = Some(tick);
+        ctx.market.yes_ask = 0.80;
+        ctx.market.no_bid = 0.20;
+        ctx.market.yes_bid = 0.40 + 4. * tick;
+        ctx.market.no_ask = 1. - ctx.market.yes_bid;
+        let quote = maker
+            .decide(&ctx)
+            .unwrap()
+            .into_iter()
+            .find(|q| q.outcome == Outcome::Yes)
+            .unwrap();
+        assert_eq!(quote.limit_price, Some(0.40));
+        maker.register_order("yes", &quote).unwrap();
+        maker
+            .on_order_update(&common::update(OrderEventStatus::Accepted, "yes", 100))
+            .unwrap();
 
-    let mut ctx = common::context(0.55, 0.55);
-    ctx.market.yes_ask = 0.51;
-    ctx.market.no_bid = 0.49;
-    ctx.market.tick_size = Some(0.001);
-    let orders = maker.decide(&ctx).unwrap();
-    assert_eq!(orders.len(), 1);
-    assert_eq!(orders[0].outcome, Outcome::Yes);
-    assert_eq!(orders[0].limit_price, Some(0.40));
-    maker.register_order("yes", &orders[0]).unwrap();
-    maker
-        .on_order_update(&common::update(OrderEventStatus::Accepted, "yes", 100))
-        .unwrap();
-    ctx.market.yes_ask = 0.511;
-    ctx.market.no_bid = 0.489;
-    assert!(maker.decide(&ctx).unwrap().is_empty());
-    assert_eq!(maker.cancel_orders(), ["yes"]);
+        ctx.market.yes_bid = 0.40 + 5. * tick;
+        ctx.market.no_ask = 1. - ctx.market.yes_bid;
+        let mut fresh = SymmetricMakerV1Strategy::new(Default::default()).unwrap();
+        assert!(
+            fresh
+                .decide(&ctx)
+                .unwrap()
+                .iter()
+                .all(|q| q.outcome != Outcome::Yes)
+        );
+        maker.decide(&ctx).unwrap();
+        assert!(maker.cancel_orders().is_empty());
+        ctx.market.yes_bid = 0.40 + 6. * tick;
+        ctx.market.no_ask = 1. - ctx.market.yes_bid;
+        maker.decide(&ctx).unwrap();
+        assert_eq!(maker.cancel_orders(), ["yes"]);
+    }
+}
+
+#[test]
+fn wide_spread_allows_one_tick_improvement_without_crossing_the_ask() {
+    let mut maker = SymmetricMakerV1Strategy::new(Default::default()).unwrap();
+    let mut ctx = common::context(0.978, 0.978);
+    ctx.market.yes_bid = 0.55;
+    ctx.market.no_ask = 0.45;
+    for (ask, expected) in [(0.94, 0.56), (0.56, 0.55)] {
+        ctx.market.yes_ask = ask;
+        ctx.market.no_bid = 1. - ask;
+        let quotes = maker.decide(&ctx).unwrap();
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].limit_price, Some(expected));
+        assert!(quotes[0].post_only);
+    }
 }
 
 #[test]
@@ -237,13 +270,13 @@ fn minimum_buy_value_filters_only_the_undersized_side_without_sizing_up() {
         ctx.market.no_ask = 1. - bid;
         ctx
     };
-    for (fair, bid, allowed) in [(0.24, 0.24, Outcome::No), (0.76, 0.75, Outcome::Yes)] {
+    for (fair, bid, allowed) in [(0.23, 0.23, Outcome::No), (0.77, 0.76, Outcome::Yes)] {
         let orders = maker.decide(&context(fair, bid)).unwrap();
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].outcome, allowed);
         assert_eq!(orders[0].quantity, 5.0);
     }
-    let orders = maker.decide(&context(0.25, 0.24)).unwrap();
+    let orders = maker.decide(&context(0.24, 0.23)).unwrap();
     assert_eq!(orders.len(), 2);
     assert_eq!(orders[0].limit_price, Some(0.20));
     assert_eq!(orders[0].quantity, 5.0);

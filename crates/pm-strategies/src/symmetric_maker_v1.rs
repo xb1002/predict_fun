@@ -25,8 +25,8 @@ pub struct SymmetricMakerV1Config {
 impl Default for SymmetricMakerV1Config {
     fn default() -> Self {
         Self {
-            start_edge: 0.15,
-            net_cap: 30.0,
+            start_edge: 0.06,
+            net_cap: 5.0,
             order_quantity: 5.0,
             overlap_improve: true,
             trade_window_ns: 0,
@@ -120,14 +120,16 @@ struct RejectedQuote {
     book: Option<(f64, f64)>,
 }
 
-// 新单和保留的深档单都必须在中间价 10 美分以内。
-fn valid_quote_price(price: f64, bid: f64, ask: f64, tick: f64) -> bool {
+// 买一为第一档，按 tick 计算距离，允许改善买一。
+fn valid_quote_price(price: f64, bid: f64, ask: f64, tick: f64, max_level: u8) -> bool {
     tick > 0.0
+        && bid.is_finite()
+        && ask.is_finite()
         && bid < ask
         && price >= tick - 1e-12
         && price < ask
         && price < 1.0
-        && (price - (bid + ask) / 2.0).abs() <= 0.10 + 1e-12
+        && bid - price <= (f64::from(max_level) - 1.0) * tick + 1e-12
 }
 
 // 二次取整及12位小数沿用研究口径；不引入未使用的梯度或平仓参数。
@@ -138,7 +140,7 @@ fn quote(fair: f64, bid: f64, ask: f64, tick: f64, edge: f64) -> Option<f64> {
     let raw = ((fair - edge) / tick + 1e-12).floor() * tick;
     let price = (raw.min(bid + tick).min(ask - tick) / tick + 1e-12).floor() * tick;
     let price = (price * 1e12).round() / 1e12;
-    valid_quote_price(price, bid, ask, tick).then_some(price)
+    valid_quote_price(price, bid, ask, tick, 5).then_some(price)
 }
 
 impl SymmetricMakerV1Strategy {
@@ -328,7 +330,7 @@ impl Strategy for SymmetricMakerV1Strategy {
                 if available
                     && !order.retiring
                     && order.price <= bid[direction] - tick + 1e-12
-                    && valid_quote_price(order.price, bid[direction], ask[direction], tick)
+                    && valid_quote_price(order.price, bid[direction], ask[direction], tick, 6)
                     && deep_edges.contains(&(fair[direction] - order.price))
                     && deep_edges.contains(&(raw[direction] - order.price))
                 {

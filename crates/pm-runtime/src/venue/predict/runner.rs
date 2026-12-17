@@ -877,7 +877,7 @@ mod tests {
         let mut account = ctx.execution;
         events.recheck_account(maker, account.clone());
         assert_eq!(events.checked_account.as_ref(), Some(&account));
-        account.yes_position_qty = 30.;
+        account.yes_position_qty = 5.;
         events.recheck_account(maker, account);
         assert!(events.checked_account.is_none());
         assert!(events.order_changed);
@@ -921,7 +921,7 @@ mod tests {
                 pm_strategies::SYMMETRIC_MAKER_V1,
                 Some(pm_strategies::StrategyConfig::Maker(
                     pm_strategies::SymmetricMakerV1Config {
-                        start_edge: 0.05,
+                        start_edge: 0.04,
                         ..Default::default()
                     },
                 )),

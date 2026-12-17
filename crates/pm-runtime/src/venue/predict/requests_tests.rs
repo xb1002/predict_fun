@@ -389,10 +389,10 @@ async fn over_limit_preparation_does_not_block_the_opposite_quote() {
     strategy.register_order(&no, &order).unwrap();
 
     let mut snapshot = session.snapshot(&context, now).unwrap();
-    // 已在账本的 1.3 份和正在准备的 2.6 份合并后，YES 敞口超过 30 份。
+    // 加上已在账本的 1.3 份和准备中的 2.6 份，YES 敞口超过 5 份。
     assert!((snapshot.pending_yes_qty - 3.9).abs() < 1e-9);
     assert_eq!(snapshot.pending_no_qty, 2.6);
-    snapshot.yes_position_qty = 27.;
+    snapshot.yes_position_qty = 2.;
     let pm_strategies::SelectedStrategy::Maker(maker) = &mut strategy else {
         unreachable!()
     };
