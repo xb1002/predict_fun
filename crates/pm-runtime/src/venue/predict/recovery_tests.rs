@@ -32,6 +32,7 @@ struct Remote {
     failed: bool,
     external_visible: bool,
     matches: Option<Vec<Value>>,
+    executed_after: Option<i64>,
     rpc_unavailable: bool,
     absent: bool,
 }
@@ -70,6 +71,7 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
         failed: false,
         external_visible: true,
         matches: None,
+        executed_after: None,
         rpc_unavailable: false,
         absent: false,
     }));
@@ -119,8 +121,10 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
             }
             Json(json!({"success":true,"data":market}))
         }))
-        .route("/v1/orders/matches", get(move |State(s):State<Arc<Mutex<Remote>>>| {let row=matched.clone();async move{
-            let s=s.lock().unwrap();let mut rows=s.matches.clone().unwrap_or_else(||vec![row]);
+        .route("/v1/orders/matches", get(move |State(s):State<Arc<Mutex<Remote>>>, axum::extract::Query(q):axum::extract::Query<BTreeMap<String,String>>| {let row=matched.clone();async move{
+            let mut s=s.lock().unwrap();
+            s.executed_after=q.get("executedAfter").map(|v|v.parse().unwrap());
+            let mut rows=s.matches.clone().unwrap_or_else(||vec![row]);
             if s.external_visible {
                 for order in s.open.iter().chain(s.closed.values()).filter(|o|o["id"]=="external") {
                     let amount=integer(order["amountFilled"].as_str().unwrap()).unwrap();
@@ -1403,6 +1407,18 @@ async fn rpc_outage_defers_reconciliation_only_after_a_trusted_baseline() {
         session.account.positions["123"],
         integer("1298972972972972973").unwrap()
     );
+}
+
+#[tokio::test]
+async fn recovery_match_query_includes_old_fills_only_while_rechecking_them() {
+    let (mut session, _dir, submitted, success) = tests::capture_fixture();
+    let h = harness(&mut session, submitted, Some(&success)).await;
+    session.refresh().await.unwrap();
+    session.account.freeze();
+    session.refresh().await.unwrap();
+    assert_eq!(h.remote.lock().unwrap().executed_after, Some(0));
+    session.refresh().await.unwrap();
+    assert!(h.remote.lock().unwrap().executed_after.unwrap() > 0);
 }
 
 #[tokio::test]

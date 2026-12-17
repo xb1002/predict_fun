@@ -112,6 +112,7 @@ impl ReadRequest {
     pub fn new(account: &Account, state: &PredictExecutionState) -> Result<Self> {
         let mut hashes = HashSet::new();
         let mut known = HashSet::new();
+        let mut after_ms = account.matches_after_ms(state);
         for r in state.records().values() {
             let Some(hash) = &r.order_hash else { continue };
             let hash = hash.to_ascii_lowercase();
@@ -141,6 +142,14 @@ impl ReadRequest {
                 || !terminal(r.status)
                 || needs
             {
+                // 复核的是整单累计成交量，增量窗口必须覆盖这笔订单的历史成交。
+                if (account.stream_fill_recovery_required || needs)
+                    && let Some(after) = &mut after_ms
+                    && let Some(d) = &r.details
+                    && d.filled_wei != "0"
+                {
+                    *after = (*after).min((d.created_at_ns / 1_000_000 - 60_000).max(0));
+                }
                 hashes.insert(hash);
             }
         }
@@ -159,7 +168,7 @@ impl ReadRequest {
         hashes.extend(observed.keys().cloned());
         hashes.extend(account.external_signals.keys().cloned());
         Ok(Self {
-            after_ms: account.matches_after_ms(state),
+            after_ms,
             baseline_collateral: account.baseline_verified.then_some(account.collateral),
             hashes,
             known,
