@@ -81,12 +81,96 @@ fn deep_bid_keeps_priority_across_the_inclusive_edge_band() {
 }
 
 #[test]
+fn suppressed_best_bid_does_not_displace_a_valid_deep_quote() {
+    let mut maker = SymmetricMakerV1Strategy::new(Default::default()).unwrap();
+    let best = common::context(0.555, 0.555);
+    let rejected = maker.decide(&best).unwrap().remove(0);
+    maker.suppress_rejected_quote(&rejected, true);
+    let deep = maker
+        .decide(&common::context(0.54, 0.54))
+        .unwrap()
+        .remove(0);
+    maker.register_order("deep", &deep).unwrap();
+    assert!(maker.decide(&best).unwrap().is_empty());
+    assert_eq!(maker.retiring_orders().count(), 0);
+}
+
+#[test]
+fn best_bid_preempts_deep_tolerance_but_waits_for_the_same_market_limit() {
+    let config = SymmetricMakerV1Config::default();
+    assert_eq!(
+        (config.start_edge, config.order_quantity, config.net_cap),
+        (0.06, 5., 5.)
+    );
+    let mut maker = SymmetricMakerV1Strategy::new(config).unwrap();
+    let old = maker
+        .decide(&common::context(0.54, 0.54))
+        .unwrap()
+        .remove(0);
+    assert_eq!(old.limit_price, Some(0.48));
+    maker.register_order("old", &old).unwrap();
+
+    // 原始 Edge 不足时仍保留买二。
+    maker.decide(&common::context(0.555, 0.549)).unwrap();
+    assert_eq!(maker.retiring_orders().count(), 0);
+    let mut ctx = common::context(0.555, 0.555);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert_eq!(maker.retiring_orders().count(), 1);
+    maker
+        .on_order_update(&common::update(OrderEventStatus::Accepted, "old", 100))
+        .unwrap();
+    assert_eq!(maker.cancel_orders(), ["old"]);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+
+    let mut next = ctx.clone();
+    next.market.market_id = "next".into();
+    next.execution.market_id = "next".into();
+    next.pricing.market_id = "next".into();
+    assert_eq!(maker.decide(&next).unwrap()[0].limit_price, Some(0.49));
+
+    maker
+        .on_order_update(&common::update(OrderEventStatus::Canceled, "old", 200))
+        .unwrap();
+    ctx.execution.pending_yes_qty = 5.;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    ctx.execution.pending_yes_qty = 0.;
+    assert_eq!(maker.decide(&ctx).unwrap()[0].limit_price, Some(0.49));
+}
+
+#[test]
+fn no_bid_improves_only_as_far_as_both_edges_allow() {
+    for (raw, expected) in [(0.45, 0.49), (0.44, 0.50)] {
+        let mut maker = SymmetricMakerV1Strategy::new(SymmetricMakerV1Config {
+            net_cap: 10.,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut ctx = common::context(0.46, 0.46);
+        ctx.market.yes_bid = 0.49;
+        ctx.market.yes_ask = 0.51;
+        ctx.market.no_bid = 0.49;
+        ctx.market.no_ask = 0.51;
+        let old = maker.decide(&ctx).unwrap().remove(0);
+        assert_eq!((old.outcome, old.limit_price), (Outcome::No, Some(0.48)));
+        maker.register_order("old-no", &old).unwrap();
+        ctx.pricing = common::context(0.44, raw).pricing;
+        let quotes = maker.decide(&ctx).unwrap();
+        assert_eq!(maker.retiring_orders().count(), 1);
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(
+            (quotes[0].outcome, quotes[0].limit_price),
+            (Outcome::No, Some(expected))
+        );
+    }
+}
+
+#[test]
 fn deep_bid_reprices_normally_as_soon_as_it_becomes_best() {
     let mut maker = maker_with_deep_bid();
     maker
         .on_order_update(&common::update(OrderEventStatus::Accepted, "yes", 100))
         .unwrap();
-    let mut ctx = common::context(0.51, 0.51);
+    let mut ctx = common::context(0.505, 0.505);
     ctx.market.yes_bid = 0.41;
     ctx.market.yes_ask = 0.42;
     ctx.market.no_bid = 0.58;
@@ -94,6 +178,7 @@ fn deep_bid_reprices_normally_as_soon_as_it_becomes_best() {
     assert!(maker.decide(&ctx).unwrap().is_empty());
     assert!(maker.cancel_orders().is_empty());
 
+    ctx.pricing = common::context(0.51, 0.51).pricing;
     ctx.market.yes_bid = 0.40;
     ctx.market.no_ask = 0.60;
     let improved = maker.decide(&ctx).unwrap();

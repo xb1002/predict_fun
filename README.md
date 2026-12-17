@@ -35,6 +35,14 @@ target/release/pm-live check --config configs/predict-v1.json
 
 地址可带或省略末尾的 `/v1`。登录、下单、撤单、查单和账户对账共用该地址。测试网仅允许 `https://api-testnet.predict.fun`。行情发现仍使用 `configs/data.json` 中的 `predictPublic.apiBaseUrl`，行情和钱包 WebSocket 保持原地址。
 
+## Maker 挂单
+
+`symmetric_maker_v1` 默认使用 `start_edge = 0.06`、`order_quantity = 5`、`net_cap = 5`，按市场独立计算净仓。已有显式配置优先。
+
+- 买一为第一档。新单最多落后买一 4 个 tick，超过就跳过。价差允许且两种 Edge 都达标时，最多改善买一 1 个 tick，始终低于卖一。报价不受中间价距离限制。
+- 已有深档单在第二至第六档，且定价和原始定价对应的 Edge 都在 `[start_edge, start_edge + 0.02]` 内时，可以保留排队位置。出现符合条件的买一或更优目标价时优先换价。
+- 撤单中的余量仍计入敞口。额度用满时，收到 HTTP `removed` 或有效撤单终态后按最新行情重算补单。迟到成交继续入账。
+
 ## Maker 恢复日志
 
 实盘 Maker 在派发下单和撤单请求前先将恢复记录追加到操作系统缓存。后台线程从首条未同步记录起计时，默认合并 50 ms 内的写入。账户快照保存前和正常停机时会等待刷盘完成。后台刷盘报错后停止新单，清理撤单时尝试同步保存。

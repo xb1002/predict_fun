@@ -133,14 +133,21 @@ fn valid_quote_price(price: f64, bid: f64, ask: f64, tick: f64, max_level: u8) -
 }
 
 // 二次取整及12位小数沿用研究口径；不引入未使用的梯度或平仓参数。
-fn quote(fair: f64, bid: f64, ask: f64, tick: f64, edge: f64) -> Option<f64> {
-    if ![fair, bid, ask].iter().all(|x| x.is_finite()) {
+fn quote(fair: f64, raw_fair: f64, bid: f64, ask: f64, tick: f64, edge: f64) -> Option<f64> {
+    if ![fair, raw_fair, bid, ask].iter().all(|x| x.is_finite()) {
         return None;
     }
     let raw = ((fair - edge) / tick + 1e-12).floor() * tick;
-    let price = (raw.min(bid + tick).min(ask - tick) / tick + 1e-12).floor() * tick;
+    // 原始 Edge 只够买一时不加价，仍可在买一排队。
+    let best = if raw_fair - (bid + tick) >= edge - 1e-12 {
+        bid + tick
+    } else {
+        bid
+    };
+    let price = (raw.min(best).min(ask - tick) / tick + 1e-12).floor() * tick;
     let price = (price * 1e12).round() / 1e12;
-    valid_quote_price(price, bid, ask, tick, 5).then_some(price)
+    (valid_quote_price(price, bid, ask, tick, 5) && raw_fair - price >= edge - 1e-12)
+        .then_some(price)
 }
 
 impl SymmetricMakerV1Strategy {
@@ -316,18 +323,36 @@ impl Strategy for SymmetricMakerV1Strategy {
                 .then(|| {
                     quote(
                         fair[direction],
+                        raw[direction],
                         bid[direction],
                         ask[direction],
                         tick,
                         start_edge,
                     )
                 })
-                .flatten()
-                .filter(|p| raw[direction].is_finite() && raw[direction] - p >= start_edge - 1e-12);
+                .flatten();
+            let quantity = self.config.order_quantity;
+            let outcome = if direction == 0 {
+                Outcome::Yes
+            } else {
+                Outcome::No
+            };
+            let rejected = target.is_some_and(|price| {
+                self.rejected.iter().any(|q| {
+                    q.market_id == m.market_id
+                        && q.outcome == outcome
+                        && q.price == price
+                        && q.quantity == quantity
+                })
+            });
+            let prioritize_bid = !rejected
+                && target
+                    .is_some_and(|p| p >= bid[direction] - 1e-12 && p * quantity >= 1.0 - 1e-12);
             let offset = direction * 2;
             for order in orders[offset..offset + 2].iter_mut().flatten() {
-                // 按旧单价格检查两种 Edge，至少落后买一一个 Tick 才保留排队位置。
+                // 买一有合格报价时让深单进入撤单流程，补挂仍需通过下方的敞口检查。
                 if available
+                    && !prioritize_bid
                     && !order.retiring
                     && order.price <= bid[direction] - tick + 1e-12
                     && valid_quote_price(order.price, bid[direction], ask[direction], tick, 6)
@@ -354,7 +379,7 @@ impl Strategy for SymmetricMakerV1Strategy {
             {
                 continue;
             }
-            if exposure[direction] + self.config.order_quantity > self.config.net_cap + 1e-9 {
+            if exposure[direction] + quantity > self.config.net_cap + 1e-9 {
                 continue;
             }
             let other = (1 - direction) * 2;
@@ -365,23 +390,12 @@ impl Strategy for SymmetricMakerV1Strategy {
             {
                 continue;
             }
-            let quantity = self.config.order_quantity;
             let cost = quantity * target;
             // Predict 最低买单金额为 1 USDT，不为凑金额增加固定下单量。
             if cost < 1.0 - 1e-12 || cost > collateral + 1e-9 {
                 continue;
             }
-            let outcome = if direction == 0 {
-                Outcome::Yes
-            } else {
-                Outcome::No
-            };
-            if self.rejected.iter().any(|q| {
-                q.market_id == m.market_id
-                    && q.outcome == outcome
-                    && q.price == target
-                    && q.quantity == quantity
-            }) {
+            if rejected {
                 suppressed = true;
                 continue;
             }
