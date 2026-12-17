@@ -79,7 +79,7 @@ impl Default for PredictExecutionConfig {
             dry_run: true,
             allow_approval_transactions: false,
             sync_on_terminal: false,
-            journal_sync_interval_ms: 10,
+            journal_sync_interval_ms: 50,
             slippage_bps: 0,
         }
     }
@@ -333,14 +333,13 @@ mod tests {
     }
 
     #[test]
-    fn maker_journal_interval_defaults_to_ten_ms_and_allows_sync_fallback() {
-        assert_eq!(
-            PredictExecutionConfig::default().journal_sync_interval_ms,
-            10
-        );
-        for ms in [0, 1_000, 1_001] {
+    fn maker_journal_interval_defaults_to_fifty_ms_and_allows_sync_fallback() {
+        let defaults: PredictExecutionConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.journal_sync_interval_ms, 50);
+        for ms in [0, 10, 1_000, 1_001] {
             let config: PredictExecutionConfig =
                 serde_json::from_value(serde_json::json!({"journalSyncIntervalMs": ms})).unwrap();
+            assert_eq!(config.journal_sync_interval_ms, ms);
             assert_eq!(config.validate().is_ok(), ms <= 1_000);
         }
     }

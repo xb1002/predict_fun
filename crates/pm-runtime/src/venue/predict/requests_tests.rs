@@ -520,7 +520,7 @@ async fn maker_removed_releases_before_wallet_ack_and_ignores_late_controls() {
 
 #[tokio::test]
 async fn maker_cancel_and_replacement_recover_with_foreground_or_background_sync() {
-    for (replace, interval) in [(true, 0), (false, 0), (true, 10), (false, 10)] {
+    for (replace, interval) in [(true, 0), (false, 0), (true, 50), (false, 50)] {
         let (mut session, dir, _, _) = super::super::tests::capture_fixture();
         session.config.journal_sync_interval_ms = interval;
         session.configure_journal().unwrap();
