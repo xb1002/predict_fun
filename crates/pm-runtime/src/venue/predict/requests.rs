@@ -763,7 +763,8 @@ impl Session {
             && !self.account.stream_fill_recovery_required
     }
 
-    /// 普通 orderCancelled 也可能是 INVALIDATED。只有本次 removed 与同一笔 WS 回报相互印证才直接释放余量。
+    /// 普通 orderCancelled 也可能是 INVALIDATED。Post-only 的 removed 已独立确认，
+    /// 其余订单仍须结合本次撤单结果核验。
     pub(super) fn confirm_cancel(
         &mut self,
         record: &PredictRecoveryRecord,

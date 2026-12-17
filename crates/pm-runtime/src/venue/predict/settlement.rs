@@ -316,14 +316,26 @@ pub fn reduce(
         }
     }
     if event.phase == Phase::Failed && record.status == RecoveryStatus::Filled && gross < amount {
-        next.status = RecoveryStatus::Accepted;
-        // Maker 已在全额撮合时释放槽位，恢复的余量由执行层按原订单号撤回。
-        d.pending_cancel |= d.intent.post_only;
-        d.order_status = if gross.is_zero() {
-            OrderEventStatus::Accepted
+        // 全额撮合的回报可能抢在 HTTP removed 前到达。结算失败只回滚成交，
+        // 已被移除的订单没有可重新挂回的余量。
+        if d.execution_evidence
+            .last_command
+            .as_ref()
+            .is_some_and(|c| c.result == pm_contracts::ExecutionCommandResult::Succeeded)
+        {
+            next.status = RecoveryStatus::Canceled;
+            d.order_status = OrderEventStatus::Canceled;
+            d.pending_cancel = false;
         } else {
-            OrderEventStatus::PartiallyFilled
-        };
+            next.status = RecoveryStatus::Accepted;
+            // Maker 已在全额撮合时释放槽位，恢复的余量由执行层按原订单号撤回。
+            d.pending_cancel |= d.intent.post_only;
+            d.order_status = if gross.is_zero() {
+                OrderEventStatus::Accepted
+            } else {
+                OrderEventStatus::PartiallyFilled
+            };
+        }
     }
     next.updated_at_ns = now;
     let mut update = order_update(&next, now)?;

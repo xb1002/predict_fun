@@ -714,6 +714,22 @@ async fn maker_wallet_rejection_wins_over_in_flight_cancel_response() {
     assert!(!session.cancel_backoff.contains_key(&id));
 }
 
+fn maker_match(server: &Server, mut event: Value, half: bool) -> Value {
+    let (venue_id, hash) = server.state.identities.lock().unwrap()[0].clone();
+    event["orderHash"] = hash.into();
+    event["orderId"] = venue_id.into();
+    event["isMaker"] = true.into();
+    event["details"]["quantity"] = "2.600".into();
+    event["timestamp"] = (pm_market_data::time::now_ns() / 1_000_000).into();
+    let shares = if half {
+        1_300_000_000_000_000_000u64
+    } else {
+        2_600_000_000_000_000_000u64
+    };
+    event["fill"] = json!({"executedSizeWei":shares.to_string(),"executedPriceWei":"400000000000000000","executedValueWei":(shares*2/5).to_string()});
+    event
+}
+
 #[tokio::test]
 async fn failed_full_maker_fill_reopens_and_cancels_without_a_strategy_slot() {
     use pm_contracts::ManagedStrategy;
@@ -721,13 +737,8 @@ async fn failed_full_maker_fill_reopens_and_cancels_without_a_strategy_slot() {
     let server = server(&mut session).await;
     let (mut strategy, id) = start_maker(&mut session);
     until(&mut session, |s| s.requests.is_empty()).await;
-    let (venue_id, hash) = server.state.identities.lock().unwrap()[0].clone();
-    fill["orderHash"] = hash.into();
-    fill["orderId"] = venue_id.clone().into();
-    fill["isMaker"] = true.into();
-    fill["details"]["quantity"] = "2.600".into();
-    fill["timestamp"] = (pm_market_data::time::now_ns() / 1_000_000).into();
-    fill["fill"] = json!({"executedSizeWei":"2600000000000000000","executedPriceWei":"400000000000000000","executedValueWei":"1040000000000000000"});
+    fill = maker_match(&server, fill, false);
+    let venue_id = fill["orderId"].as_str().unwrap().to_owned();
     let submitted = deliver(&mut session, fill.clone());
     assert_eq!(submitted[0].status, OrderEventStatus::Filled);
     strategy.on_order_update(&submitted[0]).unwrap();
@@ -773,11 +784,7 @@ async fn maker_late_fill_after_removed_is_booked_once_without_reopening() {
     until(&mut session, |s| s.requests.is_empty()).await;
     session.sync_quotes(&mut strategy, true).unwrap();
     until(&mut session, |s| s.requests.is_empty()).await;
-    let (venue_id, hash) = server.state.identities.lock().unwrap()[0].clone();
-    fill["orderHash"] = hash.into();
-    fill["orderId"] = venue_id.into();
-    fill["settlementId"] = "fill-before-wallet-cancel".into();
-    fill["fill"] = json!({"executedSizeWei":"2600000000000000000","executedPriceWei":"400000000000000000","executedValueWei":"1040000000000000000"});
+    fill = maker_match(&server, fill, false);
     let updates = deliver(&mut session, fill.clone());
     assert_eq!(updates[0].status, OrderEventStatus::Canceled);
     assert!(updates[0].filled_quantity > 0.);
@@ -792,6 +799,194 @@ async fn maker_late_fill_after_removed_is_booked_once_without_reopening() {
         session.ledgers["456"].orders()[&id].status,
         OrderEventStatus::Canceled
     );
+}
+
+#[tokio::test]
+async fn maker_replacement_retires_on_late_fill_only_in_its_own_market() {
+    use pm_contracts::ManagedStrategy;
+    let (mut session, _dir, mut fill, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    *server.state.removal.lock().unwrap() = "removed".into();
+    let (mut order, ctx) = intent(&session, "456", 2.6);
+    order.post_only = true;
+    let mut strategy = pm_strategies::SelectedStrategy::Maker(
+        pm_strategies::SymmetricMakerV1Strategy::new(pm_strategies::SymmetricMakerV1Config {
+            net_cap: 2.6,
+            order_quantity: 2.6,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (old, _) = session.start_submit(&order, &ctx).unwrap();
+    strategy.register_order(&old, &order).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    session.sync_quotes(&mut strategy, true).unwrap();
+    let removed = until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(removed.len(), 1);
+    strategy.on_order_update(&removed[0]).unwrap();
+    let now = pm_market_data::time::now_ns();
+    assert_eq!(session.snapshot(&ctx, now).unwrap().pending_yes_qty, 0.);
+    let (new, denied) = session.start_submit(&order, &ctx).unwrap();
+    assert!(denied.is_none());
+    strategy.register_order(&new, &order).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 2);
+    // 旧单的撤单和入簿回报均晚于补单，不能释放补单或用累计量代替逐笔成交。
+    let mut cancel = maker_control(&server, "orderCancelled");
+    cancel["details"]["quantityFilled"] = "1.300".into();
+    assert!(deliver(&mut session, cancel).is_empty());
+    assert!(session.last_refresh.elapsed() >= Duration::from_secs(60));
+    assert!(deliver(&mut session, maker_control(&server, "orderAccepted")).is_empty());
+    let snapshot = session.snapshot(&ctx, now).unwrap();
+    assert_eq!(
+        (snapshot.pending_yes_qty, snapshot.yes_position_qty),
+        (2.6, 0.)
+    );
+    fill = maker_match(&server, fill, true);
+    let late = deliver(&mut session, fill.clone());
+    assert_eq!(late[0].client_order_id, old);
+    assert_eq!(late[0].status, OrderEventStatus::Canceled);
+    strategy.on_order_update(&late[0]).unwrap();
+    let snapshot = session.snapshot(&ctx, now).unwrap();
+    assert_eq!(
+        (snapshot.yes_position_qty, snapshot.pending_yes_qty),
+        (1.3, 2.6)
+    );
+    let pm_strategies::SelectedStrategy::Maker(maker) = &mut strategy else {
+        unreachable!()
+    };
+    maker.recheck_limits(&snapshot);
+    assert_eq!(maker.retiring_orders().next().unwrap().client_order_id, new);
+    session.sync_quotes(&mut strategy, false).unwrap();
+    let withdrawn = until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(withdrawn[0].client_order_id, new);
+    assert!(deliver(&mut session, fill.clone()).is_empty());
+    fill["type"] = "orderTransactionSuccess".into();
+    fill["fee"] = json!({"amountWei":"0","type":"SHARES"});
+    deliver(&mut session, fill.clone());
+    assert!(deliver(&mut session, fill).is_empty());
+    let snapshot = session.snapshot(&ctx, now).unwrap();
+    assert_eq!(
+        (snapshot.yes_position_qty, snapshot.pending_yes_qty),
+        (1.3, 0.)
+    );
+    let (_, other) = intent(&session, "789", 2.6);
+    let independent = session
+        .account
+        .snapshot(
+            &other,
+            [U256::from(7891), U256::from(7892)],
+            &session.assembly.state,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        (independent.yes_position_qty, independent.pending_yes_qty),
+        (0., 0.)
+    );
+}
+
+#[tokio::test]
+async fn late_match_is_booked_even_if_replacement_spent_available_collateral() {
+    let (mut session, _dir, fill, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    *server.state.removal.lock().unwrap() = "removed".into();
+    // 初始订单预留 1.2506，余下 1.7494 足够挂一笔 1.04 的报价。
+    session.account.collateral = U256::from(3_000_000_000_000_000_000u64);
+    session
+        .account
+        .recompute_available(&session.assembly.state)
+        .unwrap();
+    let (_, id) = start_maker(&mut session);
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(
+        session.cancel(&id).await.unwrap().unwrap().status,
+        OrderEventStatus::Canceled
+    );
+    let (_, replacement) = start_maker(&mut session);
+    until(&mut session, |s| s.requests.is_empty()).await;
+    let late = deliver(&mut session, maker_match(&server, fill, false));
+    assert_eq!(late[0].filled_quantity, 2.6);
+    assert_eq!(session.account.free_collateral, 0.);
+    assert!(!session.ready(pm_market_data::time::now_ns()));
+    session.cancel(&replacement).await.unwrap().unwrap();
+    assert!((session.account.free_collateral - 0.7094).abs() < 1e-9);
+    assert!(!session.ready(pm_market_data::time::now_ns()));
+}
+
+#[tokio::test]
+async fn maker_full_match_then_removed_then_failed_does_not_reopen() {
+    let (mut session, _dir, mut fill, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    *server.state.removal.lock().unwrap() = "removed".into();
+    server.state.cancel_blocked.store(true, Ordering::SeqCst);
+    let (_, id) = start_maker(&mut session);
+    until(&mut session, |s| s.requests.is_empty()).await;
+    session.start_cancel(&id).unwrap();
+    until(&mut session, |_| {
+        server.state.cancels.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    fill = maker_match(&server, fill, false);
+    assert_eq!(
+        deliver(&mut session, fill.clone())[0].status,
+        OrderEventStatus::Filled
+    );
+    server.cancel_gate.add_permits(1);
+    assert!(
+        until(&mut session, |s| s.requests.is_empty())
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        session.assembly.state.records()[&id].status,
+        RecoveryStatus::Filled
+    );
+    fill["type"] = "orderTransactionFailed".into();
+    fill.as_object_mut().unwrap().remove("isMaker");
+    let rollback = deliver(&mut session, fill.clone());
+    assert_eq!(rollback[0].status, OrderEventStatus::Canceled);
+    assert_eq!(rollback[0].filled_quantity, 0.);
+    assert_eq!(
+        session.ledgers["456"].orders()[&id].status,
+        OrderEventStatus::Canceled
+    );
+    assert!(
+        !session.assembly.state.records()[&id]
+            .details
+            .as_ref()
+            .unwrap()
+            .pending_cancel
+    );
+    assert!(deliver(&mut session, fill).is_empty());
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn maker_ambiguous_removal_does_not_free_the_quote() {
+    for response in ["noop", "rejected", "unknown"] {
+        let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+        let server = server(&mut session).await;
+        *server.state.removal.lock().unwrap() = response.into();
+        let (_, id) = start_maker(&mut session);
+        until(&mut session, |s| s.requests.is_empty()).await;
+        let reserved = session.account.free_collateral;
+        session.start_cancel(&id).unwrap();
+        assert!(
+            until(&mut session, |s| s.requests.is_empty())
+                .await
+                .is_empty()
+        );
+        assert!(deliver(&mut session, maker_control(&server, "orderCancelled")).is_empty());
+        assert_eq!(session.account.free_collateral, reserved);
+        assert!(
+            session.assembly.state.records()[&id]
+                .details
+                .as_ref()
+                .unwrap()
+                .pending_cancel
+        );
+    }
 }
 
 #[tokio::test]

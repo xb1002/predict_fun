@@ -394,7 +394,7 @@ impl ExecutionLedger {
             order.last_received_ns = order.last_received_ns.max(update.ts_init_ns);
             if correction.reason == pm_contracts::FillCorrectionReason::SettlementFailed
                 && order.status == OrderEventStatus::Filled
-                && !terminal(update.status)
+                && (!terminal(update.status) || update.status == OrderEventStatus::Canceled)
             {
                 order.status = update.status;
                 order.ack_cancel_armed = false;

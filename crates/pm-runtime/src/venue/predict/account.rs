@@ -407,6 +407,18 @@ impl Account {
                 .checked_add(value)
                 .context("Predict external reservations overflow")?;
         }
+        // 补单已占用余额时，旧单的迟到成交仍须入账。资金不足就停开并撤回在途报价，
+        // 由现有账户核对流程恢复，不能把有效的逐笔成交当作无效证据。
+        if reserved > self.collateral
+            && state.active_records().any(|r| {
+                !terminal(r.status) && r.details.as_ref().is_some_and(|d| d.intent.post_only)
+            })
+        {
+            self.free_collateral = 0.;
+            self.freeze();
+            self.reconciliation_frozen = true;
+            return Ok(());
+        }
         self.free_collateral = units(
             self.collateral
                 .checked_sub(reserved)

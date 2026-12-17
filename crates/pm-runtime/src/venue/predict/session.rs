@@ -2594,6 +2594,14 @@ impl Session {
                     .is_none_or(|id| Some(id) == event.order_id.as_ref()),
                 "Predict control order identity mismatch"
             );
+            // WS 撤单的累计量可能先于逐笔成交到达。只唤醒后台对账，不重复释放或直接记仓。
+            if d.intent.post_only
+                && event.kind == WalletEventKind::OrderCancelled
+                && let (_, Some(filled)) = event.cancel_quantities()
+                && filled > super::account::integer(&d.filled_wei)?
+            {
+                self.last_refresh = Instant::now() - Duration::from_secs(61);
+            }
             // 成交已经证明订单被接受，迟到的入簿回报不能覆盖成交证据。
             let duplicate = if status == pm_contracts::OrderEventStatus::Accepted {
                 d.execution_evidence.accepted_source.is_some()
