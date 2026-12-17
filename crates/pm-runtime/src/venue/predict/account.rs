@@ -930,9 +930,10 @@ impl Account {
                         && current.details.as_ref().is_some_and(|d| {
                             integer(&d.filled_wei).ok() == Some(remote_gross)
                                 && d.settlements.values().all(|e| {
+                                    // 已核实失败的撮合不计入成交量，也不应阻塞同一订单的其他成交。
                                     e.evidence.quarantine.is_none()
-                                        && e.phase == super::settlement::Phase::Confirmed
-                                        && e.evidence.verified.is_some()
+                                        && e.phase != super::settlement::Phase::Provisional
+                                        && e.evidence.verified == Some(e.phase)
                                 })
                         });
                     if can_resolve

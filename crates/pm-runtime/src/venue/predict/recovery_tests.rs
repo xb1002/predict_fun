@@ -1406,6 +1406,30 @@ async fn rpc_outage_defers_reconciliation_only_after_a_trusted_baseline() {
 }
 
 #[tokio::test]
+async fn verified_failed_settlement_does_not_block_complete_match_coverage() {
+    let (mut session, _dir, submitted, success) = tests::capture_fixture();
+    let mut failed = submitted.clone();
+    failed["type"] = "orderTransactionFailed".into();
+    failed["settlementId"] = "failed-attempt".into();
+    session
+        .apply_execution_event(&WalletEvent::parse(failed).unwrap())
+        .unwrap();
+    let h = harness(&mut session, submitted, Some(&success)).await;
+    let collateral = session.account.collateral;
+    let position = session.account.positions["123"];
+    session.account.freeze();
+    h.remote.lock().unwrap().matches = Some(vec![]);
+    session.refresh().await.unwrap();
+    assert_eq!(session.account.unresolved_orders.len(), 1);
+    h.remote.lock().unwrap().matches = None;
+    session.refresh().await.unwrap();
+    assert!(session.account.unresolved_orders.is_empty());
+    assert!(!session.account.stream_fill_recovery_required);
+    assert_eq!(session.account.collateral, collateral);
+    assert_eq!(session.account.positions["123"], position);
+}
+
+#[tokio::test]
 async fn malformed_venue_coverage_is_quarantined_without_inventing_a_fill() {
     for missing in [false, true] {
         let (mut session, _dir, submitted, _) = tests::capture_fixture();
