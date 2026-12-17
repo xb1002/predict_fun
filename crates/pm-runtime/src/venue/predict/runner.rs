@@ -344,11 +344,6 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                             }
                         }
                             Input::Book(f)=>{for child in markets.values_mut(){
-                                let context=&child.snapshots.instruments.context;
-                                if (f.instrument_id==context.yes_instrument_id || f.instrument_id==context.no_instrument_id)
-                                    && let Some(session)=execution.as_mut() {
-                                    session.observe_maker_book(&f,context.expiry_ns)?;
-                                }
                                 if f.instrument_id==child.snapshots.instruments.context.yes_instrument_id {child.snapshots.ingest_book_freshness(f.clone())?;
                             if !f.valid && config.evaluation_recording_enabled {if let Some(r)=&recorder {public_recording.gap(r,&run_id,&child.snapshots.instruments.context.market_id,f.received_ns,"book_transport_or_snapshot_unavailable")?;}}
                         }}}

@@ -35,7 +35,6 @@ fn permission_usage(
     if step.erc1155 {
         return Ok((confirmed, reserved));
     }
-    let now = pm_market_data::time::now_ns();
     for r in state.permission_records() {
         let Some(d) = &r.details else { continue };
         if d.intent.side != pm_contracts::OrderSide::Buy
@@ -63,7 +62,7 @@ fn permission_usage(
         if consumed > U256::ZERO {
             confirmed.insert(r.client_order_id.clone(), consumed);
         }
-        if !terminal(r.status) || r.holds_remainder(now) || d.needs_verification(state.session_id) {
+        if !terminal(r.status) || d.needs_verification(state.session_id) {
             let total = integer(&d.taker_amount)?;
             let remaining = total
                 .checked_sub(integer(&d.filled_wei)?)

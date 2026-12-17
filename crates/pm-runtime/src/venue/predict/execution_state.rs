@@ -97,23 +97,9 @@ impl PredictRecoveryRecord {
             .is_some_and(|d| !d.settlements.is_empty())
     }
 
-    // 撤单可能先于已撮合部分的结算事件到达。未解释的余量在本市场结束前仍占额度。
-    pub(super) fn holds_remainder(&self, now: i64) -> bool {
-        matches!(
-            self.status,
-            RecoveryStatus::Canceled | RecoveryStatus::Expired
-        ) && self.details.as_ref().is_some_and(|d| {
-            d.execution_evidence
-                .match_hold_until_ns
-                .is_some_and(|t| now < t)
-                && d.filled_wei != d.taker_amount
-        })
-    }
-
     // 终态后的临时成交仍占用资金，断线后还会变成待核对成交。
     fn needs_tracking(&self, session: i64) -> bool {
         !super::account::terminal(self.status)
-            || self.holds_remainder(pm_market_data::time::now_ns())
             || self.details.as_ref().is_some_and(|d| {
                 d.needs_verification(session)
                     || d.settlements
@@ -158,8 +144,9 @@ pub struct OrderDetails {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ExecutionEvidence {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub match_hold_until_ns: Option<i64>,
+    // 兼容旧恢复日志，盘口推断的待结算量不再占用额度。
+    #[serde(default, rename = "matchHoldUntilNs", skip_serializing)]
+    pub legacy_match_hold_until_ns: Option<i64>,
     #[serde(default)]
     pub execution_semantics_version: Option<u8>,
     #[serde(default)]
@@ -562,7 +549,6 @@ impl PredictExecutionState {
                             && d.filled_wei == "0"
                             && d.settlements.is_empty()
                             && d.applied_settlement_ids.is_empty()
-                            && d.execution_evidence.match_hold_until_ns.is_none()
                             && !d.needs_verification(self.session_id)
                     }
                     _ => false,

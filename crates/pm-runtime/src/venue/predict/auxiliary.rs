@@ -382,8 +382,6 @@ mod tests {
                     received_ns: ms * 1_000_000,
                     source_ns: ms * 1_000_000,
                     valid: ms != 1020,
-                    best_bid_milli: None,
-                    pending_bid_milli: vec![],
                 })
                 .unwrap();
             snapshot.advance(ms * 1_000_000).unwrap();

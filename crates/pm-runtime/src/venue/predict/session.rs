@@ -2020,77 +2020,6 @@ impl Session {
         self.manual_cancels = true;
     }
 
-    pub(super) fn observe_maker_book(
-        &mut self,
-        book: &pm_contracts::BookFreshness,
-        expiry_ns: i64,
-    ) -> Result<()> {
-        if !self.manual_cancels || book.received_ns >= expiry_ns {
-            return Ok(());
-        }
-        // 撤单回报的 quantityFilled 不含尚未结算的撮合。
-        let mut holds = Vec::new();
-        let mut early = None;
-        for r in self.assembly.state.active_records() {
-            let Some(d) = &r.details else { continue };
-            if terminal(r.status)
-                || !d.intent.post_only
-                || d.intent.side != OrderSide::Buy
-                || d.intent.instrument_id != book.instrument_id
-                || d.created_at_ns > book.source_ns
-                || d.execution_evidence.match_hold_until_ns.is_some()
-            {
-                continue;
-            }
-            let Some(price) = d.intent.limit_price else {
-                continue;
-            };
-            let tick = (price * 1000.).round() as u16;
-            let pending = book.pending_bid_milli.iter().any(|&(price, since)| {
-                price == tick && (since >= d.created_at_ns || book.best_bid_milli != Some(tick))
-            });
-            // 同一帧的报价可能已触发撤单，入簿回报也可能晚于盘口跌穿挂价。
-            let vanished = book.best_bid_milli.is_none_or(|bid| bid < tick);
-            if vanished || pending {
-                let mut next = r.clone();
-                next.details
-                    .as_mut()
-                    .unwrap()
-                    .execution_evidence
-                    .match_hold_until_ns = Some(expiry_ns);
-                next.updated_at_ns = pm_market_data::time::now_ns();
-                holds.push(next);
-            } else if d.pending_cancel
-                && book.valid
-                && book.source_ns > r.updated_at_ns
-                && book.best_bid_milli.is_some_and(|bid| bid > tick)
-                && d.filled_wei == "0"
-                && self.can_verify_cancel(d)
-                && (0..=100_000_000)
-                    .contains(&pm_market_data::time::now_ns().saturating_sub(book.source_ns))
-                && matches!(
-                    self.cancel_backoff.get(&r.client_order_id),
-                    Some(requests::CancelGate::Verifying {
-                        allow_early: true,
-                        ..
-                    })
-                )
-            {
-                // 盘口只触发查询，不释放订单。
-                early = Some(r.client_order_id.clone());
-            }
-        }
-        for next in holds {
-            self.assembly.state.append(&next)?;
-            self.revision = self.revision.wrapping_add(1);
-            tracing::info!(target: "predict_execution", market = %next.details.as_ref().unwrap().intent.market_id, "maker settlement exposure retained");
-        }
-        if let Some(id) = early {
-            self.check_due_cancels(Some(&id));
-        }
-        Ok(())
-    }
-
     pub async fn start(config: &crate::config::RuntimeConfig) -> Result<Option<Self>> {
         let Some(assembly) = assemble(config, &ProcessSecretProvider)? else {
             return Ok(None);
@@ -2346,7 +2275,7 @@ impl Session {
                     Some(
                         requests::CancelGate::InFlight(_)
                             | requests::CancelGate::Verifying { .. }
-                            | requests::CancelGate::Checking { .. }
+                            | requests::CancelGate::Checking
                     )
                 )
             });
@@ -2393,7 +2322,7 @@ impl Session {
             }
         }
         if !refresh_due && self.recovery_task.is_none() && !self.reauth_attempted {
-            self.check_due_cancels(None);
+            self.check_due_cancels();
         }
         if refresh_due
             && self.recovery_task.is_none()
@@ -3352,7 +3281,7 @@ impl Session {
             self.start_cancel(id)?;
         }
         // 缺号时先按哈希查原单，未知或矛盾结果再由 poll 升级为账户对账。
-        self.check_due_cancels(None);
+        self.check_due_cancels();
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut updates = Vec::new();
         while Instant::now() < deadline {
@@ -3361,7 +3290,7 @@ impl Session {
                     matches!(
                         gate,
                         requests::CancelGate::Verifying { .. }
-                            | requests::CancelGate::Checking { .. }
+                            | requests::CancelGate::Checking
                             | requests::CancelGate::Reconcile(_)
                     )
                 })

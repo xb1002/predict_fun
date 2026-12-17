@@ -52,8 +52,6 @@ impl OrderBooks {
                 received_ns: received,
                 source_ns: snapshot.envelope.ts_event_ns,
                 valid: bbo.is_some(),
-                best_bid_milli: bid.map(|p| (p * 1000.).round() as u16),
-                pending_bid_milli: Vec::new(),
             });
         if freshness.as_ref().is_some_and(|f| f.valid) {
             state.last_received = Some(received);
