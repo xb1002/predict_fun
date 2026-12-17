@@ -474,7 +474,7 @@ async fn provisional_buys_reserve_opposite_headroom_only_in_their_market() {
 }
 
 #[tokio::test]
-async fn maker_receipt_allows_cancel_before_ack_but_keeps_reservation_until_confirmed() {
+async fn maker_removed_releases_before_wallet_ack_and_ignores_late_controls() {
     use pm_contracts::ManagedStrategy;
     let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
     let server = server(&mut session).await;
@@ -490,29 +490,23 @@ async fn maker_receipt_allows_cancel_before_ack_but_keeps_reservation_until_conf
     assert!(reserved < initial);
     session.sync_quotes(&mut strategy, true).unwrap();
     assert!(strategy.cancel_orders().is_empty());
-    until(&mut session, |s| s.requests.is_empty()).await;
+    let updates = until(&mut session, |s| s.requests.is_empty()).await;
     assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
     let d = session.assembly.state.records()[&id]
         .details
         .as_ref()
         .unwrap();
-    assert!(d.pending_cancel && d.execution_evidence.accepted_source.is_none());
-    assert_eq!(d.order_status, OrderEventStatus::Submitted);
-    assert!(
-        session.ledgers["456"].orders()[&id]
-            .acknowledged_ns
-            .is_none()
-    );
-    assert_eq!(session.account.free_collateral, reserved);
-    assert!(matches!(
-        session.cancel_backoff.get(&id),
-        Some(CancelGate::Verifying { .. })
-    ));
-    assert!(session.last_refresh.elapsed() < Duration::from_secs(60));
-
-    let canceled = maker_control(&server, "orderCancelled");
-    let updates = deliver(&mut session, canceled.clone());
+    assert!(!d.pending_cancel && d.execution_evidence.accepted_source.is_none());
+    assert_eq!(d.order_status, OrderEventStatus::Canceled);
     assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].reason, "removed");
+    assert_eq!(
+        session.drain_commands().last().unwrap().result,
+        pm_contracts::ExecutionCommandResult::Succeeded
+    );
+    assert!(!session.cancel_backoff.contains_key(&id));
+    assert!(session.last_refresh.elapsed() < Duration::from_secs(60));
+    let canceled = maker_control(&server, "orderCancelled");
     assert_eq!(updates[0].status, OrderEventStatus::Canceled);
     assert_eq!(session.account.free_collateral, initial);
     assert!(deliver(&mut session, maker_control(&server, "orderAccepted")).is_empty());
@@ -533,9 +527,9 @@ async fn empty_maker_cancel_shares_one_sync_with_replacement_or_flushes_when_idl
         let (_, id) = start_maker(&mut session);
         until(&mut session, |s| s.requests.is_empty()).await;
         session.start_cancel(&id).unwrap();
-        until(&mut session, |s| s.requests.is_empty()).await;
         let before = session.assembly.state.journal_syncs;
-        let updates = deliver(&mut session, maker_control(&server, "orderCancelled"));
+        let updates = until(&mut session, |s| s.requests.is_empty()).await;
+        assert!(deliver(&mut session, maker_control(&server, "orderCancelled")).is_empty());
         assert_eq!(updates[0].status, OrderEventStatus::Canceled);
         assert_eq!(session.assembly.state.journal_syncs, before);
         let replacement = replace.then(|| start_maker(&mut session).1);
@@ -622,14 +616,11 @@ async fn maker_wallet_ack_can_cancel_and_finish_before_post_returns() {
         strategy.on_order_update(&update).unwrap();
         session.sync_quotes(&mut strategy, false).unwrap();
     }
-    until(&mut session, |s| {
-        matches!(
-            s.cancel_backoff.get(&id),
-            Some(CancelGate::Verifying { .. })
-        )
+    let updates = until(&mut session, |s| {
+        s.assembly.state.records()[&id].status == RecoveryStatus::Canceled
     })
     .await;
-    let updates = deliver(&mut session, maker_control(&server, "orderCancelled"));
+    assert!(deliver(&mut session, maker_control(&server, "orderCancelled")).is_empty());
     assert_eq!(updates[0].status, OrderEventStatus::Canceled);
     server.submit_gate.add_permits(1);
     assert!(
@@ -774,7 +765,7 @@ async fn failed_full_maker_fill_reopens_and_cancels_without_a_strategy_slot() {
 }
 
 #[tokio::test]
-async fn maker_fill_before_wallet_cancel_wins_over_late_control_events() {
+async fn maker_late_fill_after_removed_is_booked_once_without_reopening() {
     let (mut session, _dir, mut fill, _) = super::super::tests::capture_fixture();
     let server = server(&mut session).await;
     *server.state.removal.lock().unwrap() = "removed".into();
@@ -787,10 +778,9 @@ async fn maker_fill_before_wallet_cancel_wins_over_late_control_events() {
     fill["orderId"] = venue_id.into();
     fill["settlementId"] = "fill-before-wallet-cancel".into();
     fill["fill"] = json!({"executedSizeWei":"2600000000000000000","executedPriceWei":"400000000000000000","executedValueWei":"1040000000000000000"});
-    assert_eq!(
-        deliver(&mut session, fill.clone())[0].status,
-        OrderEventStatus::Filled
-    );
+    let updates = deliver(&mut session, fill.clone());
+    assert_eq!(updates[0].status, OrderEventStatus::Canceled);
+    assert!(updates[0].filled_quantity > 0.);
     let position = session.account.positions["4561"];
     assert!(position > U256::ZERO);
     assert!(deliver(&mut session, maker_control(&server, "orderCancelled")).is_empty());
@@ -800,7 +790,7 @@ async fn maker_fill_before_wallet_cancel_wins_over_late_control_events() {
     assert!(!session.cancel_backoff.contains_key(&id));
     assert_eq!(
         session.ledgers["456"].orders()[&id].status,
-        OrderEventStatus::Filled
+        OrderEventStatus::Canceled
     );
 }
 

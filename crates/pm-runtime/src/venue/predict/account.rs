@@ -1354,18 +1354,8 @@ impl Account {
         mut command: pm_contracts::ExecutionCommandUpdate,
         removal: &Result<Removal>,
         now: i64,
-    ) -> Result<pm_contracts::ExecutionCommandUpdate> {
+    ) -> Result<(pm_contracts::ExecutionCommandUpdate, Option<OrderUpdate>)> {
         command.ts_init_ns = now;
-        use pm_contracts::ExecutionCommandResult::{OutcomeUnknown, Rejected};
-        let (result, reason) = match removal {
-            Ok(Removal::Locked) => (Rejected, "locked"),
-            Err(error) if error.is::<RateLimited>() => (Rejected, "predict_rate_limit"),
-            Ok(Removal::Removed) => (OutcomeUnknown, "removed_pending_terminal"),
-            Ok(Removal::Noop) => (OutcomeUnknown, "noop_pending_terminal"),
-            _ => (OutcomeUnknown, "unknown"),
-        };
-        command.result = result;
-        command.reason = reason.into();
         let mut record = state
             .records()
             .get(&command.client_order_id)
@@ -1379,13 +1369,38 @@ impl Account {
             d.order_id == command.venue_order_id,
             "Predict cancel response identity mismatch"
         );
-        // 迟到的旧请求回报保留给观测，但不得覆盖新请求的恢复依据。
-        if d.execution_evidence.cancel_attempts == command.attempt.unwrap_or_default() {
-            d.execution_evidence.last_command = Some(command.clone());
-            record.updated_at_ns = now;
-            state.append(&record)?;
+        use pm_contracts::ExecutionCommandResult::{OutcomeUnknown, Rejected, Succeeded};
+        let (result, reason) = match removal {
+            Ok(Removal::Locked) => (Rejected, "locked"),
+            Err(error) if error.is::<RateLimited>() => (Rejected, "predict_rate_limit"),
+            Ok(Removal::Removed) if d.intent.post_only => (Succeeded, "removed"),
+            Ok(Removal::Removed) => (OutcomeUnknown, "removed_pending_terminal"),
+            Ok(Removal::Noop) => (OutcomeUnknown, "noop_pending_terminal"),
+            _ => (OutcomeUnknown, "unknown"),
+        };
+        command.result = result;
+        command.reason = reason.into();
+        // 迟到的旧请求回报只作观测，不改变当前撤单和订单终态。
+        if d.execution_evidence.cancel_attempts != command.attempt.unwrap_or_default() {
+            return Ok((command, None));
         }
-        Ok(command)
+        d.execution_evidence.last_command = Some(command.clone());
+        record.updated_at_ns = now;
+        if result == Succeeded && d.pending_cancel && !terminal(record.status) {
+            // 移除只终止挂单余量，保留累计成交、订单身份和结算记录供迟到回报使用。
+            d.pending_cancel = false;
+            d.order_status = OrderEventStatus::Canceled;
+            record.status = RecoveryStatus::Canceled;
+            let mut update = super::settlement::order_update(&record, now)?;
+            update.reason = "removed".into();
+            self.projection_invalid = true;
+            state.append_control(&record)?;
+            self.recompute_available(state)?;
+            self.projection_invalid = false;
+            return Ok((command, Some(update)));
+        }
+        state.append(&record)?;
+        Ok((command, None))
     }
 
     pub async fn cancel(
@@ -1402,9 +1417,10 @@ impl Account {
         let result = rest
             .remove(command.venue_order_id.as_deref().expect("cancel venue id"))
             .await;
-        self.finish_cancel(state, command, &result, pm_market_data::time::now_ns())?;
+        let (_, update) =
+            self.finish_cancel(state, command, &result, pm_market_data::time::now_ns())?;
         result?;
-        Ok(None)
+        Ok(update)
     }
 }
 

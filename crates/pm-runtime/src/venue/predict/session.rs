@@ -3232,7 +3232,11 @@ impl Session {
         self.start_cancel(id)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         while !self.requests.is_empty() && Instant::now() < deadline {
-            self.poll_requests()?;
+            if let Some(update) = self.poll_requests()?.into_iter().find(|u| {
+                u.client_order_id == id && u.status == pm_contracts::OrderEventStatus::Canceled
+            }) {
+                return Ok(Some(update));
+            }
             tokio::task::yield_now().await;
         }
         Ok(None)

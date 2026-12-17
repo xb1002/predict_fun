@@ -676,7 +676,7 @@ impl ExecutionLedger {
             ExecutionCommandResult::Rejected => {
                 self.cancel_rejected(&update.client_order_id, update.ts_init_ns)?;
             }
-            ExecutionCommandResult::OutcomeUnknown => {}
+            ExecutionCommandResult::Succeeded | ExecutionCommandResult::OutcomeUnknown => {}
         }
         let order = self
             .orders

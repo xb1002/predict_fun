@@ -507,7 +507,7 @@ async fn empty_cancel_releases_legacy_hold_and_late_match_still_books_once() {
         "details":{"marketId":123,"quoteType":"BID","quantity":"1.300","quantityFilled":"0.000"}
     }))
     .unwrap();
-    session.apply_execution_event(&event).unwrap().unwrap();
+    assert!(session.apply_execution_event(&event).unwrap().is_none());
     assert!(session.account.free_collateral > before);
     let pending = |s: &Session, id: &str, time| {
         let mut m = context();

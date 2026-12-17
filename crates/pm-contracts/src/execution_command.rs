@@ -11,6 +11,7 @@ pub enum ExecutionOperation {
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionCommandResult {
     Requested,
+    Succeeded,
     Rejected,
     OutcomeUnknown,
 }

@@ -1068,20 +1068,33 @@ impl Session {
                             self.last_refresh = Instant::now() - Duration::from_secs(61);
                         }
                     }
-                    let update = self.account.finish_cancel(
+                    let (update, canceled) = self.account.finish_cancel(
                         &mut self.assembly.state,
                         command,
                         &result,
                         pm_market_data::time::now_ns(),
                     )?;
+                    let id = update.client_order_id.clone();
+                    let attempt = update.attempt.unwrap_or_default();
+                    self.publish_command(update)?;
+                    if self.assembly.state.records()[&id]
+                        .details
+                        .as_ref()
+                        .is_none_or(|d| d.execution_evidence.cancel_attempts != attempt)
+                    {
+                        continue;
+                    }
+                    self.revision = self.revision.wrapping_add(1);
+                    if let Some(canceled) = canceled {
+                        self.sync_order(&id)?;
+                        updates.push(canceled);
+                        continue;
+                    }
                     let at = if result.as_ref().is_err_and(|e| e.is::<RateLimited>()) {
                         // 限频到期由共享窗口控制，避免再叠加指数退避。
                         Instant::now()
                     } else {
-                        retry_at(
-                            self.cancel_policy.cancel_retry_interval_ms,
-                            update.attempt.unwrap_or(1),
-                        )
+                        retry_at(self.cancel_policy.cancel_retry_interval_ms, attempt)
                     };
                     use super::super::rest::Removal;
                     let gate = if matches!(result, Ok(Removal::Removed | Removal::Noop)) {
@@ -1091,10 +1104,7 @@ impl Session {
                     } else {
                         CancelGate::RetryAt(at)
                     };
-                    let id = update.client_order_id.clone();
                     let previous = self.cancel_backoff.insert(id.clone(), gate);
-                    self.publish_command(update)?;
-                    self.revision = self.revision.wrapping_add(1);
                     let record = self.assembly.state.records().get(&id);
                     if record.is_none_or(|r| terminal(r.status)) {
                         self.cancel_backoff.remove(&id);
