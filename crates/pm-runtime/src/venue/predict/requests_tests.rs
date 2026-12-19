@@ -1,5 +1,6 @@
 use super::super::super::{
     account_stream::{AccountStreamMessage, WalletEvent},
+    common,
     execution_state::RecoveryStatus,
 };
 use super::*;
@@ -14,9 +15,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::Semaphore;
-
-#[path = "../../../../pm-strategies/tests/common/mod.rs"]
-mod common;
 
 #[derive(Default)]
 struct Http {

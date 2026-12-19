@@ -890,11 +890,8 @@ fn record_status(
 }
 
 #[cfg(test)]
-#[path = "../../../../pm-strategies/tests/common/mod.rs"]
-mod common;
-
-#[cfg(test)]
 mod tests {
+    use super::super::common;
     use super::*;
     use pm_contracts::{Outcome, Strategy};
 

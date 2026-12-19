@@ -226,6 +226,31 @@ fn opposite_fill_in_same_batch_as_ack_can_restore_a_pending_price() {
 }
 
 #[test]
+fn late_fill_after_removed_does_not_release_or_overwrite_the_replacement() {
+    let mut strategy = maker(5);
+    let mut ctx = book(0.60, 0.50, 0.52);
+    ctx.execution.yes_position_qty = 45.;
+    let quote = strategy.decide(&ctx).unwrap().remove(0);
+    strategy.register_order("old", &quote).unwrap();
+    strategy.observe_order_id("market", "old", false);
+    strategy.retire_all();
+    assert!(strategy.decide(&ctx).unwrap().is_empty());
+    let removed = common::update(Status::Canceled, "old", 100);
+    assert!(strategy.apply_order_update(&removed).unwrap());
+    assert_eq!(strategy.decide(&ctx).unwrap(), std::slice::from_ref(&quote));
+    strategy.register_order("new", &quote).unwrap();
+    strategy.observe_order_id("market", "new", false);
+    let mut late = common::update(Status::Filled, "old", 200);
+    late.filled_quantity = 5.;
+    assert!(!strategy.apply_order_update(&late).unwrap());
+    // 旧单成交由权威账户入账。新单仍占 5 份，先撤它，不能再补单。
+    ctx.execution.yes_position_qty += 5.;
+    assert_eq!(strategy.recheck_limits(&ctx.execution)[0], 55.);
+    assert_eq!(strategy.cancel_orders(), ["new"]);
+    assert!(strategy.decide(&ctx).unwrap().is_empty());
+}
+
+#[test]
 fn suppresses_only_the_rejected_price_on_the_original_book() {
     let mut strategy = maker(3);
     let ctx = book(0.60, 0.50, 0.52);

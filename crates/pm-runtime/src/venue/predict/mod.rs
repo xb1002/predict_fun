@@ -1,6 +1,9 @@
 pub mod account;
 pub mod account_stream;
 mod auxiliary;
+#[cfg(test)]
+#[path = "../../../../pm-strategies/tests/common/mod.rs"]
+mod common;
 pub mod compaction;
 mod economic_recording;
 pub mod execution;
