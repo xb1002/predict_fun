@@ -19,6 +19,7 @@ mod maker;
 pub mod registry;
 pub mod state;
 pub mod symmetric_maker_v1;
+pub mod symmetric_maker_v2;
 pub mod tail_ioc_v1;
 pub mod taker_ioc_v1;
 
@@ -34,6 +35,9 @@ pub use registry::{
 pub use state::{STATE_SCHEMA_VERSION, TailIocV1State, TakerIocV1MarketState, TakerIocV1State};
 pub use symmetric_maker_v1::{
     SYMMETRIC_MAKER_V1, SymmetricMakerV1Config, SymmetricMakerV1State, SymmetricMakerV1Strategy,
+};
+pub use symmetric_maker_v2::{
+    SYMMETRIC_MAKER_V2, SymmetricMakerV2Config, SymmetricMakerV2State, SymmetricMakerV2Strategy,
 };
 pub use tail_ioc_v1::TailIocV1Strategy;
 pub use taker_ioc_v1::TakerIocV1Strategy;
