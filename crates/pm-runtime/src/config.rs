@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, ensure};
-use pm_contracts::Validate;
 use pm_market_data::LiveConfig;
-use pm_strategies::{StrategyConfig, TAIL_IOC_V1, TAKER_IOC_V1, create_strategy};
+use pm_strategies::{StrategyConfig, TAKER_IOC_V1, create_strategy};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -376,27 +375,7 @@ impl RuntimeConfig {
         }
     }
     pub fn strategy_config(&self) -> Result<StrategyConfig> {
-        match self.strategy_name.as_str() {
-            TAKER_IOC_V1 => {
-                let c: pm_strategies::TakerIocV1Config =
-                    serde_json::from_value(self.strategy.clone())?;
-                c.validate()?;
-                Ok(StrategyConfig::Taker(c))
-            }
-            TAIL_IOC_V1 => {
-                let c: pm_strategies::TailIocV1Config =
-                    serde_json::from_value(self.strategy.clone())?;
-                c.validate()?;
-                Ok(StrategyConfig::Tail(c))
-            }
-            pm_strategies::SYMMETRIC_MAKER_V1 => {
-                let c: pm_strategies::SymmetricMakerV1Config =
-                    serde_json::from_value(self.strategy.clone())?;
-                c.validate()?;
-                Ok(StrategyConfig::Maker(c))
-            }
-            _ => anyhow::bail!("未知策略：{}", self.strategy_name),
-        }
+        pm_control::strategy(&self.strategy_name, self.strategy.clone())
     }
     pub fn execution_available(&self) -> bool {
         self.execution_client_enabled

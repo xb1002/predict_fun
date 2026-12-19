@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use pm_contracts::Validate;
-use pm_strategies::{SYMMETRIC_MAKER_V1, StrategyConfig, TAIL_IOC_V1, TAKER_IOC_V1};
+use pm_strategies::{
+    SYMMETRIC_MAKER_V1, SYMMETRIC_MAKER_V2, StrategyConfig, TAIL_IOC_V1, TAKER_IOC_V1,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, io::Write, path::Path};
@@ -168,6 +170,11 @@ pub fn strategy(name: &str, config: Value) -> Result<StrategyConfig> {
             c.validate()?;
             Ok(StrategyConfig::Maker(c))
         }
+        SYMMETRIC_MAKER_V2 => {
+            let c: pm_strategies::SymmetricMakerV2Config = serde_json::from_value(config)?;
+            c.validate()?;
+            Ok(StrategyConfig::MakerV2(c))
+        }
         _ => anyhow::bail!("未知策略：{name}"),
     }
 }
@@ -198,6 +205,7 @@ pub fn strategy_descriptions() -> Result<Vec<Value>> {
                 TAKER_IOC_V1 => "Taker · 普通吃单",
                 TAIL_IOC_V1 => "Tail · 高概率吃单",
                 SYMMETRIC_MAKER_V1 => "Maker · 对称挂单",
+                SYMMETRIC_MAKER_V2 => "Maker V2 · 对称多档挂单",
                 _ => name,
             };
             Ok(serde_json::json!({"name":name,"label":label,"defaults":defaults,"fields":fields}))
@@ -241,6 +249,7 @@ pub fn canonical(name: &str, config: Value) -> Result<Value> {
         }
         StrategyConfig::Tail(c) => serde_json::to_value(c)?,
         StrategyConfig::Maker(c) => serde_json::to_value(c)?,
+        StrategyConfig::MakerV2(c) => serde_json::to_value(c)?,
     })
 }
 impl Settings {

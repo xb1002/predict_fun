@@ -35,6 +35,28 @@ fn strategy_catalog_is_execution_neutral_and_uses_canonical_parameters() {
 }
 
 #[test]
+fn maker_v2_updates_the_ladder_without_loading_v1_parameters() {
+    let initial = settings(pm_strategies::SYMMETRIC_MAKER_V2);
+    assert_eq!(
+        initial.strategy,
+        json!({"start_edge":0.03, "levels":5, "order_quantity":5.0, "net_cap":50.0})
+    );
+    let change = |patch| {
+        let update = serde_json::from_value(json!({
+            "request_id":"ladder", "expected_revision":0, "strategy_patch":patch
+        }))
+        .unwrap();
+        initial.candidate(&update, 1, false)
+    };
+    let next = change(json!({"levels":3,"start_edge":0.0})).unwrap();
+    assert_eq!(next.strategy["levels"], 3);
+    assert_eq!(next.strategy["start_edge"], 0.);
+    assert!(change(json!({"levels":6})).is_err());
+    assert!(change(json!({"net_cap":4.})).is_err());
+    assert!(change(json!({"overlap_improve":true})).is_err());
+}
+
+#[test]
 fn applied_record_roundtrip_keeps_effective_control_settings() {
     let mut actual = settings("taker_ioc_v1");
     actual.revision = 7;

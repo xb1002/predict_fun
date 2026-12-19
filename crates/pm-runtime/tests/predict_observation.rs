@@ -63,6 +63,36 @@ fn live_paused_keeps_fair_context_but_emits_no_new_candidates() {
 }
 
 #[test]
+fn v2_observation_is_stateless_and_pause_retires_the_whole_ladder() {
+    let mut strategy =
+        pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V2, None).unwrap();
+    let before = strategy.snapshot_state();
+    let context = common::context(0.60, 0.60);
+    let (quotes, _) = observation::decide_for_mode(&mut strategy, &context, false, false).unwrap();
+    assert_eq!(quotes.len(), 5);
+    assert_eq!(strategy.snapshot_state(), before);
+    for (i, quote) in quotes.iter().enumerate() {
+        let update = common::update(
+            pm_contracts::OrderEventStatus::Accepted,
+            &i.to_string(),
+            100,
+        );
+        strategy.replay_order(quote, &update).unwrap();
+    }
+    let saved = serde_json::to_value(strategy.snapshot_state()).unwrap();
+    let mut restored =
+        pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V2, None).unwrap();
+    restored
+        .restore_state(serde_json::from_value(saved).unwrap())
+        .unwrap();
+    assert!(restored.decide(&context).unwrap().is_empty());
+    let (paused, _) = observation::decide_for_mode(&mut restored, &context, true, false).unwrap();
+    assert!(paused.is_empty());
+    assert_eq!(restored.cancel_orders().len(), 5);
+    assert!(restored.decide(&context).unwrap().is_empty());
+}
+
+#[test]
 fn pausing_live_maker_retires_both_sides_without_releasing_orders() {
     let mut strategy = pm_strategies::create_strategy(
         pm_strategies::SYMMETRIC_MAKER_V1,

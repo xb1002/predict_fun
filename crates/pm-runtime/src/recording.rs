@@ -373,7 +373,7 @@ impl Recorder {
         if value
             .intents
             .iter()
-            .any(|intent| intent.reason != pm_strategies::symmetric_maker_v1::SYMMETRIC_MAKER_V1)
+            .any(|intent| !pm_strategies::registry::is_maker_name(&intent.reason))
         {
             let mut signal = value.clone();
             signal.kind = "order_signal";

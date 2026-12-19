@@ -626,22 +626,49 @@ impl Session {
         }
     }
 
+    // POST 已提供可撤的订单号，但还没有 WS 入簿事件。两种状态在账本中保持独立。
+    pub(crate) fn observe_quote_id(
+        &self,
+        strategy: &mut pm_strategies::SelectedStrategy,
+        update: &OrderUpdate,
+    ) -> bool {
+        let pm_strategies::SelectedStrategy::MakerV2(maker) = strategy else {
+            return false;
+        };
+        self.assembly
+            .state
+            .records()
+            .get(&update.client_order_id)
+            .and_then(|r| r.details.as_ref())
+            .is_some_and(|d| {
+                d.order_id.is_some()
+                    && maker.observe_order_id(
+                        &update.market_id,
+                        &update.client_order_id,
+                        d.pending_cancel,
+                    )
+            })
+    }
+
     pub(crate) fn sync_quotes(
         &mut self,
         strategy: &mut pm_strategies::SelectedStrategy,
         retire: bool,
     ) -> Result<()> {
-        let pm_strategies::SelectedStrategy::Maker(maker) = strategy else {
-            return Ok(());
-        };
         if retire {
-            maker.retire_all();
+            strategy.retire_quotes();
         }
-        for order in maker.retiring_orders() {
+        let ladder = matches!(strategy, pm_strategies::SelectedStrategy::MakerV2(_));
+        for order in strategy.retiring_orders() {
             // 准备中的报价还没有进入执行账本，禁止异步返回后再发单。
             let id = &order.client_order_id;
             self.preparing_quotes.remove(id);
-            if order.acknowledged || self.assembly.state.records().contains_key(id) {
+            // 多档换价在拿到订单号前可恢复原价。停机和数据失效仍须立即登记撤单。
+            if order.acknowledged
+                || self.assembly.state.records().get(id).is_some_and(|r| {
+                    retire || !ladder || r.details.as_ref().is_some_and(|d| d.order_id.is_some())
+                })
+            {
                 self.start_cancel(id)?;
             }
         }

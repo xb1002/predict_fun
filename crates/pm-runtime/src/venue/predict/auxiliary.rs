@@ -73,7 +73,7 @@ pub(super) fn record_run(
         "max_spot_age_ms":c.max_spot_age_ms,"max_book_age_ms":c.max_book_age_ms,
         "quote_sampling":{"interval_ms":c.strategy_recording.evaluation_quote_interval_ms,"clock":"local_visible_timestamp_ns","selection":"first_in_bucket","format":"evaluation_quote_v1"},
         "decision_sampling":{"interval_ms":c.strategy_recording.sample_interval_ms,"clock":"market.timestamp_ns","selection":"last_in_bucket"},
-        "signal_recording":if c.strategy_name == "symmetric_maker_v1" { "order_dispatch" } else { "order_signal" },"runtime_timing":c.runtime_timing,"model_runtime":c.model_runtime,
+        "signal_recording":if pm_strategies::registry::is_maker_name(&c.strategy_name) { "order_dispatch" } else { "order_signal" },"runtime_timing":c.runtime_timing,"model_runtime":c.model_runtime,
     });
     crate::models::record_models(&mut record, c, pricing)?;
     record.as_object_mut().unwrap().extend(

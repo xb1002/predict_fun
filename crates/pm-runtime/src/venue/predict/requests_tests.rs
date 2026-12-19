@@ -15,6 +15,9 @@ use std::sync::{
 };
 use tokio::sync::Semaphore;
 
+#[path = "../../../../pm-strategies/tests/common/mod.rs"]
+mod common;
+
 #[derive(Default)]
 struct Http {
     submit_blocked: AtomicBool,
@@ -544,6 +547,96 @@ async fn provisional_buys_reserve_opposite_headroom_only_in_their_market() {
     deliver(&mut session, fill);
     let confirmed = session.snapshot(&ctx, now).unwrap();
     assert_eq!(maker.recheck_limits(&confirmed), [10., -10.]);
+}
+
+#[tokio::test]
+async fn ladder_reprices_after_post_without_a_wallet_ack_and_releases_only_removed_prices() {
+    use pm_contracts::Strategy;
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    server.state.submit_blocked.store(true, Ordering::SeqCst);
+    *server.state.removal.lock().unwrap() = "removed".into();
+    session.manual_cancels = true;
+    session.account.collateral = integer("50000000000000000000").unwrap();
+    session
+        .account
+        .recompute_available(&session.assembly.state)
+        .unwrap();
+
+    let (_, market) = intent(&session, "456", 5.);
+    let mut ctx = common::context(0.45, 0.45);
+    ctx.market.market_id = market.market_id.clone();
+    ctx.market.yes_instrument_id = market.yes_instrument_id.clone();
+    ctx.market.no_instrument_id = market.no_instrument_id.clone();
+    ctx.pricing.market_id = market.market_id.clone();
+    ctx.execution.market_id = market.market_id.clone();
+    ctx.market.yes_bid = 0.35;
+    ctx.market.yes_ask = 0.40;
+    ctx.market.no_bid = 0.60;
+    ctx.market.no_ask = 0.65;
+    let mut strategy =
+        pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V2, None).unwrap();
+    let batch = strategy.decide(&ctx).unwrap();
+    assert_eq!(batch.len(), 5);
+    let mut ids = Vec::new();
+    for order in &batch {
+        let (id, immediate) = session.start_submit(order, &market).unwrap();
+        assert!(immediate.is_none());
+        strategy.register_order(&id, order).unwrap();
+        ids.push(id);
+    }
+    until(&mut session, |_| {
+        server.state.submits.load(Ordering::SeqCst) == 5
+    })
+    .await;
+    // 先移出两档，再让其中一档在 POST 回来前恢复。
+    for fair in [0.37, 0.38] {
+        ctx.pricing.up_probability = fair;
+        ctx.pricing.down_probability = 1. - fair;
+        strategy.decide(&ctx).unwrap();
+        session.sync_quotes(&mut strategy, false).unwrap();
+    }
+    assert!(ids.iter().all(|id| {
+        !session.assembly.state.records()[id]
+            .details
+            .as_ref()
+            .unwrap()
+            .pending_cancel
+    }));
+    server.submit_gate.add_permits(5);
+    let acks = until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(acks.len(), 5);
+    for update in &acks {
+        assert_eq!(update.status, OrderEventStatus::Submitted);
+        strategy.apply_order_update(update).unwrap();
+        assert!(session.observe_quote_id(&mut strategy, update));
+        assert!(!session.observe_quote_id(&mut strategy, update));
+    }
+    let next = strategy.decide(&ctx).unwrap();
+    assert_eq!(strategy.cancel_orders(), [ids[0].clone()]);
+    assert_eq!(
+        next.iter()
+            .filter(|q| q.outcome == Outcome::Yes)
+            .map(|q| q.limit_price)
+            .collect::<Vec<_>>(),
+        [Some(0.31)]
+    );
+    session.sync_quotes(&mut strategy, false).unwrap();
+    let updates = until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].reason, "removed");
+    assert!(strategy.apply_order_update(&updates[0]).unwrap());
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        session
+            .snapshot(&market, pm_market_data::time::now_ns())
+            .unwrap()
+            .pending_yes_qty,
+        20.
+    );
+    ctx.pricing.up_probability = 0.45;
+    ctx.pricing.down_probability = 0.55;
+    assert_eq!(strategy.decide(&ctx).unwrap(), batch[..1]);
 }
 
 #[tokio::test]
