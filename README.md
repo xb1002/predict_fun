@@ -6,10 +6,11 @@
 | --- | --- | --- | --- |
 | `configs/predict.json`（默认） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | `configs/predict-v1.json` | 原生 RV | HAR-FHS | `models/v1/` |
+| `configs/predict-maker-v2.json`（多档挂单） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 
 ## 构建与校验
 
-在 Linux 或 WSL 的仓库根目录执行。Rust 版本见 `rust-toolchain.toml`。模型单独分发，每个版本的 `width/` 和 `shape/` 下各放对应的 `manifest.json` 及其数据文件。使用已验证的 LightGBM 原生库，将下面的路径替换为实际位置。
+在 Linux 或 WSL 的仓库根目录执行。Rust 版本见 `rust-toolchain.toml`。模型单独分发，每个版本的 `width/` 和 `shape/` 下各放对应的 `manifest.json` 及其数据文件。使用官方 LightGBM 4.6 或更高版本的原生库，将下面的路径替换为实际位置。
 
 ```sh
 cargo test --locked --workspace
@@ -17,6 +18,9 @@ cargo build --locked --release -p pm-runtime --bin pm-live
 export PM_LIGHTGBM_LIBRARY=/opt/lightgbm/lib_lightgbm.so
 target/release/pm-live check
 target/release/pm-live check --config configs/predict-v1.json
+target/release/pm-live check --config configs/predict-maker-v2.json
+PM_COUNT_MARK_RV_ARTIFACT="$PWD/models/v2/width" PM_ACTIVITY_FHS_ARTIFACT="$PWD/models/v2/shape" \
+  cargo test --locked -p pm-models --test count_mark_rv --test activity_fhs -- --ignored
 ```
 
 `check` 离线加载所选模型。V2 会校验形状声明的 RV 版本和宽度类型。切换版本时停止当前实例，先检查新配置，再用相同的 `--config` 启动。
@@ -36,6 +40,27 @@ target/release/pm-live check --config configs/predict-v1.json
 地址可带或省略末尾的 `/v1`。登录、下单、撤单、查单和账户对账共用该地址。测试网仅允许 `https://api-testnet.predict.fun`。行情发现仍使用 `configs/data.json` 中的 `predictPublic.apiBaseUrl`，行情和钱包 WebSocket 保持原地址。
 
 ## Maker 挂单
+
+### V2 多档差额挂单
+
+`symmetric_maker_v2` 使用 [独立配置](configs/predict-maker-v2.json)，默认只观察，日志与状态分别放在 `logs/maker-v2-ladder/` 和 `state/maker-v2-ladder/`。观察模式按空仓计算候选报价，不模拟排队、成交或持仓。启用交易时，订单状态、余额、请求限频及回报以 Predict 执行层为准。
+
+| 参数 | 默认值 | 含义 |
+| --- | ---: | --- |
+| `start_edge` | 0.03 | 对最终 Fair 要求的最小价差，可设为 0 |
+| `levels` | 5 | 取 1、3 或 5，同时限定每侧目标数和距买一的最远档位 |
+| `order_quantity` | 5 | 每档固定份数，不足整笔或金额低于 1 USDT 时跳过 |
+| `net_cap` | 50 | 每个市场独立限制 YES 与 NO 持仓之差的绝对值 |
+
+YES 和 NO 各自取该侧 Fair。将 `Fair - start_edge` 向下取整到 tick，与买一加一格、卖一减一格取最小值。从这个价格逐格向下，最多取 `levels` 个价格，最低为买一减 `levels - 1` 格。空档也计数。只发 Post-only GTC 限价买单，全程使用同一个 Edge，反向成交自然减仓，尾盘不缩档。
+
+例如买一 0.50、卖一 0.52、tick 0.01，默认配置下 Fair 从 0.53 升至 0.54 时，保留 0.50 至 0.47 的四笔，只撤 0.46 并在额度允许时补 0.51。相同价格部分成交后保留余量，不补足。确认前价格回归可继续排队，撤单已发出则等终态。挂单和撤单可以并行。
+
+每侧先用净仓计算可容纳的整档数，再扣除同向在途和挂单余量，从高价向低价补缺。新增买单还需满足余额、回滚保护及防自成交检查。POST 返回有效订单号即可撤单，HTTP `removed` 释放余量，迟到成交继续记账。订单回报沿用最近一次有效行情的 Fair，行情满 100 ms 未更新、定价失效或市场到期时撤回报价。
+
+五天回放的基准撮合使用挂单 50 ms、撤单 30 ms、回报 5 ms 和 100% 同价前方排队量。这些时间只用于模拟，运行器按真实回报驱动。
+
+### V1 单档挂单
 
 `symmetric_maker_v1` 默认使用 `start_edge = 0.06`、`order_quantity = 5`、`net_cap = 5`，按市场独立计算净仓。已有显式配置优先。
 

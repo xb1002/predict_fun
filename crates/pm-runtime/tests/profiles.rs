@@ -41,6 +41,35 @@ fn profiles_select_independent_point_models_with_trading_disabled() {
 }
 
 #[test]
+fn maker_v2_profile_selects_the_ladder_without_enabling_orders() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../configs/predict-maker-v2.json");
+    let config = RuntimeConfig::load_readonly(path).unwrap();
+    assert_eq!(config.model_kind, ModelKind::ActivityFhs);
+    assert!(config.pricing_artifact.ends_with("models/v2/shape"));
+    assert!(
+        config.factor_models.runs[0]
+            .artifact
+            .ends_with("models/v2/width")
+    );
+    assert!(
+        config
+            .state_dir
+            .as_ref()
+            .unwrap()
+            .ends_with("maker-v2-ladder")
+    );
+    assert!(!config.execution_available() && !config.predict_execution.enabled);
+    assert!(!config.order_submission_enabled && config.predict_execution.dry_run);
+    assert!(config.strategy_recording.enabled);
+    assert_eq!(config.strategy_name, pm_strategies::SYMMETRIC_MAKER_V2);
+    let pm_strategies::StrategyConfig::MakerV2(c) = config.strategy_config().unwrap() else {
+        panic!("expected the multi-level strategy");
+    };
+    assert_eq!(c, pm_strategies::SymmetricMakerV2Config::default());
+}
+
+#[test]
 fn direct_price_obeys_visibility_and_freshness() {
     let config: RuntimeConfig =
         serde_json::from_str(include_str!("../../../configs/predict.json")).unwrap();

@@ -1,0 +1,41 @@
+{
+  "venue": "predict",
+  "dataConfig": "data.json",
+  "symbol": "btc",
+  "pricingArtifact": "../models/v2/shape",
+  "modelKind": "activity_fhs",
+  "fhsCalibration": "weekly",
+  "factorModels": {
+    "rvMode": "factor",
+    "rvRun": "rv",
+    "runs": [
+      {
+        "id": "rv",
+        "group": "rv",
+        "artifact": "../models/v2/width",
+        "kind": "rv",
+        "maxInputAgeMs": 3000
+      }
+    ]
+  },
+  "strategyName": "symmetric_maker_v2",
+  "strategy": {
+    "start_edge": 0.03,
+    "levels": 5,
+    "order_quantity": 5,
+    "net_cap": 50
+  },
+  "signalCollateral": 1000,
+  "traderId": "PREDICT-MAKER-V2-LADDER",
+  "executionClientEnabled": false,
+  "orderSubmissionEnabled": false,
+  "predictExecution": {
+    "enabled": false,
+    "dryRun": true
+  },
+  "strategyRecording": {
+    "enabled": true
+  },
+  "logDir": "../logs/maker-v2-ladder",
+  "stateDir": "../state/maker-v2-ladder"
+}
