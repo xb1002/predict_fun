@@ -76,7 +76,7 @@ struct Market {
 struct MakerEvents {
     order_changed: bool,
     resume_pending: bool,
-    positions: Option<(f64, f64, f64, f64)>,
+    positions: Option<[f64; 6]>,
     checked_account: Option<pm_contracts::ExecutionSnapshot>,
 }
 
@@ -85,12 +85,14 @@ impl MakerEvents {
     fn observe_account(&mut self, account: &pm_contracts::ExecutionSnapshot) -> bool {
         self.resume_pending |= !account.opening_allowed;
         // 零手续费成交确认时持仓不变，但原先保留的方向额度已经释放。
-        let positions = (
+        let positions = [
             account.yes_position_qty,
             account.no_position_qty,
             account.rollback_yes_qty,
             account.rollback_no_qty,
-        );
+            account.pending_reduce_yes_qty,
+            account.pending_reduce_no_qty,
+        ];
         self.positions
             .replace(positions)
             .is_some_and(|old| old != positions)
@@ -886,6 +888,19 @@ mod tests {
         assert!(events.checked_account.is_none());
         assert!(events.order_changed);
         assert_eq!(maker.retiring_orders().count(), 1);
+    }
+
+    #[test]
+    fn pending_reductions_trigger_once_per_account_change() {
+        let mut events = MakerEvents::default();
+        let mut account = common::context(0.60, 0.60).execution;
+        assert!(!events.observe_account(&account));
+        for (yes, no) in [(1., 0.), (0., 0.), (0., 1.), (0., 0.)] {
+            account.pending_reduce_yes_qty = yes;
+            account.pending_reduce_no_qty = no;
+            assert!(events.observe_account(&account));
+            assert!(!events.observe_account(&account));
+        }
     }
 
     #[test]
