@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    ingest::{Store, decode_market},
+    ingest::{Store, decode_pricing_market},
 };
 use anyhow::{Context, ensure};
 use pm_evaluation::samples::{Market, Settlement};
@@ -96,7 +96,7 @@ impl Resolver {
             if status["next_ns"].as_i64().is_some_and(|t| t > now_ns) {
                 continue;
             }
-            let data = decode_market(store, &store.state.markets[&key])?;
+            let data = decode_pricing_market(store, &store.state.markets[&key])?;
             if data.settlement.as_ref().is_some_and(|s| s.finalised)
                 && now_ns.saturating_sub(data.market.expiry_ns) > 14 * 86_400_000_000_000
             {

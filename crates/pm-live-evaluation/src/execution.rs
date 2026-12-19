@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    ingest::{MarketEntry, Store, decode_market},
+    ingest::{MarketEntry, Store, decode_pricing_market, execution_candidate_strategy},
 };
 use anyhow::{Context, ensure};
 
@@ -50,7 +50,7 @@ pub struct ExecutionReport {
 }
 
 pub fn evaluate(store: &Store, entry: &MarketEntry, query: &Query) -> Result<ExecutionReport> {
-    let data = decode_market(store, entry)?;
+    let data = decode_pricing_market(store, entry)?;
     evaluate_normalized(store, entry, &data, query)
 }
 
@@ -66,20 +66,26 @@ pub fn evaluate_normalized(
     let mut candidates = 0;
     let mut intents = 0;
     let mut intent_count = 0;
+    let metadata = &store.state.runs[&entry.market.identity.run_id];
     let independent_signals = matches!(
-        store.state.runs[&entry.market.identity.run_id]["signal_recording"].as_str(),
+        metadata["signal_recording"].as_str(),
         Some("order_signal" | "order_dispatch")
     );
-    let mut market = entry.market.clone();
-    market.strategy =
-        crate::ingest::recorded_strategy(&store.state.runs[&entry.market.identity.run_id])?;
+    let candidate_market = execution_candidate_strategy(metadata)?.map(|strategy| Market {
+        strategy,
+        ..entry.market.clone()
+    });
     let mut sampled_reasons = BTreeMap::new();
     for s in &data.samples {
         if !in_window(s.timestamp_ns) {
             continue;
         }
         decisions += 1;
-        candidates += u64::from(signal(&market, s).candidate);
+        candidates += u64::from(
+            candidate_market
+                .as_ref()
+                .is_some_and(|m| signal(m, s).candidate),
+        );
         if !independent_signals {
             intents += u64::from(s.submitted_intents > 0);
             intent_count += s.submitted_intents as u64;

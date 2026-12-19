@@ -690,7 +690,7 @@ impl Store {
         let mut existing = if entry.settlement_indexed {
             entry.settlement.clone()
         } else {
-            decode_market(self, entry)?.settlement
+            decode_pricing_market(self, entry)?.settlement
         };
         let previous = existing.clone();
         update_settlement(&mut existing, settlement.clone())?;
@@ -1258,11 +1258,39 @@ pub fn market_from_context(run: &str, metadata: &Value, context: &Value) -> Resu
     })
 }
 
-pub(crate) fn recorded_strategy(metadata: &Value) -> Result<StrategySpec> {
+pub(crate) fn execution_candidate_strategy(metadata: &Value) -> Result<Option<StrategySpec>> {
+    // Maker 的真实意图来自 order_dispatch，逐帧样本无法重建其排队和库存状态。
+    if metadata["signal_recording"] == "order_dispatch" {
+        return Ok(None);
+    }
+    recorded_strategy(metadata).map(Some)
+}
+
+fn recorded_strategy(metadata: &Value) -> Result<StrategySpec> {
     let mut strategy = metadata["strategy"].clone();
     ensure!(strategy.is_object(), "录制策略配置必须为对象");
     strategy["name"] = metadata["strategy_name"].clone();
     let strategy: StrategySpec = serde_json::from_value(strategy)?;
     strategy.validate()?;
     Ok(strategy)
+}
+
+#[test]
+fn maker_dispatch_uses_execution_facts_without_inventing_static_candidates() {
+    let dispatch = json!({
+        "signal_recording": "order_dispatch",
+        "strategy_name": "symmetric_maker_v1",
+        "strategy": {"start_edge": 0.04}
+    });
+    assert!(execution_candidate_strategy(&dispatch).unwrap().is_none());
+    assert!(recorded_strategy(&dispatch).is_err());
+    let taker = json!({
+        "signal_recording": "order_signal",
+        "strategy_name": "taker_ioc_v1",
+        "strategy": {}
+    });
+    assert!(matches!(
+        execution_candidate_strategy(&taker).unwrap(),
+        Some(StrategySpec::Taker(_))
+    ));
 }
