@@ -2,13 +2,17 @@
 use std::collections::BTreeMap;
 
 use pm_contracts::{
-    DecisionContext, ExecutionSnapshot, ManagedStrategy, OrderEventStatus, OrderKind, OrderSide,
-    OrderUpdate, Outcome, PositionEffect, QuantityUnit, Strategy, TimeInForce, TradeIntent,
-    Validate,
+    DecisionContext, ExecutionSnapshot, ManagedStrategy, OrderUpdate, Outcome, Strategy,
+    TradeIntent, Validate,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Result, StrategyError, config::check};
+pub use crate::maker::MakerOrder;
+use crate::{
+    Result, StrategyError,
+    config::check,
+    maker::{OrderChange, Rejections, buy_quote, position_exposure, validate_orders},
+};
 
 pub const SYMMETRIC_MAKER_V1: &str = "symmetric_maker_v1";
 
@@ -54,22 +58,6 @@ impl Validate for SymmetricMakerV1Config {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MakerOrder {
-    pub client_order_id: String,
-    pub price: f64,
-    pub quantity: f64,
-    pub filled: f64,
-    pub acknowledged: bool,
-    pub retiring: bool,
-}
-impl MakerOrder {
-    fn remaining(&self) -> f64 {
-        (self.quantity - self.filled).max(0.0)
-    }
-}
-
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SymmetricMakerV1State {
@@ -78,29 +66,11 @@ pub struct SymmetricMakerV1State {
 }
 impl Validate for SymmetricMakerV1State {
     fn validate(&self) -> pm_contracts::Result<()> {
-        let mut ids = std::collections::BTreeSet::new();
-        for (market, orders) in &self.maker_markets {
-            check(!market.is_empty(), "market_id", "不能为空")?;
-            for order in orders.iter().flatten() {
-                check(
-                    !order.client_order_id.is_empty() && ids.insert(&order.client_order_id),
-                    "client_order_id",
-                    "必须非空且唯一",
-                )?;
-                check(
-                    order.price > 0.0
-                        && order.price < 1.0
-                        && order.quantity.is_finite()
-                        && order.quantity > 0.0
-                        && order.filled.is_finite()
-                        && order.filled >= 0.0
-                        && order.filled <= order.quantity,
-                    "maker_order",
-                    "价格或数量无效",
-                )?;
-            }
-        }
-        Ok(())
+        validate_orders(
+            self.maker_markets
+                .iter()
+                .map(|(id, orders)| (id, orders.iter().flatten())),
+        )
     }
 }
 
@@ -108,16 +78,7 @@ pub struct SymmetricMakerV1Strategy {
     pub last_no_trade_reason: Option<&'static str>,
     config: SymmetricMakerV1Config,
     state: SymmetricMakerV1State,
-    rejected: Vec<RejectedQuote>,
-}
-
-#[derive(PartialEq)]
-struct RejectedQuote {
-    market_id: String,
-    outcome: Outcome,
-    price: f64,
-    quantity: f64,
-    book: Option<(f64, f64)>,
+    rejected: Rejections,
 }
 
 // 买一为第一档，按 tick 计算距离，允许改善买一。
@@ -157,29 +118,13 @@ impl SymmetricMakerV1Strategy {
             last_no_trade_reason: None,
             config,
             state: Default::default(),
-            rejected: Vec::new(),
+            rejected: Rejections::default(),
         })
     }
 
     /// 使用被拒订单发出时的盘口，避免迟到的拒单回报拦住新报价。
     pub fn suppress_rejected_quote(&mut self, intent: &TradeIntent, until_book_moves: bool) {
-        let Some(price) = intent.limit_price else {
-            return;
-        };
-        let rejected = RejectedQuote {
-            market_id: intent.market_id.clone(),
-            outcome: intent.outcome,
-            price,
-            quantity: intent.quantity,
-            book: if until_book_moves {
-                intent.bid.zip(intent.ask)
-            } else {
-                None
-            },
-        };
-        if !self.rejected.contains(&rejected) {
-            self.rejected.push(rejected);
-        }
+        self.rejected.suppress(intent, until_book_moves);
     }
     /// 执行层生成最终ID及归一化数量后、分发前登记，保证pending可恢复。
     pub fn register_order(&mut self, id: &str, intent: &TradeIntent) -> Result<()> {
@@ -193,18 +138,7 @@ impl SymmetricMakerV1Strategy {
 
     /// 恢复时按原始数量登记，不能用新配置拒绝或截断历史订单。
     pub(crate) fn track_order(&mut self, id: &str, intent: &TradeIntent) -> Result<()> {
-        intent.validate()?;
-        check(
-            !id.is_empty()
-                && intent.side == OrderSide::Buy
-                && intent.order_kind == OrderKind::Limit
-                && intent.quantity_unit == QuantityUnit::Base
-                && intent.post_only
-                && intent.time_in_force == TimeInForce::Gtc
-                && intent.limit_price.is_some_and(|p| p > 0.0 && p < 1.0),
-            "maker_intent",
-            "仅接受策略生成的post-only买单",
-        )?;
+        let order = MakerOrder::new(id, intent)?;
         let orders = self
             .state
             .maker_markets
@@ -220,23 +154,12 @@ impl SymmetricMakerV1Strategy {
             .iter_mut()
             .find(|o| o.is_none())
             .ok_or(StrategyError::ConfigMismatch)?;
-        *slot = Some(MakerOrder {
-            client_order_id: id.into(),
-            price: intent.limit_price.unwrap(),
-            quantity: intent.quantity,
-            filled: 0.0,
-            acknowledged: false,
-            retiring: false,
-        });
+        *slot = Some(order);
         Ok(())
     }
     /// 先检查存量，再准入新单。待撤单在终态前仍占用方向额度。
     pub fn recheck_limits(&mut self, e: &ExecutionSnapshot) -> [f64; 2] {
-        let net = e.yes_position_qty - e.no_position_qty;
-        let mut exposure = [
-            net + e.rollback_yes_qty + e.pending_reduce_no_qty,
-            -net + e.rollback_no_qty + e.pending_reduce_yes_qty,
-        ];
+        let mut exposure = position_exposure(e);
         let pending = [e.pending_yes_qty, e.pending_no_qty];
         let orders = self
             .state
@@ -309,10 +232,7 @@ impl Strategy for SymmetricMakerV1Strategy {
         ];
         let bid = [m.yes_bid, m.no_bid];
         let ask = [m.yes_ask, m.no_ask];
-        self.rejected.retain(|q| {
-            let side = usize::from(q.outcome == Outcome::No);
-            q.market_id != m.market_id || q.book.is_none_or(|b| b == (bid[side], ask[side]))
-        });
+        self.rejected.refresh(m);
         let mut intents = Vec::with_capacity(2);
         let mut suppressed = false;
         let mut collateral = e.free_collateral;
@@ -338,12 +258,8 @@ impl Strategy for SymmetricMakerV1Strategy {
                 Outcome::No
             };
             let rejected = target.is_some_and(|price| {
-                self.rejected.iter().any(|q| {
-                    q.market_id == m.market_id
-                        && q.outcome == outcome
-                        && q.price == price
-                        && q.quantity == quantity
-                })
+                self.rejected
+                    .contains(&m.market_id, outcome, price, quantity)
             });
             let prioritize_bid = !rejected
                 && target
@@ -400,32 +316,14 @@ impl Strategy for SymmetricMakerV1Strategy {
                 continue;
             }
             collateral -= cost;
-            intents.push(TradeIntent {
-                market_id: m.market_id.clone(),
-                instrument_id: if direction == 0 {
-                    m.yes_instrument_id.clone()
-                } else {
-                    m.no_instrument_id.clone()
-                },
+            intents.push(buy_quote(
+                ctx,
                 outcome,
-                side: OrderSide::Buy,
-                order_kind: OrderKind::Limit,
-                time_in_force: TimeInForce::Gtc,
+                target,
                 quantity,
-                quantity_unit: QuantityUnit::Base,
-                limit_price: Some(target),
-                post_only: true,
-                position_effect: PositionEffect::OpenOrIncrease,
-                valid_until_ns: None,
-                reason: SYMMETRIC_MAKER_V1.into(),
-                fair: Some(fair[direction]),
-                raw_fair: Some(raw[direction]),
-                bid: Some(bid[direction]),
-                ask: Some(ask[direction]),
-                edge: Some(fair[direction] - target),
-                raw_edge: Some(raw[direction] - target),
-                threshold: Some(self.config.start_edge),
-            });
+                start_edge,
+                SYMMETRIC_MAKER_V1,
+            ));
         }
         self.last_no_trade_reason = intents.is_empty().then_some(if suppressed {
             "maker_rejected_quote_unchanged"
@@ -447,39 +345,13 @@ impl SymmetricMakerV1Strategy {
         }) else {
             return Ok(false);
         };
-        let order = slot.as_mut().unwrap();
-        let fill_changed = (order.filled - update.filled_quantity).abs() > 1e-10;
-        if let Some(correction) = &update.fill_correction {
-            update.validate()?;
-            if update.filled_quantity > order.quantity + 1e-10 {
-                return Err(StrategyError::ConflictingOrder);
-            }
-            if (order.filled - correction.expected_filled_quantity).abs() <= 1e-10 {
-                order.filled = update.filled_quantity;
-            } else if fill_changed {
-                return Err(StrategyError::ConflictingOrder);
-            }
-            return Ok(fill_changed);
-        }
-        if update.filled_quantity + 1e-10 < order.filled {
-            return Ok(false);
-        }
-        order.filled = update.filled_quantity;
-        match update.status {
-            OrderEventStatus::Submitted => {}
-            OrderEventStatus::Accepted | OrderEventStatus::PartiallyFilled => {
-                order.acknowledged = true
-            }
-            OrderEventStatus::Rejected | OrderEventStatus::Denied => {
+        match slot.as_mut().unwrap().apply(update)? {
+            OrderChange::Keep(reprice) => Ok(reprice),
+            OrderChange::Remove(reprice) => {
                 *slot = None;
-                return Ok(false);
-            }
-            _ => {
-                *slot = None;
-                return Ok(true);
+                Ok(reprice)
             }
         }
-        Ok(fill_changed)
     }
 }
 impl ManagedStrategy for SymmetricMakerV1Strategy {

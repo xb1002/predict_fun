@@ -15,6 +15,7 @@
 pub mod config;
 pub mod error;
 pub mod kernel;
+mod maker;
 pub mod registry;
 pub mod state;
 pub mod symmetric_maker_v1;
