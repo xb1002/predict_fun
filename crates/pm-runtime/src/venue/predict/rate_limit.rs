@@ -116,6 +116,7 @@ struct Windows {
     trading: Window,
     writes: Window,
     other: Window,
+    retry_submit: Option<Instant>,
 }
 
 impl Windows {
@@ -134,16 +135,21 @@ impl Windows {
         };
         let extra = cost - 1;
         let wait = self.trading.wait(now, reserve + extra);
-        if route.write() {
-            let keep = if route == Route::Submit {
-                CANCEL_RESERVE_PER_SECOND
-            } else {
-                0
-            };
-            wait.max(self.writes.wait(now, keep + extra))
+        let keep = if route == Route::Cancel {
+            0
         } else {
-            wait
+            CANCEL_RESERVE_PER_SECOND
+        };
+        // 只撤单窗口同时暂停交易类查询。恢复后查询仍只消耗分钟额度。
+        let mut wait = wait.max(self.writes.wait(now, keep + extra));
+        if route == Route::Submit {
+            wait = wait.max(
+                self.retry_submit
+                    .and_then(|t| t.checked_duration_since(now))
+                    .filter(|d| !d.is_zero()),
+            );
         }
+        wait
     }
 
     fn take(&mut self, route: Route, now: Instant) -> anyhow::Result<()> {
@@ -209,8 +215,15 @@ impl Windows {
             parsed = true;
             exhausted |= left == 0;
         }
-        if !parsed || (rejected && !exhausted) {
-            let value = |key: &str| headers.get(key)?.to_str().ok()?.trim().parse::<u64>().ok();
+        let value = |key: &str| headers.get(key)?.to_str().ok()?.trim().parse::<u64>().ok();
+        // 批量请求可能因整批放不下而 429，两个窗口仍有余量。只暂停新单，保留实际撤单额度。
+        if parsed && rejected && !exhausted && route == Route::Submit {
+            let delay = retry_after(headers)
+                .or_else(|| value("ratelimit-reset").map(Duration::from_secs))
+                .unwrap_or_default()
+                .max(Duration::from_secs(1));
+            self.retry_submit = self.retry_submit.max(now.checked_add(delay));
+        } else if !parsed || (rejected && !exhausted) {
             let limit = value("ratelimit-limit");
             let per_second = route.write()
                 && entries(headers, "ratelimit-policy").any(|(_, fields)| {
@@ -265,8 +278,10 @@ pub(super) struct Limits(Arc<Mutex<Windows>>);
 
 impl Limits {
     pub(super) fn submit_capacity(&self) -> usize {
-        let windows = self.0.lock().unwrap();
+        let mut windows = self.0.lock().unwrap();
         let now = Instant::now();
+        windows.writes.roll(now);
+        windows.trading.roll(now);
         (1..=15)
             .rev()
             .find(|n| windows.wait_for(Route::Submit, now, *n).is_none())
@@ -390,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_second_budget_does_not_block_reads_or_erase_minute_budget() {
+    fn zero_second_budget_pauses_trading_reads_without_erasing_minute_budget() {
         let now = Instant::now();
         let mut w = Windows::default();
         w.observe(
@@ -402,8 +417,29 @@ mod tests {
         .unwrap();
         assert!(w.take(Submit, now).is_err());
         assert!(w.take(Cancel, now).is_err());
-        w.take(TradingRead, now).unwrap();
+        assert!(w.take(TradingRead, now).is_err());
+        w.take(TradingRead, now + Duration::from_secs(1)).unwrap();
         w.take(Submit, now + Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn rejected_batch_with_nonzero_budget_keeps_cancellation_available() {
+        let now = Instant::now();
+        let mut w = Windows::default();
+        let mut h = headers(r#""rps";r=7;t=1, "rpm";r=47;t=15"#);
+        h.insert("retry-after", "2".parse().unwrap());
+        assert!(w.observe(Submit, &h, true, now).is_err());
+        assert!(w.take(Submit, now).is_err());
+        for _ in 0..2 {
+            w.take(Cancel, now).unwrap();
+        }
+        assert!(w.take(TradingRead, now).is_err());
+        for _ in 0..5 {
+            w.take(Cancel, now).unwrap();
+        }
+        assert!(w.take(Cancel, now).is_err());
+        assert!(w.take(Submit, now + Duration::from_secs(1)).is_err());
+        w.take(Submit, now + Duration::from_secs(2)).unwrap();
     }
 
     #[test]
