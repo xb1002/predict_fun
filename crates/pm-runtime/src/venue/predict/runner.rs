@@ -315,6 +315,11 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
             return Err(error);
         }
     };
+    if config.strategy_name == pm_strategies::SYMMETRIC_MAKER_V2
+        && let Some(session) = &mut execution
+    {
+        session.enable_ladder();
+    }
     let mut completed_run = None;
     let mut dispatch_contexts = BTreeMap::<String, serde_json::Value>::new();
     let result=async {
@@ -448,7 +453,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     }
                 }
                 // 账户快照已包含这批成交，先同步所有订单再复核，避免重复计算部分成交。
-                if !updates.is_empty() || session.account.updated_at_ns != account_time {
+                if !updates.is_empty() || session.account.updated_at_ns != account_time || session.has_prepared_quotes() {
                     for update in &updates {
                         if let Some(child) = markets.get_mut(&update.market_id) {
                             let intent = session.assembly.state.records().get(&update.client_order_id)
@@ -676,7 +681,15 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     }
                 }
             }
-            if let Some(session)=&mut execution {session.flush_idle_controls()?;}
+            if let Some(session)=&mut execution {
+                session.dispatch_ladder(|id| {
+                    if repairing || !settings.order_submission_enabled {return None;}
+                    let child=markets.get(id)?;
+                    let pm_strategies::SelectedStrategy::MakerV2(maker)=&child.strategy else {return None};
+                    Some((child.maker.ladder_quote.as_ref()?.0,maker.max_inflight_per_side()))
+                })?;
+                session.flush_idle_controls()?;
+            }
         }
         if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"run_stopped","run_id":run_id,"timestamp_ns":pm_market_data::time::now_ns(),"cancel_open_orders":true}))?;}
         if let (Some(r),Some(s))=(&recorder,&mut execution) {s.cancel_all().await?;economics.record(r,&config,&run_id,&mut s.account,&mut s.assembly.state,pm_market_data::time::now_ns())?;}

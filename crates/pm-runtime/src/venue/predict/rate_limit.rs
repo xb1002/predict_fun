@@ -264,6 +264,22 @@ fn number(fields: &str, name: &str) -> Option<u64> {
 pub(super) struct Limits(Arc<Mutex<Windows>>);
 
 impl Limits {
+    pub(super) fn submit_capacity(&self) -> usize {
+        let windows = self.0.lock().unwrap();
+        let now = Instant::now();
+        (1..=15)
+            .rev()
+            .find(|n| windows.wait_for(Route::Submit, now, *n).is_none())
+            .unwrap_or(0) as usize
+    }
+
+    pub(super) fn take_submits(&self, n: usize) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .take_units(Route::Submit, Instant::now(), n as u64)
+    }
+
     pub(super) fn allows(&self, route: Route) -> bool {
         self.0.lock().unwrap().wait(route, Instant::now()).is_none()
     }

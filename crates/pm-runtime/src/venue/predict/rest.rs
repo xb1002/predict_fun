@@ -246,10 +246,10 @@ impl PredictRest {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let observed = matches!(path, "/orders" | "/orders/remove")
+        let observed = matches!(path, "/orders" | "/orders/batch" | "/orders/remove")
             .then(|| {
                 let stamp = telemetry::Stamp::now();
-                let elapsed = if path == "/orders" {
+                let elapsed = if matches!(path, "/orders" | "/orders/batch") {
                     INPUT_RECEIVED
                         .try_with(|received| received.and_then(|ns| stamp.mono_ns.checked_sub(ns)))
                         .ok()
@@ -327,7 +327,7 @@ impl PredictRest {
             );
         }
         let mut body = body?;
-        if path == "/orders" && status == StatusCode::CREATED {
+        if matches!(path, "/orders" | "/orders/batch") && status.is_success() {
             if let Some(date) = server_date {
                 body["_httpDate"] = date.into();
             }
@@ -429,6 +429,61 @@ impl PredictRest {
                 },
             );
             Ok(result)
+        })
+        .await
+    }
+
+    // V1 批量接口同市场最多 15 笔。交易所按订单扣额度，结果按原请求顺序返回。
+    pub(super) async fn submit_batch(
+        &self,
+        orders: &[(OrderIdentity, SignedOrder)],
+    ) -> Vec<Submission> {
+        let hashes: Vec<_> = orders
+            .iter()
+            .map(|(identity, _)| identity.order_hash.clone())
+            .collect();
+        telemetry::scope(hashes.clone(), "submit", async {
+            let data = orders
+                .iter()
+                .map(|(_, order)| order.payload()["data"].take())
+                .collect::<Vec<_>>();
+            let results = match self.limits.take_submits(orders.len()) {
+                Err(_) => vec![
+                    Submission::Rejected {
+                        reason: "predict_rate_limit".into()
+                    };
+                    orders.len()
+                ],
+                Ok(()) => match self
+                    .request_admitted(
+                        Method::POST,
+                        "/orders/batch",
+                        &[],
+                        Some(&json!({"data":data})),
+                    )
+                    .await
+                {
+                    Ok((status, body)) => classify_batch(status, &body, &hashes),
+                    Err(e) if e.is::<RateLimited>() => vec![
+                        Submission::Rejected {
+                            reason: "predict_rate_limit".into()
+                        };
+                        orders.len()
+                    ],
+                    Err(_) => vec![Submission::Unknown; orders.len()],
+                },
+            };
+            for (hash, result) in hashes.iter().zip(&results) {
+                telemetry::business(
+                    hash,
+                    match result {
+                        Submission::Received { .. } => "received",
+                        Submission::Rejected { .. } => "rejected",
+                        Submission::Unknown => "unknown",
+                    },
+                );
+            }
+            results
         })
         .await
     }
@@ -988,6 +1043,66 @@ pub(super) fn removal_delay_ns(details: &std::collections::BTreeMap<String, Valu
     Some(u64::try_from(ns.max(0)).ok()?)
 }
 
+fn classify_batch(status: StatusCode, body: &Value, hashes: &[String]) -> Vec<Submission> {
+    let unknown = || vec![Submission::Unknown; hashes.len()];
+    if status != StatusCode::OK {
+        if status.is_client_error()
+            && body["success"] == false
+            && body["code"].as_u64() == Some(u64::from(status.as_u16()))
+        {
+            return hashes
+                .iter()
+                .map(|h| classify_submission(status, body, h))
+                .collect();
+        }
+        return unknown();
+    }
+    let Some(rows) = body["data"]
+        .as_array()
+        .filter(|rows| body["success"] == true && rows.len() == hashes.len())
+    else {
+        return unknown();
+    };
+    let mut ids = std::collections::HashSet::new();
+    if rows.iter().zip(hashes).any(|(row, h)| {
+        row["orderHash"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case(h))
+            || row["orderId"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .is_some_and(|v| !ids.insert(v))
+    }) {
+        return unknown();
+    }
+    rows.iter()
+        .zip(hashes)
+        .map(|(row, hash)| {
+            match row["status"].as_str() {
+                Some("CREATED") => {
+                    let mut item = json!({"success":true,"data":row});
+                    item["data"]["code"] = "CREATED".into();
+                    if let Some(date) = body.get("_httpDate") {
+                        item["_httpDate"] = date.clone();
+                    }
+                    classify_submission(StatusCode::CREATED, &item, hash)
+                }
+                Some("REJECTED" | "FAILED" | "ERROR")
+                    if row["orderId"].is_null() && row["error"].is_string() =>
+                {
+                    Submission::Rejected {
+                        reason: rejection_code(row)
+                            .map(|e| format!("predict_validation:{e}"))
+                            .unwrap_or_else(|| "predict_validation".into()),
+                    }
+                }
+                // DUPLICATE 可能指向仍活跃的原单。缺少创建证据时保留原哈希并对账，不能释放额度。
+                _ => Submission::Unknown,
+            }
+        })
+        .collect()
+}
+
 fn classify_submission(status: StatusCode, body: &Value, hash: &str) -> Submission {
     if status == StatusCode::CREATED && body["success"] == true {
         let data = &body["data"];
@@ -1390,6 +1505,29 @@ mod tests {
             assert_eq!(rest.remove("123").await.unwrap(), expected);
         }
         server.abort();
+    }
+
+    #[test]
+    fn batch_never_releases_on_duplicate_malformed_or_reordered_results() {
+        let hashes = vec![hash(), format!("0x{}", "01".repeat(32))];
+        let mut body = json!({"success":true,"data":[
+            {"status":"CREATED","orderHash":hashes[0],"orderId":"123","removalLockedUntil":"2026-12-10T03:00:01Z"},
+            {"status":"DUPLICATE","orderId":"456"}],"_httpDate":"Thu, 10 Dec 2026 03:00:00 GMT"});
+        let results = classify_batch(StatusCode::OK, &body, &hashes);
+        assert!(
+            matches!(&results[0], Submission::Received{venue_details,..} if removal_delay_ns(venue_details)==Some(1_000_000_000))
+        );
+        assert_eq!(results[1], Submission::Unknown);
+        body["data"][0]["orderHash"] = hashes[1].clone().into();
+        assert_eq!(
+            classify_batch(StatusCode::OK, &body, &hashes),
+            vec![Submission::Unknown; 2]
+        );
+        body["data"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            classify_batch(StatusCode::OK, &body, &hashes),
+            vec![Submission::Unknown; 2]
+        );
     }
 
     #[test]

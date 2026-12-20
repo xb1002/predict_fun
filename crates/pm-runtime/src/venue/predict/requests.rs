@@ -2,11 +2,11 @@ use super::super::{
     account::{apply_remote, integer},
     account_stream::WalletEvent,
     execution_state::{OrderDetails, PredictRecoveryRecord},
-    rest::Lookup,
+    rest::{Lookup, Submission},
 };
 use super::*;
 use pm_contracts::{ExecutionCommandUpdate, OrderEventStatus, Validate};
-use pm_nautilus::venue::predict::orders::{MarketBook, PreparedOrder};
+use pm_nautilus::venue::predict::orders::{MarketBook, PreparedOrder, SignedOrder};
 use std::sync::Arc;
 
 const MAX_REQUESTS: usize = 32;
@@ -39,6 +39,18 @@ pub(super) struct Prepared {
     input_received: Option<u64>,
 }
 
+struct ReadyQuote {
+    intent: TradeIntent,
+    context: MarketContext,
+    prepared: Prepared,
+}
+
+#[derive(Default)]
+pub(super) struct LadderQueue {
+    ready: BTreeMap<String, ReadyQuote>,
+    pub(super) updates: Vec<OrderUpdate>,
+}
+
 pub(super) enum Response {
     AuthMessage(Result<String>),
     Authenticated(Result<PredictRest>),
@@ -48,10 +60,7 @@ pub(super) enum Response {
         context: MarketContext,
         result: Result<Prepared>,
     },
-    Submitted {
-        identity: OrderIdentity,
-        result: Result<super::super::rest::Submission>,
-    },
+    Submitted(Vec<(OrderIdentity, Submission)>),
     Cancelled {
         commands: Vec<ExecutionCommandUpdate>,
         result: Result<Vec<super::super::rest::Removal>>,
@@ -304,12 +313,130 @@ impl Session {
         Ok((id, None))
     }
 
+    pub(crate) fn enable_ladder(&mut self) {
+        self.ladder = Some(Default::default());
+    }
+
+    pub(crate) fn has_prepared_quotes(&self) -> bool {
+        self.ladder.as_ref().is_some_and(|q| !q.ready.is_empty())
+    }
+
+    // 本轮 WS、POST、控制指令及行情都已处理。已被 sync_quotes 撤回的准备单绝不签发。
+    pub(crate) fn dispatch_ladder(
+        &mut self,
+        gate: impl Fn(&str) -> Option<(i64, usize)>,
+    ) -> Result<()> {
+        let Some(queue) = self.ladder.as_mut() else {
+            return Ok(());
+        };
+        if queue.ready.is_empty() {
+            return Ok(());
+        }
+        let mut groups = BTreeMap::<String, Vec<_>>::new();
+        let mut updates = Vec::new();
+        for (id, quote) in std::mem::take(&mut queue.ready) {
+            if !self.preparing_quotes.contains_key(&id) {
+                updates.push(self.deny(&id, &quote.intent, "quote_retired_before_dispatch")?);
+                continue;
+            }
+            groups
+                .entry(quote.intent.market_id.clone())
+                .or_default()
+                .push((id, quote));
+        }
+        for (market, mut quotes) in groups {
+            let limits = gate(&market);
+            // 同一轮的异步准备可乱序完成，按原报价顺序一次发送，不为凑批另设定时器。
+            if limits.is_some()
+                && self
+                    .preparing_quotes
+                    .iter()
+                    .any(|(id, (m, ..))| *m == market && !quotes.iter().any(|(k, _)| k == id))
+            {
+                self.ladder.as_mut().unwrap().ready.extend(quotes);
+                continue;
+            }
+            quotes.sort_by_key(|(_, q)| q.prepared.order.order.salt);
+            let (deadline, cap) = limits.unwrap_or_default();
+            for (id, _) in &quotes {
+                self.preparing_quotes.remove(id);
+            }
+            let mut counts = self.inflight_counts(&market);
+            let mut batch = Vec::new();
+            let mut received = None;
+            let budget = self.rest.limits.submit_capacity();
+            for (id, q) in quotes {
+                let side = usize::from(q.intent.outcome == Outcome::No);
+                let blocked = if self.closing || pm_market_data::time::now_ns() >= deadline {
+                    Some("quote_retired_before_dispatch")
+                } else if counts[side] >= cap {
+                    Some("maker_inflight_limit")
+                } else if batch.len() >= budget {
+                    Some("predict_rate_limit")
+                } else if self.requests.len() >= MAX_REQUESTS {
+                    Some("request_queue_full")
+                } else {
+                    None
+                };
+                if let Some(reason) = blocked {
+                    updates.push(self.deny(&id, &q.intent, reason)?);
+                    continue;
+                }
+                let stamp = q.prepared.input_received;
+                let prior = batch.len();
+                if let Some(u) =
+                    self.dispatch_prepared(&id, &q.intent, &q.context, q.prepared, &mut batch)?
+                {
+                    updates.push(u);
+                }
+                if batch.len() > prior {
+                    counts[side] += 1;
+                    received = received.or(stamp);
+                }
+            }
+            self.send_orders(batch, received, Some(deadline));
+        }
+        self.ladder.as_mut().unwrap().updates.extend(updates);
+        Ok(())
+    }
+
+    fn send_orders(
+        &mut self,
+        batch: Vec<(OrderIdentity, SignedOrder)>,
+        received: Option<u64>,
+        deadline: Option<i64>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let rest = self.rest.clone();
+        self.requests.spawn(async move {
+            let results = super::super::rest::with_input(received, async {
+                if deadline.is_some_and(|t| pm_market_data::time::now_ns() >= t) {
+                    vec![
+                        Submission::Rejected {
+                            reason: "quote_retired_before_dispatch".into()
+                        };
+                        batch.len()
+                    ]
+                } else if let [(id, signed)] = batch.as_slice() {
+                    vec![rest.submit(id, signed).await.unwrap_or(Submission::Unknown)]
+                } else {
+                    rest.submit_batch(&batch).await
+                }
+            })
+            .await;
+            Response::Submitted(batch.into_iter().map(|(id, _)| id).zip(results).collect())
+        });
+    }
+
     fn dispatch_prepared(
         &mut self,
         id: &str,
         intent: &TradeIntent,
         context: &MarketContext,
         mut p: Prepared,
+        batch: &mut Vec<(OrderIdentity, SignedOrder)>,
     ) -> Result<Option<OrderUpdate>> {
         let now = pm_market_data::time::now_ns();
         telemetry::diagnostic("predict_submit", id, "owner_start");
@@ -483,13 +610,7 @@ impl Session {
         self.sync_order(id)?;
         self.revision = self.revision.wrapping_add(1);
         let dispatched_ns = pm_market_data::time::now_ns();
-        let rest = self.rest.clone();
-        self.requests.spawn(async move {
-            let result =
-                super::super::rest::with_input(p.input_received, rest.submit(&identity, &signed))
-                    .await;
-            Response::Submitted { identity, result }
-        });
+        batch.push((identity, signed));
         Ok(Some(OrderUpdate {
             market_id: intent.market_id.clone(),
             instrument_id: intent.instrument_id.clone(),
@@ -1067,17 +1188,35 @@ impl Session {
                     context,
                     result,
                 } => {
+                    if intent.post_only
+                        && self.preparing_quotes.contains_key(&id)
+                        && let Some(queue) = &mut self.ladder
+                        && let Ok(prepared) = result
+                    {
+                        queue.ready.insert(
+                            id,
+                            ReadyQuote {
+                                intent,
+                                context,
+                                prepared,
+                            },
+                        );
+                        continue;
+                    }
                     if intent.post_only && self.preparing_quotes.remove(&id).is_none() {
                         updates.push(self.deny(&id, &intent, "quote_retired_before_dispatch")?);
                         continue;
                     }
                     match result {
                         Ok(prepared) => {
-                            if let Some(u) =
-                                self.dispatch_prepared(&id, &intent, &context, prepared)?
+                            let stamp = prepared.input_received;
+                            let mut batch = Vec::new();
+                            if let Some(u) = self
+                                .dispatch_prepared(&id, &intent, &context, prepared, &mut batch)?
                             {
                                 updates.push(u);
                             }
+                            self.send_orders(batch, stamp, None);
                         }
                         Err(error) => {
                             let reason = if error.downcast_ref::<&str>() == Some(&INVALID_ORDER) {
@@ -1089,55 +1228,65 @@ impl Session {
                         }
                     }
                 }
-                Response::Submitted { identity, result } => {
-                    let id = &identity.client_order_id;
-                    let awaiting_submission = self
-                        .assembly
-                        .state
-                        .records()
-                        .get(id)
-                        .and_then(|r| r.details.as_ref())
-                        .is_some_and(|d| d.order_status == OrderEventStatus::Submitted);
-                    let result = result.unwrap_or(super::super::rest::Submission::Unknown);
-                    self.rest.apply_submission(
-                        &mut self.assembly.state,
-                        &identity,
-                        &result,
-                        pm_market_data::time::now_ns(),
-                    )?;
-                    self.revision = self.revision.wrapping_add(1);
-                    self.account.recompute_available(&self.assembly.state)?;
-                    self.refresh_deadline(id);
-                    self.sync_order(id)?;
-                    let record = &self.assembly.state.records()[id];
-                    let details = record
-                        .details
-                        .as_ref()
-                        .context("Predict submission details missing")?;
-                    if details.verification_required.is_some() {
-                        self.last_refresh = Instant::now() - Duration::from_secs(61);
-                    } else if awaiting_submission
-                        && details.intent.post_only
-                        && details.intent.side == OrderSide::Buy
-                        && details.rejection_reason.as_deref() == Some(INSUFFICIENT_COLLATERAL)
-                    {
-                        // 余额是账户级约束，换价和换方向都不能绕过。撤单不受影响。
-                        self.maker_balance_rejected_at = Some(Instant::now());
-                    }
-                    // 迟到的 POST 仍须校验身份并合并撤单锁，避免重发 WS 已报告的状态。
-                    if awaiting_submission {
-                        let mut update = super::super::settlement::order_update(
-                            record,
+                Response::Submitted(results) => {
+                    for (identity, result) in results {
+                        let id = &identity.client_order_id;
+                        let awaiting_submission = self
+                            .assembly
+                            .state
+                            .records()
+                            .get(id)
+                            .and_then(|r| r.details.as_ref())
+                            .is_some_and(|d| d.order_status == OrderEventStatus::Submitted);
+                        self.rest.apply_submission(
+                            &mut self.assembly.state,
+                            &identity,
+                            &result,
                             pm_market_data::time::now_ns(),
                         )?;
-                        update.reason = details.rejection_reason.clone().unwrap_or_default();
-                        updates.push(update);
-                    }
-                    if details.intent.post_only
-                        && details.pending_cancel
-                        && details.order_id.is_some()
-                    {
-                        newly_identified.push(id.clone());
+                        self.revision = self.revision.wrapping_add(1);
+                        self.account.recompute_available(&self.assembly.state)?;
+                        self.refresh_deadline(id);
+                        self.sync_order(id)?;
+                        let record = &self.assembly.state.records()[id];
+                        let details = record
+                            .details
+                            .as_ref()
+                            .context("Predict submission details missing")?;
+                        if matches!(result, Submission::Unknown)
+                            && self.ladder.is_some()
+                            && awaiting_submission
+                            && details.order_id.is_none()
+                        {
+                            self.mark_cancel_pending(id)?;
+                            self.last_refresh = Instant::now() - Duration::from_secs(61);
+                            continue;
+                        }
+                        if details.verification_required.is_some() {
+                            self.last_refresh = Instant::now() - Duration::from_secs(61);
+                        } else if awaiting_submission
+                            && details.intent.post_only
+                            && details.intent.side == OrderSide::Buy
+                            && details.rejection_reason.as_deref() == Some(INSUFFICIENT_COLLATERAL)
+                        {
+                            // 余额是账户级约束，换价和换方向都不能绕过。撤单不受影响。
+                            self.maker_balance_rejected_at = Some(Instant::now());
+                        }
+                        // 迟到的 POST 仍须校验身份并合并撤单锁，避免重发 WS 已报告的状态。
+                        if awaiting_submission {
+                            let mut update = super::super::settlement::order_update(
+                                record,
+                                pm_market_data::time::now_ns(),
+                            )?;
+                            update.reason = details.rejection_reason.clone().unwrap_or_default();
+                            updates.push(update);
+                        }
+                        if details.intent.post_only
+                            && details.pending_cancel
+                            && details.order_id.is_some()
+                        {
+                            newly_identified.push(id.clone());
+                        }
                     }
                 }
                 Response::Cancelled { commands, result } => {

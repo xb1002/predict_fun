@@ -27,6 +27,8 @@ struct Http {
     cancel_unavailable: AtomicBool,
     get_blocked: AtomicBool,
     submits: AtomicUsize,
+    batches: AtomicUsize,
+    batch_partial: AtomicBool,
     cancels: AtomicUsize,
     gets: AtomicUsize,
     approval_reads: AtomicUsize,
@@ -109,6 +111,26 @@ async fn server(session: &mut Session) -> Server {
         }
                 (axum::http::StatusCode::CREATED, Json(json!({"success":true,"data":{"code":"OK","orderId":id,"orderHash":hash}}))).into_response()
             }
+        }))
+        .route("/v1/orders/batch",post(|State(s): State<Arc<Http>>,Json(body):Json<Value>| async move {
+            s.batches.fetch_add(1,Ordering::SeqCst);
+            let mut rows=Vec::new();
+            let mut previous=0;
+            for (i,order) in body["data"].as_array().unwrap().iter().enumerate(){
+                assert_eq!(order["isPostOnly"],true);
+                assert_eq!(order["strategy"],"LIMIT");
+                let hash=order["order"]["hash"].as_str().unwrap().to_string();
+                let id=order["order"]["salt"].as_str().unwrap().to_string();
+                assert!(id.parse::<u64>().unwrap()>previous);
+                previous=id.parse().unwrap();
+                if i==1 && s.batch_partial.load(Ordering::SeqCst) {
+                    rows.push(json!({"status":"REJECTED","error":"create_order_insufficient_collateral_balance"}));
+                } else {
+                    s.identities.lock().unwrap().push((id.clone(),hash.clone()));
+                    rows.push(json!({"status":"CREATED","orderId":id,"orderHash":hash}));
+                }
+            }
+            Json(json!({"success":true,"data":rows}))
         }))
         .route("/v1/orders/{hash}", get(|Path(hash): Path<String>, State(s): State<Arc<Http>>| async move {
             s.gets.fetch_add(1, Ordering::SeqCst);
@@ -2748,4 +2770,153 @@ async fn removed_keeps_only_a_slot_until_wallet_terminal_or_one_second() {
             .pending_yes_qty,
         25.
     );
+}
+
+#[tokio::test]
+async fn ladder_holds_ready_orders_until_latest_market_and_inventory_checks() {
+    use pm_contracts::Strategy;
+    for signal_changed in [true, false] {
+        let (mut s, _dir, fill, _) = super::super::tests::capture_fixture();
+        let server = server(&mut s).await;
+        *server.state.removal.lock().unwrap() = "removed".into();
+        let (mut q, ctx) = intent(&s, "456", 5.);
+        q.post_only = true;
+        let (id, denied) = s.start_submit(&q, &ctx).unwrap();
+        assert!(denied.is_none());
+        until(&mut s, |s| s.requests.is_empty()).await;
+        s.start_cancel(&id).unwrap();
+        until(&mut s, |s| s.requests.is_empty()).await;
+        s.account
+            .positions
+            .insert("4561".into(), integer("25000000000000000000").unwrap());
+        s.enable_ladder();
+        let (mut maker, market) = five_quotes(&mut s).await;
+        assert!(s.has_prepared_quotes());
+        assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+        if signal_changed {
+            let mut decision = common::context(0.34, 0.34);
+            decision.market.market_id = market.market_id.clone();
+            decision.pricing.market_id = market.market_id.clone();
+            decision.market.expiry_ns = market.expiry_ns;
+            decision.market.yes_bid = 0.40;
+            decision.market.yes_ask = 0.41;
+            decision.market.no_bid = 0.59;
+            decision.market.no_ask = 0.60;
+            decision.execution = s.snapshot(&market, pm_market_data::time::now_ns()).unwrap();
+            maker.decide(&decision).unwrap();
+        } else {
+            let mut late = maker_match(&server, fill, false);
+            late["details"]["quantity"] = "5.000".into();
+            late["fill"] = json!({"executedSizeWei":"5000000000000000000","executedPriceWei":"400000000000000000","executedValueWei":"2000000000000000000"});
+            for u in deliver(&mut s, late) {
+                maker.apply_order_update(&u).unwrap();
+            }
+            let snap = s.snapshot(&market, pm_market_data::time::now_ns()).unwrap();
+            assert_eq!((snap.yes_position_qty, snap.pending_yes_qty), (30., 25.));
+            maker.recheck_limits(&snap);
+        }
+        s.sync_quotes(&mut maker, false).unwrap();
+        s.dispatch_ladder(|_| Some((i64::MAX, 10))).unwrap();
+        let denied = s.poll().await.unwrap();
+        assert_eq!(
+            denied
+                .iter()
+                .filter(|u| u.reason == "quote_retired_before_dispatch")
+                .count(),
+            5
+        );
+        assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+        assert_eq!(server.state.batches.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            s.snapshot(&ctx, pm_market_data::time::now_ns())
+                .unwrap()
+                .pending_yes_qty,
+            0.
+        );
+    }
+}
+
+#[tokio::test]
+async fn ladder_batches_only_available_tokens_in_original_order_and_tracks_each_result() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    s.enable_ladder();
+    let (mut maker, market) = five_quotes(&mut s).await;
+    let mut h = reqwest::header::HeaderMap::new();
+    h.insert(
+        "ratelimit",
+        r#""rps";r=9;t=20, "rpm";r=24;t=40"#.parse().unwrap(),
+    );
+    s.rest.limits.observe(Route::Submit, &h, false).unwrap();
+    server.state.batch_partial.store(true, Ordering::SeqCst);
+    s.dispatch_ladder(|_| Some((i64::MAX, 10))).unwrap();
+    let local = s.poll().await.unwrap();
+    assert_eq!(
+        local
+            .iter()
+            .filter(|u| u.reason == "local_dispatched")
+            .count(),
+        4
+    );
+    assert_eq!(
+        local
+            .iter()
+            .filter(|u| u.reason == "predict_rate_limit")
+            .count(),
+        1
+    );
+    let replies = until(&mut s, |s| s.requests.is_empty()).await;
+    for u in local.iter().chain(replies.iter()) {
+        maker.apply_order_update(u).unwrap();
+        s.observe_quote_id(&mut maker, u);
+    }
+    assert_eq!(server.state.batches.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|u| u.status == OrderEventStatus::Rejected)
+            .count(),
+        1
+    );
+    assert_eq!(replies[1].reason, INSUFFICIENT_COLLATERAL);
+    assert!(!s.rest.limits.allows(Route::Submit));
+    assert!(s.rest.limits.allows(Route::Cancel));
+    let snap = s.snapshot(&market, pm_market_data::time::now_ns()).unwrap();
+    assert_eq!(snap.pending_yes_qty, 15.);
+    *server.state.removal.lock().unwrap() = "removed".into();
+    s.sync_quotes(&mut maker, true).unwrap();
+    assert_eq!(until(&mut s, |s| s.requests.is_empty()).await.len(), 3);
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(s.inflight_counts("456"), [3, 0]);
+}
+
+#[tokio::test]
+async fn ladder_rechecks_a_lower_slot_limit_in_submission_order() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    s.enable_ladder();
+    five_quotes(&mut s).await;
+    s.dispatch_ladder(|_| Some((i64::MAX, 2))).unwrap();
+    let updates = s.poll().await.unwrap();
+    until(&mut s, |s| s.requests.is_empty()).await;
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|u| u.reason == "maker_inflight_limit")
+            .count(),
+        3
+    );
+    assert_eq!(server.state.batches.load(Ordering::SeqCst), 1);
+    assert_eq!(s.inflight_counts("456"), [2, 0]);
+    let mut prices: Vec<_> = s
+        .assembly
+        .state
+        .active_records()
+        .filter_map(|r| r.details.as_ref())
+        .filter(|d| d.intent.market_id == "456")
+        .map(|d| d.intent.limit_price.unwrap())
+        .collect();
+    prices.sort_by(f64::total_cmp);
+    assert_eq!(prices, [0.36, 0.37]);
 }

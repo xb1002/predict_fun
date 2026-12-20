@@ -33,6 +33,7 @@ pub(super) const INSUFFICIENT_COLLATERAL: &str =
 
 pub struct Session {
     requests: tokio::task::JoinSet<requests::Response>,
+    ladder: Option<requests::LadderQueue>,
     ready_request: Option<Result<requests::Response, tokio::task::JoinError>>,
     pending_cancel_results: usize,
     command_updates: std::collections::VecDeque<pm_contracts::ExecutionCommandUpdate>,
@@ -114,6 +115,7 @@ mod tests {
             Session {
                 requests: Default::default(),
                 ready_request: None,
+                ladder: None,
                 pending_cancel_results: 0,
                 command_updates: Default::default(),
                 lock_deadlines: Default::default(),
@@ -2088,6 +2090,7 @@ impl Session {
             reauth_attempted: false,
             requests: Default::default(),
             ready_request: None,
+            ladder: None,
             pending_cancel_results: 0,
             command_updates: Default::default(),
             lock_deadlines: Default::default(),
@@ -2309,7 +2312,10 @@ impl Session {
 
     // 仅唤醒；保持 poll 先处理钱包消息、再处理请求结果的顺序。
     pub(crate) async fn wait_for_activity(&mut self) {
-        if self.ready_request.is_some() || self.ready_recovery.is_some() {
+        if self.ready_request.is_some()
+            || self.ready_recovery.is_some()
+            || self.ladder.as_ref().is_some_and(|q| !q.updates.is_empty())
+        {
             return;
         }
         tokio::select! {
@@ -2339,7 +2345,12 @@ impl Session {
     pub async fn poll(&mut self) -> Result<Vec<OrderUpdate>> {
         let preparing = !self.preparing_quotes.is_empty();
         self.flush_idle_controls()?;
-        let mut updates = self.apply_stream_messages()?;
+        let mut updates = self
+            .ladder
+            .as_mut()
+            .map(|q| std::mem::take(&mut q.updates))
+            .unwrap_or_default();
+        updates.extend(self.apply_stream_messages()?);
         updates.extend(self.poll_requests()?);
         if preparing {
             self.assembly
@@ -3397,6 +3408,8 @@ impl Session {
 
     pub async fn cancel_all(&mut self) -> Result<Vec<OrderUpdate>> {
         self.closing = true;
+        self.preparing_quotes.clear();
+        self.ladder = None;
         let result = self.cancel_all_inner().await;
         // 即使仍有未决订单或清理失败，也要保存最后一次撤单证据。
         self.assembly.state.flush_journal()?;
