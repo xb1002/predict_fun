@@ -1304,6 +1304,23 @@ async fn recovery_match_query_includes_old_fills_only_while_rechecking_them() {
     assert_eq!(h.remote.lock().unwrap().executed_after, Some(0));
     session.refresh().await.unwrap();
     assert!(h.remote.lock().unwrap().executed_after.unwrap() > 0);
+
+    let mut old = session.assembly.state.records()["c-1"].clone();
+    old.updated_at_ns -= 180_000_000_000;
+    session.assembly.state.append(&old).unwrap();
+    let before = {
+        let mut r = h.remote.lock().unwrap();
+        r.matches = Some(vec![]);
+        r.lookups
+    };
+    session.account.freeze();
+    session.refresh().await.unwrap();
+    assert_eq!(h.remote.lock().unwrap().lookups, before);
+    assert!(h.remote.lock().unwrap().executed_after.unwrap() > 0);
+    assert!(session.account.unresolved_orders.is_empty());
+    h.remote.lock().unwrap().matches = None;
+    session.refresh().await.unwrap();
+    assert_eq!(h.remote.lock().unwrap().lookups, before + 1);
 }
 
 #[tokio::test]

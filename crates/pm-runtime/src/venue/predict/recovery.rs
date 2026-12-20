@@ -115,8 +115,22 @@ pub(crate) struct ReadSnapshot {
 impl ReadRequest {
     pub fn new(account: &Account, state: &PredictExecutionState) -> Result<Self> {
         let mut hashes = HashSet::new();
+        let mut after_ms = account.matches_after_ms(state);
+        let since = after_ms.unwrap_or_default().saturating_mul(1_000_000);
         if account.stream_fill_recovery_required {
-            hashes.extend(state.gap_checks.iter().cloned());
+            hashes.extend(
+                state
+                    .gap_checks
+                    .iter()
+                    .filter(|hash| {
+                        state.record_by_hash(hash).is_none_or(|r| {
+                            r.updated_at_ns >= since
+                                || !account.baseline_verified
+                                || r.details.as_ref().is_none_or(|d| d.pending_cancel)
+                        })
+                    })
+                    .cloned(),
+            );
             hashes.extend(
                 account
                     .unresolved_orders
@@ -125,15 +139,23 @@ impl ReadRequest {
                     .cloned(),
             );
         }
-        let mut after_ms = account.matches_after_ms(state);
         for r in state.recovery_records(account.updated_at_ns == 0) {
             let Some(hash) = &r.order_hash else { continue };
             let hash = hash.to_ascii_lowercase();
 
             let needs = r.needs_match_recovery(state.session_id);
-            // 迟到成交仍可从完整哈希索引找回空撤单。
+            // 已核实且早于断线回溯窗口的终态不逐笔 GET；新 matches 仍可按哈希追加。
+            let settled_before_gap = account.baseline_verified
+                && r.updated_at_ns < since
+                && r.details.as_ref().is_some_and(|d| {
+                    !d.pending_cancel
+                        && !d.settlements.is_empty()
+                        && d.settlements
+                            .values()
+                            .all(|e| e.evidence.verified == Some(e.phase))
+                });
             if account.updated_at_ns == 0
-                || account.stream_fill_recovery_required
+                || (account.stream_fill_recovery_required && !settled_before_gap)
                 || !terminal(r.status)
                 || needs
             {
