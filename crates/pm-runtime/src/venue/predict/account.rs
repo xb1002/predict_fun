@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use pm_contracts::{ExecutionSnapshot, MarketContext, OrderEventStatus, OrderSide, OrderUpdate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const POSITION_DUST_TOLERANCE: f64 = 0.01;
 
@@ -104,7 +104,7 @@ struct AccountedOrder {
 impl Account {
     pub(crate) fn baseline(&self, state: &PredictExecutionState) -> Result<AccountBaseline> {
         let mut orders = BTreeMap::new();
-        for r in state.records().values() {
+        for r in state.account_records() {
             if let Some(d) = &r.details {
                 orders.insert(
                     r.client_order_id.clone(),
@@ -264,7 +264,7 @@ impl Account {
         {
             lower = lower.min(start);
         }
-        for record in state.records().values() {
+        for record in state.active_records() {
             let Some(d) = &record.details else { continue };
             if matches!(
                 record.status,
@@ -452,8 +452,7 @@ impl Account {
                 let mut buys = U256::ZERO;
                 let mut sells = U256::ZERO;
                 for d in state
-                    .records()
-                    .values()
+                    .active_records()
                     .filter_map(|r| r.details.as_ref())
                     .filter(|d| &d.token_id == token)
                 {
@@ -635,9 +634,8 @@ impl Account {
         validate_retired_matches(state, &matches, &failed)?;
         ensure!(
             !open.iter().any(|o| state
-                .retired
-                .values()
-                .any(|r| r.order_hash.eq_ignore_ascii_case(o.hash()))),
+                .id_by_hash(o.hash())
+                .is_some_and(|id| state.retired.contains_key(&id))),
             "Predict retired order reopened; reconciliation required"
         );
         let settlements = parse_settlements(&matches)?;
@@ -701,24 +699,34 @@ impl Account {
                     .ok_or_else(|| anyhow::anyhow!("Predict reserved collateral overflow"))?;
             }
         }
-        let records: Vec<_> = state.records().values().cloned().collect();
+        // 空撤单可能被迟到的 REST 成交重新命中。只复制要更新的记录，保持日志顺序。
+        let mut ids: BTreeSet<_> = state
+            .recovery_records(self.updated_at_ns == 0)
+            .filter(|r| {
+                self.updated_at_ns == 0
+                    || !terminal(r.status)
+                    || r.needs_match_recovery(state.session_id)
+            })
+            .map(|r| r.client_order_id.clone())
+            .collect();
+        ids.extend(
+            changed_orders
+                .iter()
+                .chain(remote_orders.keys())
+                .chain(orders.keys())
+                .filter_map(|h| state.id_by_hash(h)),
+        );
         let mut updates = Vec::new();
         let mut unresolved_remote_fill = pending;
-        for record in records {
+        for id in ids {
+            let Some(record) = state.records().get(&id).cloned() else {
+                continue;
+            };
             let Some(hash) = record.order_hash.as_deref() else {
                 continue;
             };
-            let needs_match_recovery = self.stream_fill_recovery_required
-                || record.details.as_ref().is_some_and(|details| {
-                    integer(&details.filled_wei).is_ok_and(|filled| filled > U256::ZERO)
-                        && details.applied_settlement_ids.is_empty()
-                })
-                || record.details.as_ref().is_some_and(|d| {
-                    d.settlements
-                        .values()
-                        .any(|e| e.phase == super::settlement::Phase::Provisional)
-                        || d.needs_verification(state.session_id)
-                });
+            let needs_match_recovery =
+                self.stream_fill_recovery_required || record.needs_match_recovery(state.session_id);
             if self.updated_at_ns > 0
                 && terminal(record.status)
                 && !changed_orders.contains(&hash.to_ascii_lowercase())
@@ -1080,15 +1088,14 @@ impl Account {
                     | super::execution_state::TransactionStatus::Failed
             )
         });
-        let unknown = state.records().values().any(|r| {
+        let unknown = state.active_records().any(|r| {
             matches!(
                 r.status,
                 RecoveryStatus::Unknown | RecoveryStatus::Prepared | RecoveryStatus::Submitted
             )
         });
         let provisional = state
-            .records()
-            .values()
+            .active_records()
             .filter_map(|r| r.details.as_ref())
             .any(|d| {
                 d.settlements
@@ -1096,8 +1103,7 @@ impl Account {
                     .any(|e| e.phase == super::settlement::Phase::Provisional)
             });
         let staged = state
-            .records()
-            .values()
+            .account_records()
             .filter_map(|r| r.details.as_ref())
             .any(|d| !d.settlements.is_empty());
         let remote_for_adjustment = authoritative_positions.clone();
@@ -1800,7 +1806,23 @@ fn validate_retired_matches(
     rows: &[Value],
     failed: &[(String, String)],
 ) -> Result<()> {
-    for old in state.retired.values() {
+    if state.retired.is_empty() {
+        return Ok(());
+    }
+    let ids: BTreeSet<_> = rows
+        .iter()
+        .flat_map(|row| {
+            row["makers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(std::iter::once(&row["taker"]))
+        })
+        .filter_map(|party| party["hash"].as_str())
+        .chain(failed.iter().map(|(hash, _)| hash.as_str()))
+        .filter_map(|hash| state.id_by_hash(hash))
+        .collect();
+    for old in ids.iter().filter_map(|id| state.retired.get(id)) {
         // 逐行核验，不能让同一响应中的冲突重复被 settlement ID 去重吞掉。
         for row in rows {
             let fills =

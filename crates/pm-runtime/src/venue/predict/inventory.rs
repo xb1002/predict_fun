@@ -43,6 +43,7 @@ pub(crate) struct InventoryProof {
 }
 
 pub(crate) struct InventoryRequest {
+    pub(super) known: super::execution_state::KnownOrders,
     positions: HashMap<String, U256>,
     collateral: U256,
     contracts: BTreeMap<String, Address>,
@@ -74,10 +75,11 @@ impl InventoryRequest {
 
     pub fn new(account: &Account, state: &PredictExecutionState) -> Result<Self> {
         let mut request = Self {
+            known: state.by_hash.clone(),
             positions: account.positions.clone(),
             collateral: account.collateral,
             contracts: account.token_contracts.clone(),
-            token_markets: BTreeMap::new(),
+            token_markets: state.retired_tokens.clone(),
             gross: BTreeMap::new(),
             confirmed: HashSet::new(),
             unresolved: false,
@@ -105,15 +107,18 @@ impl InventoryRequest {
                 .collect(),
             observed_hashes: account.external_signals.keys().cloned().collect(),
         };
-        for r in state.records().values() {
+        for (market, tokens) in &state.market_tokens {
+            let id = market.parse()?;
+            for token in tokens.iter().flatten() {
+                request.token_markets.insert(token.clone(), id);
+            }
+        }
+        for r in state.account_records() {
             let (Some(d), Some(hash)) = (&r.details, &r.order_hash) else {
                 continue;
             };
             let hash = hash.to_ascii_lowercase();
             request.created.insert(hash.clone(), d.created_at_ns);
-            request
-                .token_markets
-                .insert(d.token_id.clone(), d.intent.market_id.parse()?);
             request.gross.insert(hash.clone(), integer(&d.filled_wei)?);
             request.unresolved |= matches!(
                 r.status,
@@ -129,11 +134,9 @@ impl InventoryRequest {
                 }
             }
         }
-        for old in state.retired.values() {
+        for id in &state.retired_fills {
+            let old = &state.retired[id];
             let hash = old.order_hash.to_ascii_lowercase();
-            request
-                .token_markets
-                .insert(old.token_id.clone(), old.market_id.parse()?);
             request.gross.insert(hash.clone(), integer(&old.gross)?);
             for (id, entry) in &old.settlements {
                 if entry.phase == Phase::Confirmed {
@@ -158,11 +161,12 @@ impl InventoryRequest {
         if snapshot
             .remote
             .iter()
-            .filter(|(hash, _)| self.gross.contains_key(*hash))
+            .filter(|(hash, _)| self.known.contains(hash))
             .any(|(hash, remote)| {
-                remote
-                    .as_ref()
-                    .is_none_or(|r| integer(&r.amount_filled).ok() != self.gross.get(hash).copied())
+                remote.as_ref().is_none_or(|r| {
+                    integer(&r.amount_filled).ok()
+                        != Some(self.gross.get(hash).copied().unwrap_or_default())
+                })
             })
         {
             return Ok(None);
@@ -186,7 +190,7 @@ impl InventoryRequest {
             .iter()
             .chain(snapshot.remote.values().filter_map(Option::as_ref))
         {
-            if self.gross.contains_key(&order.hash().to_ascii_lowercase()) {
+            if self.known.contains(&order.hash().to_ascii_lowercase()) {
                 continue;
             }
             self.token_markets

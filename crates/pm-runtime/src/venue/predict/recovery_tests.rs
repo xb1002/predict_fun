@@ -455,6 +455,15 @@ async fn stream_recovery_skips_empty_cancels_but_checks_active_and_reappearing_o
     session.refresh().await.unwrap();
     assert_eq!(h.remote.lock().unwrap().lookups, 1);
 
+    assert_eq!(session.assembly.state.account_records().count(), 0);
+    let baseline =
+        serde_json::to_value(session.account.baseline(&session.assembly.state).unwrap()).unwrap();
+    assert_eq!(baseline["orders"], json!({}));
+    let mut restored = Account::default();
+    restored.restore_baseline(&session.assembly.state).unwrap();
+    assert_eq!(restored.collateral, session.account.collateral);
+    assert_eq!(restored.positions, session.account.positions);
+
     // 即使订单已撤，迟到的成交仍应触发按哈希复核。
     h.remote.lock().unwrap().matches = None;
     let data = ReadRequest::new(&session.account, &session.assembly.state)
@@ -470,6 +479,25 @@ async fn stream_recovery_skips_empty_cancels_but_checks_active_and_reappearing_o
     assert!(
         data.remote
             .contains_key(submitted["orderHash"].as_str().unwrap())
+    );
+
+    {
+        let mut r = h.remote.lock().unwrap();
+        r.closed.clear();
+        r.rest_position = integer("1298972972972972973").unwrap();
+        r.chain_position = r.rest_position;
+        r.collateral = integer("3749400000000000000").unwrap();
+    }
+    // 缺少可核实的成交时间时不可猜测，重新进入待核实集合。
+    session.refresh().await.unwrap();
+    assert_eq!(session.assembly.state.account_records().count(), 1);
+    assert!(session.assembly.state.market_needs_verification("123"));
+    assert!(
+        session
+            .account
+            .positions
+            .get("123")
+            .is_none_or(|p| p.is_zero())
     );
 }
 
@@ -767,6 +795,9 @@ async fn stale_background_proof_is_discarded_after_local_revision_changes() {
         .unwrap();
     session.poll().await.unwrap();
     assert_eq!(session.account.positions["123"], initial);
+    assert!(!session.retry.due());
+    session.poll().await.unwrap();
+    assert!(session.recovery_task.is_none());
 }
 
 fn external_order(wallet: alloy_primitives::Address, filled: &str) -> Value {
@@ -915,7 +946,7 @@ async fn cancel_network_error_keeps_pending_state_and_shutdown_reports_it() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     session.rest = PredictRest::mock(format!("http://{}", listener.local_addr().unwrap()));
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    session.sync_orders().unwrap();
+    session.sync_orders(&[]).unwrap();
     assert!(session.cancel("c-1").await.unwrap().is_none());
     assert!(session.account.ready);
     assert!(session.retry.due());
@@ -1490,7 +1521,7 @@ async fn provisional_buy_sell_quarantine_and_venue_confirmation_survive_process_
                 integer("298972972972972973").unwrap()
             );
             assert_eq!(session.account.free_collateral, 3.7494);
-            session.sync_orders().unwrap();
+            session.sync_orders(&[]).unwrap();
         }
         let updates = session
             .account

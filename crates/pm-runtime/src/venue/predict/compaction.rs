@@ -159,7 +159,7 @@ pub(crate) fn retired_event(
     let Some(hash) = event.data["orderHash"].as_str() else {
         return Ok(false);
     };
-    let Some(old) = state.id_by_hash(hash).and_then(|id| state.retired.get(id)) else {
+    let Some(old) = state.id_by_hash(hash).and_then(|id| state.retired.get(&id)) else {
         return Ok(false);
     };
     if let Some(fill) = event.execution()? {

@@ -242,7 +242,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (mut session, _dir, _, _) = capture_fixture();
         session.rest = PredictRest::mock(base);
-        session.sync_orders().unwrap();
+        session.sync_orders(&[]).unwrap();
         let ready_before = session.ready(pm_market_data::time::now_ns());
         session.cancel("c-1").await.unwrap();
         let d = session.assembly.state.records()["c-1"]
@@ -357,7 +357,8 @@ mod tests {
         );
         assert_eq!(session.assembly.state.active_records().count(), 1);
         assert_eq!(session.assembly.state.permission_records().count(), 1);
-        session.sync_orders().unwrap();
+        assert_eq!(session.assembly.state.account_records().count(), 2);
+        session.sync_orders(&[]).unwrap();
         assert_eq!(session.ledgers["123"].orders().len(), 2);
     }
 
@@ -623,7 +624,7 @@ mod tests {
             let expected = integer("1300000000000000000").unwrap()
                 - U256::from((1_027_027_027_027_027i64 + delta) as u64);
             assert_eq!(session.account.positions["123"], expected);
-            session.sync_orders().unwrap();
+            session.sync_orders(&[]).unwrap();
             assert_eq!(
                 session.ledgers["123"].orders()["c-1"].filled,
                 units(expected).unwrap()
@@ -933,7 +934,7 @@ mod tests {
             for maker in [false, true] {
                 let (mut session, _dir) = fixture_mode(maker, true, account_mode);
                 session.assembly.state.append(&order("c-1")).unwrap();
-                session.sync_orders().unwrap();
+                session.sync_orders(&[]).unwrap();
                 let ledger = &session.ledgers["123"];
                 assert_eq!(ledger.orders()["c-1"].filled, 3.);
                 assert_eq!(ledger.due_cancels(3).is_empty(), maker);
@@ -1053,7 +1054,7 @@ mod tests {
             for id in ["c-1", "c-2"] {
                 session.assembly.state.append(&order(id)).unwrap();
             }
-            session.sync_orders().unwrap();
+            session.sync_orders(&[]).unwrap();
             assert!(session.cancel_all().await.is_err());
             assert_eq!(session.assembly.state.journal_syncs, before + 1);
             for record in session.assembly.state.records().values() {
@@ -2297,7 +2298,7 @@ impl Session {
         self.maker_balance_rejected_at = None;
         self.retry.reset();
         self.reauth_attempted = false;
-        self.sync_orders()?;
+        self.sync_orders(&updates)?;
         // 对账可能刚补到旧报价的订单号。重用同一撤单计划，保留锁和重试间隔。
         self.retire_restored_quotes()?;
         if !self.account.projection_invalid {
@@ -2428,6 +2429,7 @@ impl Session {
                     refresh_due = false;
                 }
                 Ok(_) => {
+                    self.retry.defer_stale_read();
                     self.last_refresh = Instant::now() - Duration::from_secs(61);
                 }
                 Err(error)
@@ -2444,7 +2446,10 @@ impl Session {
                 Err(error) => self.defer_read_error(error)?,
             }
         }
-        if !refresh_due && self.recovery_task.is_none() && !self.reauth_attempted {
+        if (!refresh_due || !self.retry.due())
+            && self.recovery_task.is_none()
+            && !self.reauth_attempted
+        {
             self.check_due_cancels();
         }
         if refresh_due
@@ -3067,15 +3072,9 @@ impl Session {
                     .get(market_id)
                     .map(|m| m.token(outcome).to_string())
                     .or_else(|| {
-                        self.assembly
-                            .state
-                            .records()
-                            .values()
-                            .filter_map(|r| r.details.as_ref())
-                            .find(|d| {
-                                d.intent.market_id == *market_id && d.intent.outcome == outcome
-                            })
-                            .map(|d| d.token_id.clone())
+                        self.assembly.state.market_tokens.get(market_id)?
+                            [usize::from(outcome == Outcome::No)]
+                        .clone()
                     });
                 super::account::units(
                     token
@@ -3094,8 +3093,19 @@ impl Session {
         Ok(())
     }
 
-    fn sync_orders(&mut self) -> Result<()> {
-        for record in self.assembly.state.records().values() {
+    fn sync_orders(&mut self, updates: &[OrderUpdate]) -> Result<()> {
+        let state = &self.assembly.state;
+        let mut ids: std::collections::BTreeSet<_> = state
+            .account_records()
+            .map(|r| &r.client_order_id)
+            .collect();
+        // 本轮刚变成零成交终态的订单已经移出活跃集合，仍需通知账本释放余量。
+        ids.extend(updates.iter().map(|u| &u.client_order_id));
+        for id in ids {
+            let record = state
+                .records()
+                .get(id)
+                .context("Predict refreshed order missing")?;
             Self::project_order(
                 &mut self.ledgers,
                 &self.cancel_policy,

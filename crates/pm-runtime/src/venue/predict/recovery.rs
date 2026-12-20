@@ -67,6 +67,10 @@ impl Backoff {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+    pub fn defer_stale_read(&mut self) {
+        // 订单流持续变化时不在每次 poll 立即重新发起整轮对账。
+        self.next = Some(Instant::now() + Duration::from_millis(500));
+    }
     pub fn fail(&mut self, error: &Retryable) {
         let delay = Duration::from_secs((2u64 << self.failures.min(4)).min(30))
             .max(error.retry_after.unwrap_or_default());
@@ -90,7 +94,7 @@ pub(crate) struct ReadRequest {
     after_ms: Option<i64>,
     baseline_collateral: Option<U256>,
     hashes: HashSet<String>,
-    known: HashSet<String>,
+
     transactions: Vec<ChainRecord>,
     inventory: super::inventory::InventoryRequest,
     observed: BTreeMap<String, RemoteOrder>,
@@ -111,33 +115,25 @@ pub(crate) struct ReadSnapshot {
 impl ReadRequest {
     pub fn new(account: &Account, state: &PredictExecutionState) -> Result<Self> {
         let mut hashes = HashSet::new();
-        let mut known = HashSet::new();
+        if account.stream_fill_recovery_required {
+            hashes.extend(state.gap_checks.iter().cloned());
+            hashes.extend(
+                account
+                    .unresolved_orders
+                    .keys()
+                    .filter(|h| state.by_hash.contains(h))
+                    .cloned(),
+            );
+        }
         let mut after_ms = account.matches_after_ms(state);
-        for r in state.records().values() {
+        for r in state.recovery_records(account.updated_at_ns == 0) {
             let Some(hash) = &r.order_hash else { continue };
             let hash = hash.to_ascii_lowercase();
-            known.insert(hash.clone());
-            let needs = r.details.as_ref().is_some_and(|d| {
-                (integer(&d.filled_wei).is_ok_and(|v| v > U256::ZERO)
-                    && d.applied_settlement_ids.is_empty())
-                    || d.settlements
-                        .values()
-                        .any(|e| e.phase == super::settlement::Phase::Provisional)
-                    || d.needs_verification(state.session_id)
-            });
-            // 断流或重启不能逐笔重查全部历史空撤单，否则一轮对账会耗尽整个限频窗口。
-            // 保留 known 中的哈希，迟到的 matches 仍会将该订单加入查询集合。
-            let empty_cancel = r.status == super::execution_state::RecoveryStatus::Canceled
-                && !account.unresolved_orders.contains_key(&hash)
-                && r.details.as_ref().is_some_and(|d| {
-                    d.filled_wei == "0"
-                        && d.net_filled_wei == "0"
-                        && d.settlements.is_empty()
-                        && d.applied_settlement_ids.is_empty()
-                        && !d.pending_cancel
-                });
+
+            let needs = r.needs_match_recovery(state.session_id);
+            // 迟到成交仍可从完整哈希索引找回空撤单。
             if account.updated_at_ns == 0
-                || (account.stream_fill_recovery_required && !empty_cancel)
+                || account.stream_fill_recovery_required
                 || !terminal(r.status)
                 || needs
             {
@@ -152,16 +148,10 @@ impl ReadRequest {
                 hashes.insert(hash);
             }
         }
-        known.extend(
-            state
-                .retired
-                .values()
-                .map(|r| r.order_hash.to_ascii_lowercase()),
-        );
         let observed: BTreeMap<_, _> = account
             .orders
             .iter()
-            .filter(|(hash, _)| !known.contains(*hash))
+            .filter(|(hash, _)| !state.by_hash.contains(hash))
             .map(|(hash, order)| (hash.clone(), order.clone()))
             .collect();
         hashes.extend(observed.keys().cloned());
@@ -170,7 +160,6 @@ impl ReadRequest {
             after_ms,
             baseline_collateral: account.baseline_verified.then_some(account.collateral),
             hashes,
-            known,
             transactions: state
                 .transactions()
                 .values()
@@ -215,7 +204,7 @@ impl ReadRequest {
             {
                 if let Some(hash) = party["hash"].as_str() {
                     let hash = hash.to_ascii_lowercase();
-                    if self.known.contains(&hash) {
+                    if self.inventory.known.contains(&hash) {
                         self.hashes.insert(hash);
                     }
                 }
@@ -231,7 +220,7 @@ impl ReadRequest {
                 } else {
                     match rest.order(&hash).await? {
                         Lookup::Found(order) => {
-                            if self.known.contains(&hash) && order.status == "OPEN" {
+                            if self.inventory.known.contains(&hash) && order.status == "OPEN" {
                                 open.push(order.clone());
                             }
                             Some(order)
@@ -288,7 +277,7 @@ impl ReadRequest {
             .chain(remote.values().filter_map(Option::as_ref))
         {
             let hash = order.hash().to_ascii_lowercase();
-            if !self.known.contains(&hash) {
+            if !self.inventory.known.contains(&hash) {
                 external_gross.insert(hash, integer(&order.amount_filled)?);
             }
         }

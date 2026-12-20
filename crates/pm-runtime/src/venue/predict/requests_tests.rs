@@ -1835,7 +1835,7 @@ async fn legacy_ack_and_market_plan_never_invent_acceptance_or_economic_effects(
     let mut record = session.assembly.state.records()["c-1"].clone();
     record.details.as_mut().unwrap().execution_evidence = Default::default();
     session.assembly.state.append(&record).unwrap();
-    session.sync_orders().unwrap();
+    session.sync_orders(&[]).unwrap();
     let replay = session.replay("123").unwrap();
     assert_eq!(replay[0].1.status, OrderEventStatus::Submitted);
     assert!(
@@ -2414,7 +2414,7 @@ async fn market_ioc_partial_cancel_and_fok_fill_keep_quantity_and_recovery() {
                     .account
                     .recompute_available(&session.assembly.state)
                     .unwrap();
-                session.sync_orders().unwrap();
+                session.sync_orders(&[]).unwrap();
                 assert_eq!(
                     session.ledgers["456"]
                         .snapshot(pm_market_data::time::now_ns())

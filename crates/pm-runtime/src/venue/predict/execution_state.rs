@@ -9,6 +9,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::Path,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
@@ -50,6 +51,19 @@ pub(crate) fn active_directory(root: &Path) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
+// 订单哈希只增不删，异步对账按需查表，应用快照前仍必须核对 revision。
+#[derive(Clone)]
+pub(super) struct KnownOrders(Arc<RwLock<HashMap<String, String>>>);
+
+impl KnownOrders {
+    pub(super) fn contains(&self, hash: &str) -> bool {
+        self.0
+            .read()
+            .expect("Predict hash index")
+            .contains_key(hash)
+    }
+}
+
 pub struct PredictExecutionState {
     pub(crate) session_id: i64,
     // 后台同步结束后才能释放目录锁。
@@ -62,9 +76,13 @@ pub struct PredictExecutionState {
     #[cfg(test)]
     pub(crate) journal_syncs: usize,
     records: BTreeMap<String, PredictRecoveryRecord>,
-    by_hash: HashMap<String, String>,
+    pub(super) by_hash: KnownOrders,
+    pub(super) market_tokens: BTreeMap<String, [Option<String>; 2]>,
     active: BTreeSet<String>,
-    with_settlements: BTreeSet<String>,
+    with_fills: BTreeSet<String>,
+    pub(super) gap_checks: BTreeSet<String>,
+    pub(super) retired_fills: Vec<String>,
+    pub(super) retired_tokens: BTreeMap<String, u64>,
     write_failed: bool,
     transactions: BTreeMap<String, ChainRecord>,
     audit_records: Option<Vec<PredictRecoveryRecord>>,
@@ -96,21 +114,54 @@ pub struct PredictRecoveryRecord {
 }
 
 impl PredictRecoveryRecord {
-    fn has_settlements(&self) -> bool {
-        self.details
-            .as_ref()
-            .is_some_and(|d| !d.settlements.is_empty())
+    pub(super) fn needs_match_recovery(&self, session: i64) -> bool {
+        self.details.as_ref().is_some_and(|d| {
+            d.applied_settlement_ids.is_empty()
+                && super::account::integer(&d.filled_wei).is_ok_and(|filled| !filled.is_zero())
+        }) || self.pending_evidence(session)
+    }
+
+    fn has_fills(&self) -> bool {
+        self.details.as_ref().is_some_and(|d| {
+            !d.settlements.is_empty()
+                || !d.applied_settlement_ids.is_empty()
+                || d.filled_wei != "0"
+                || !matches!(d.net_filled_wei.as_str(), "" | "0")
+        })
+    }
+
+    // 断流后还要核对拒单、过期单和缺字段的旧记录，已干净撤掉的零成交订单除外。
+    fn check_after_gap(&self) -> bool {
+        self.order_hash.is_some()
+            && super::account::terminal(self.status)
+            && !self.has_fills()
+            && !(self.status == RecoveryStatus::Canceled
+                && self
+                    .details
+                    .as_ref()
+                    .is_some_and(|d| !d.pending_cancel && d.net_filled_wei == "0"))
+    }
+
+    fn index_token(&self, tokens: &mut BTreeMap<String, [Option<String>; 2]>) {
+        if let Some(d) = &self.details {
+            let pair = tokens.entry(d.intent.market_id.clone()).or_default();
+            pair[usize::from(d.intent.outcome == pm_contracts::Outcome::No)]
+                .get_or_insert_with(|| d.token_id.clone());
+        }
     }
 
     // 终态后的临时成交仍占用资金，断线后还会变成待核对成交。
     fn needs_tracking(&self, session: i64) -> bool {
-        !super::account::terminal(self.status)
-            || self.details.as_ref().is_some_and(|d| {
-                d.needs_verification(session)
-                    || d.settlements
-                        .values()
-                        .any(|e| e.phase == super::settlement::Phase::Provisional)
-            })
+        !super::account::terminal(self.status) || self.pending_evidence(session)
+    }
+
+    fn pending_evidence(&self, session: i64) -> bool {
+        self.details.as_ref().is_some_and(|d| {
+            d.needs_verification(session)
+                || d.settlements
+                    .values()
+                    .any(|e| e.phase == super::settlement::Phase::Provisional)
+        })
     }
 }
 
@@ -250,7 +301,7 @@ impl PredictExecutionState {
         }
         let pending = target.with_extension("pending");
         let mut file = File::create(&pending)?;
-        serde_json::to_writer(&mut file, &baseline)?;
+        file.write_all(&serde_json::to_vec(&baseline)?)?;
         file.sync_all()?;
         drop(file);
         fs::rename(pending, &target)?;
@@ -312,8 +363,14 @@ impl PredictExecutionState {
                 BTreeMap::new()
             };
         let mut by_hash = HashMap::new();
+        let mut retired_tokens = BTreeMap::new();
+        let mut retired_fills = Vec::new();
         for (id, r) in &retired {
             r.validate()?;
+            retired_tokens.insert(r.token_id.clone(), r.market_id.parse()?);
+            if !r.settlements.is_empty() {
+                retired_fills.push(id.clone());
+            }
             ensure!(
                 id == &r.client_order_id
                     && by_hash
@@ -394,7 +451,9 @@ impl PredictExecutionState {
         }
         let session_id = pm_market_data::time::now_ns();
         let mut active = BTreeSet::new();
-        let mut with_settlements = BTreeSet::new();
+        let mut with_fills = BTreeSet::new();
+        let mut gap_checks = BTreeSet::new();
+        let mut market_tokens = BTreeMap::new();
         for (id, record) in &records {
             if let Some(hash) = &record.order_hash {
                 ensure!(
@@ -403,12 +462,16 @@ impl PredictExecutionState {
                         .is_none(),
                     "Predict recovery hash already reserved"
                 );
+                record.index_token(&mut market_tokens);
+                if record.check_after_gap() {
+                    gap_checks.insert(hash.to_ascii_lowercase());
+                }
             }
             if record.needs_tracking(session_id) {
                 active.insert(id.clone());
             }
-            if record.has_settlements() {
-                with_settlements.insert(id.clone());
+            if record.has_fills() {
+                with_fills.insert(id.clone());
             }
         }
         Ok(Self {
@@ -422,9 +485,13 @@ impl PredictExecutionState {
             #[cfg(test)]
             journal_syncs: 0,
             records,
-            by_hash,
+            by_hash: KnownOrders(Arc::new(RwLock::new(by_hash))),
+            market_tokens,
             active,
-            with_settlements,
+            with_fills,
+            gap_checks,
+            retired_tokens,
+            retired_fills,
             write_failed: false,
             transactions,
             audit_records: None,
@@ -441,18 +508,43 @@ impl PredictExecutionState {
     }
 
     pub(super) fn permission_records(&self) -> impl Iterator<Item = &PredictRecoveryRecord> {
-        // 已结算的终态订单仍消耗授权，部分成交的活单只计一次。
+        self.account_records().filter(|r| {
+            r.details
+                .as_ref()
+                .is_some_and(|d| !d.settlements.is_empty())
+                || self.active.contains(&r.client_order_id)
+        })
+    }
+
+    pub(super) fn account_records(&self) -> impl Iterator<Item = &PredictRecoveryRecord> {
+        // 终态订单保留成交、回滚与授权记录，零成交撤单仍可通过哈希找回。
         self.active
-            .union(&self.with_settlements)
+            .union(&self.with_fills)
             .map(|id| &self.records[id])
     }
 
-    pub(super) fn id_by_hash(&self, hash: &str) -> Option<&String> {
-        self.by_hash.get(&hash.to_ascii_lowercase())
+    pub(super) fn recovery_records(
+        &self,
+        full: bool,
+    ) -> Box<dyn Iterator<Item = &PredictRecoveryRecord> + '_> {
+        if full {
+            Box::new(self.records.values())
+        } else {
+            Box::new(self.account_records())
+        }
+    }
+
+    pub(super) fn id_by_hash(&self, hash: &str) -> Option<String> {
+        self.by_hash
+            .0
+            .read()
+            .expect("Predict hash index")
+            .get(&hash.to_ascii_lowercase())
+            .cloned()
     }
 
     pub(super) fn record_by_hash(&self, hash: &str) -> Option<&PredictRecoveryRecord> {
-        self.records.get(self.id_by_hash(hash)?)
+        self.records.get(&self.id_by_hash(hash)?)
     }
 
     pub(super) fn market_needs_verification(&self, market_id: &str) -> bool {
@@ -662,7 +754,7 @@ impl PredictExecutionState {
         } else if let Some(hash) = &record.order_hash {
             let hash = hash.to_ascii_lowercase();
             ensure!(
-                !self.by_hash.contains_key(&hash),
+                !self.by_hash.contains(&hash),
                 "Predict hash already reserved"
             );
             new_hash = Some(hash);
@@ -699,17 +791,29 @@ impl PredictExecutionState {
             telemetry::diagnostic("predict_state", &record.client_order_id, "synced");
         }
         if let Some(hash) = new_hash {
-            self.by_hash.insert(hash, id.clone());
+            self.by_hash
+                .0
+                .write()
+                .expect("Predict hash index")
+                .insert(hash, id.clone());
+            record.index_token(&mut self.market_tokens);
         }
         if record.needs_tracking(self.session_id) {
             self.active.insert(id.clone());
         } else {
             self.active.remove(id);
         }
-        if record.has_settlements() {
-            self.with_settlements.insert(id.clone());
+        if record.has_fills() {
+            self.with_fills.insert(id.clone());
         } else {
-            self.with_settlements.remove(id);
+            self.with_fills.remove(id);
+        }
+        if let Some(hash) = &record.order_hash {
+            if record.check_after_gap() {
+                self.gap_checks.insert(hash.to_ascii_lowercase());
+            } else if !self.gap_checks.is_empty() {
+                self.gap_checks.remove(&hash.to_ascii_lowercase());
+            }
         }
         self.records.insert(id.clone(), record.clone());
         if let Some(records) = &mut self.audit_records {
