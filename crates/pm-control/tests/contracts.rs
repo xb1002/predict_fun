@@ -39,7 +39,7 @@ fn maker_v2_updates_the_ladder_without_loading_v1_parameters() {
     let initial = settings(pm_strategies::SYMMETRIC_MAKER_V2);
     assert_eq!(
         initial.strategy,
-        json!({"start_edge":0.03, "levels":5, "order_quantity":5.0, "net_cap":50.0})
+        json!({"start_edge":0.03, "levels":5, "order_quantity":5.0, "net_cap":50.0, "max_inflight_per_side":10})
     );
     let change = |patch| {
         let update = serde_json::from_value(json!({
@@ -52,6 +52,11 @@ fn maker_v2_updates_the_ladder_without_loading_v1_parameters() {
     assert_eq!(next.strategy["levels"], 3);
     assert_eq!(next.strategy["start_edge"], 0.);
     assert!(change(json!({"levels":6})).is_err());
+    assert!(change(json!({"max_inflight_per_side":0})).is_err());
+    assert_eq!(
+        change(json!({"max_inflight_per_side":8})).unwrap().strategy["max_inflight_per_side"],
+        8
+    );
     assert!(change(json!({"net_cap":4.})).is_err());
     assert!(change(json!({"overlap_improve":true})).is_err());
 }

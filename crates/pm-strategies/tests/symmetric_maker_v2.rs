@@ -307,3 +307,24 @@ fn validates_configuration_and_keeps_full_depth_until_expiry() {
     assert!(strategy.decide(&ctx).unwrap().is_empty());
     assert_eq!(strategy.cancel_orders(), ["a"]);
 }
+
+#[test]
+fn pending_cancels_count_towards_ten_orders_even_with_opposite_inventory() {
+    let mut strategy = maker(5);
+    for i in 0..3 {
+        let bid = 0.4 + 0.05 * f64::from(i);
+        let mut ctx = book(bid + 0.03, bid, bid + 0.01);
+        ctx.execution.no_position_qty = 50.;
+        let intents = strategy.decide(&ctx).unwrap();
+        assert_eq!(
+            prices(&intents, Outcome::Yes).len(),
+            if i < 2 { 5 } else { 0 }
+        );
+        for order in intents {
+            let id = order.limit_price.unwrap().to_string();
+            strategy.register_order(&id, &order).unwrap();
+            strategy.observe_order_id("market", &id, false);
+        }
+    }
+    assert_eq!(strategy.cancel_orders().len(), 10);
+}

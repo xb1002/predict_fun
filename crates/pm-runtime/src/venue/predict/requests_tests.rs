@@ -2711,3 +2711,41 @@ async fn one_cancel_token_handles_five_quotes_with_per_id_outcomes() {
         20.
     );
 }
+
+#[tokio::test]
+async fn removed_keeps_only_a_slot_until_wallet_terminal_or_one_second() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    *server.state.removal.lock().unwrap() = "removed".into();
+    let (mut maker, market) = five_quotes(&mut s).await;
+    s.sync_quotes(&mut maker, true).unwrap();
+    until(&mut s, |s| s.requests.is_empty()).await;
+    assert_eq!(
+        s.snapshot(&market, pm_market_data::time::now_ns())
+            .unwrap()
+            .pending_yes_qty,
+        0.
+    );
+    assert_eq!(s.inflight_counts("456"), [5, 0]);
+    assert_eq!(s.inflight_counts("789"), [0, 0]);
+    let mut event = maker_control(&server, "orderCancelled");
+    event["details"]["quantity"] = "5.000".into();
+    for _ in 0..2 {
+        assert!(deliver(&mut s, event.clone()).is_empty());
+    }
+    assert_eq!(s.inflight_counts("456"), [4, 0]);
+    assert!(s.take_released_slots().contains("456"));
+    let (_, market) = five_quotes(&mut s).await;
+    assert_eq!(s.inflight_counts("456"), [9, 0]);
+    for (_, _, until) in s.removed_quotes.values_mut() {
+        *until -= Duration::from_secs(1);
+    }
+    assert!(s.take_released_slots().contains("456"));
+    assert_eq!(s.inflight_counts("456"), [5, 0]);
+    assert_eq!(
+        s.snapshot(&market, pm_market_data::time::now_ns())
+            .unwrap()
+            .pending_yes_qty,
+        25.
+    );
+}

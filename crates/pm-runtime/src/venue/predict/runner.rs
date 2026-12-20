@@ -440,6 +440,13 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 }
                 let account_time = session.account.updated_at_ns;
                 let updates=session.poll().await?;
+                for id in session.take_released_slots() {
+                    if let Some(child) = markets.get_mut(&id)
+                        && matches!(child.strategy, pm_strategies::SelectedStrategy::MakerV2(_))
+                    {
+                        child.maker.order_changed=true;
+                    }
+                }
                 // 账户快照已包含这批成交，先同步所有订单再复核，避免重复计算部分成交。
                 if !updates.is_empty() || session.account.updated_at_ns != account_time {
                     for update in &updates {
@@ -615,6 +622,18 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 }
                 let context=DecisionContext{market:snapshot,pricing:fair,execution:account};
                 let (mut intents,mut reason)=observation::decide_for_mode(&mut child.strategy,&context,execution.is_some(),settings.order_submission_enabled)?;
+                if !intents.is_empty()
+                    && let (Some(session), pm_strategies::SelectedStrategy::MakerV2(maker)) = (&execution, &child.strategy)
+                {
+                    let mut counts=session.inflight_counts(id);
+                    intents.retain(|intent| {
+                        let count=&mut counts[usize::from(intent.outcome==pm_contracts::Outcome::No)];
+                        if *count>=maker.max_inflight_per_side(){return false;}
+                        *count+=1;
+                        true
+                    });
+                    if intents.is_empty() {reason=Some("maker_inflight_limit");}
+                }
                 // 限频或待核实余额时继续管理旧报价，恢复后按最新行情决策。
                 if !intents.is_empty()
                     && let Some(block) = execution.as_ref().and_then(|s| s.submit_block_reason(child.strategy.is_maker(), id))

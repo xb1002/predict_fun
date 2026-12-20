@@ -39,6 +39,8 @@ pub struct Session {
     lock_deadlines: BTreeMap<String, (i64, Instant)>,
     cancel_backoff: BTreeMap<String, requests::CancelGate>,
     failed_cancels: std::collections::BTreeSet<String>,
+    removed_quotes: BTreeMap<String, (String, Outcome, Instant)>,
+    released_slots: std::collections::BTreeSet<String>,
     closing: bool,
     pub assembly: PredictExecutionAssembly,
     pub rest: PredictRest,
@@ -117,6 +119,8 @@ mod tests {
                 lock_deadlines: Default::default(),
                 cancel_backoff: Default::default(),
                 failed_cancels: Default::default(),
+                removed_quotes: Default::default(),
+                released_slots: Default::default(),
                 closing: false,
                 assembly,
                 rest: PredictRest::mock("http://127.0.0.1:1".into()),
@@ -2089,6 +2093,8 @@ impl Session {
             lock_deadlines: Default::default(),
             cancel_backoff: Default::default(),
             failed_cancels: Default::default(),
+            removed_quotes: Default::default(),
+            released_slots: Default::default(),
             closing: false,
         };
         session.configure_journal()?;
@@ -2110,6 +2116,55 @@ impl Session {
             session.defer_read_error(error)?;
         }
         Ok(Some(session))
+    }
+
+    // removed 释放金额及净仓。笔数保护独立于账本，绝不延迟补单到 WS 到达。
+    fn release_slot(&mut self, id: &str) {
+        if let Some((market, ..)) = self.removed_quotes.remove(id) {
+            self.released_slots.insert(market);
+        }
+    }
+
+    pub(super) fn take_released_slots(&mut self) -> std::collections::BTreeSet<String> {
+        let now = Instant::now();
+        self.removed_quotes.retain(|_, (market, _, until)| {
+            if *until > now {
+                return true;
+            }
+            self.released_slots.insert(market.clone());
+            false
+        });
+        std::mem::take(&mut self.released_slots)
+    }
+
+    pub(super) fn inflight_counts(&self, market: &str) -> [usize; 2] {
+        let mut counts = [0; 2];
+        let mut add = |side: Outcome| counts[usize::from(side == Outcome::No)] += 1;
+        for r in self
+            .assembly
+            .state
+            .active_records()
+            .filter(|r| !terminal(r.status))
+        {
+            if let Some(d) = &r.details
+                && d.intent.market_id == market
+                && d.intent.side == OrderSide::Buy
+            {
+                add(d.intent.outcome);
+            }
+        }
+        for (m, side, outcome, _) in self.preparing_quotes.values() {
+            if m == market && *side == OrderSide::Buy {
+                add(*outcome);
+            }
+        }
+        let now = Instant::now();
+        for (m, outcome, until) in self.removed_quotes.values() {
+            if m == market && *until > now {
+                add(*outcome);
+            }
+        }
+        counts
     }
 
     pub fn dry_run(&self) -> bool {
@@ -2649,6 +2704,14 @@ impl Session {
                     .is_none_or(|id| Some(id) == event.order_id.as_ref()),
                 "Predict control order identity mismatch"
             );
+            if matches!(
+                status,
+                pm_contracts::OrderEventStatus::Canceled
+                    | pm_contracts::OrderEventStatus::Expired
+                    | pm_contracts::OrderEventStatus::Rejected
+            ) {
+                self.release_slot(&record.client_order_id);
+            }
             // WS 撤单的累计量可能先于逐笔成交到达。只唤醒后台对账，不重复释放或直接记仓。
             if d.intent.post_only
                 && event.kind == WalletEventKind::OrderCancelled
@@ -2856,6 +2919,12 @@ impl Session {
         self.account = candidate;
         if let Some(ledger) = self.ledgers.get_mut(&update.market_id) {
             ledger.apply(&update)?;
+        }
+        if let Some(d) = &next.details
+            && d.intent.post_only
+            && d.filled_wei == d.taker_amount
+        {
+            self.release_slot(&next.client_order_id);
         }
         // candidate 已用同一条 next 算过预留资金。
         self.sync_order(&next.client_order_id)?;

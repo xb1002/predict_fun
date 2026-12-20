@@ -23,6 +23,7 @@ pub struct SymmetricMakerV2Config {
     pub levels: usize,
     pub order_quantity: f64,
     pub net_cap: f64,
+    pub max_inflight_per_side: usize,
 }
 
 impl Default for SymmetricMakerV2Config {
@@ -32,6 +33,7 @@ impl Default for SymmetricMakerV2Config {
             levels: 5,
             order_quantity: 5.,
             net_cap: 50.,
+            max_inflight_per_side: 10,
         }
     }
 }
@@ -47,6 +49,11 @@ impl Validate for SymmetricMakerV2Config {
             matches!(self.levels, 1 | 3 | 5),
             "levels",
             "只支持前 1、3、5 档",
+        )?;
+        check(
+            self.max_inflight_per_side > 0,
+            "max_inflight_per_side",
+            "必须大于零",
         )?;
         check(
             self.order_quantity.is_finite() && self.order_quantity > 0.,
@@ -124,6 +131,10 @@ impl SymmetricMakerV2Strategy {
             rejected: Default::default(),
             last_no_trade_reason: None,
         })
+    }
+
+    pub fn max_inflight_per_side(&self) -> usize {
+        self.config.max_inflight_per_side
     }
 
     pub fn register_order(&mut self, id: &str, intent: &TradeIntent) -> Result<()> {
@@ -314,8 +325,12 @@ impl Strategy for SymmetricMakerV2Strategy {
                     order.retiring = true;
                 }
             }
+            let mut count = orders[s].len();
             for (price, present) in goals.into_iter().zip(matched) {
-                if price == 0. || used[s] + qty > cfg.net_cap + EPS {
+                if price == 0.
+                    || count >= cfg.max_inflight_per_side
+                    || used[s] + qty > cfg.net_cap + EPS
+                {
                     break;
                 }
                 if present || price * qty > collateral + 1e-9 {
@@ -334,6 +349,7 @@ impl Strategy for SymmetricMakerV2Strategy {
                 {
                     continue;
                 }
+                count += 1;
                 used[s] += qty;
                 collateral -= price * qty;
                 intents.push(buy_quote(

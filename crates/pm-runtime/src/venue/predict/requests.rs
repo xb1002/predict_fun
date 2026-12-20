@@ -1170,6 +1170,21 @@ impl Session {
                         }
                         self.revision = self.revision.wrapping_add(1);
                         if let Some(canceled) = canceled {
+                            // 早到的 WS 撤单终态已在 InFlight 中，不能重新占用笔数。
+                            if !matches!(
+                                self.cancel_backoff.get(&id),
+                                Some(CancelGate::InFlight(Some(_)))
+                            ) && let Some(d) = &self.assembly.state.records()[&id].details
+                            {
+                                self.removed_quotes.insert(
+                                    id.clone(),
+                                    (
+                                        d.intent.market_id.clone(),
+                                        d.intent.outcome,
+                                        Instant::now() + Duration::from_secs(1),
+                                    ),
+                                );
+                            }
                             self.sync_order(&id)?;
                             updates.push(canceled);
                             continue;
