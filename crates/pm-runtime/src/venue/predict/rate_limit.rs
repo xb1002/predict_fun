@@ -65,30 +65,45 @@ struct Window {
     reset: Option<Instant>,
     policy: Option<(u64, Duration)>,
     estimated: bool,
+    // t 只有整数秒，较晚到期的回报可能已属于下一个窗口。
+    overlap: Option<(Instant, u64)>,
 }
 
 impl Window {
     // 已知策略的窗口重置后，第一批响应到达前也要累计扣减并发请求。
     fn roll(&mut self, now: Instant) {
-        if let Some((quota, width)) = self.policy
-            && self.reset.is_some_and(|t| t <= now)
-        {
+        if self.reset.is_none_or(|t| t > now) {
+            return;
+        }
+        if let Some((until, left)) = self.overlap.take().filter(|&(until, _)| until > now) {
+            self.reset = Some(until);
+            self.remaining = left;
+            self.estimated = false;
+        } else if let Some((quota, width)) = self.policy {
             self.remaining = quota;
             self.reset = now.checked_add(width);
             self.estimated = true;
         }
     }
 
+    fn spend(&mut self, cost: u64) {
+        self.remaining = self.remaining.saturating_sub(cost);
+        if let Some((_, left)) = &mut self.overlap {
+            *left = left.saturating_sub(cost);
+        }
+    }
+
     fn wait(&self, now: Instant, reserve: u64) -> Option<Duration> {
-        self.reset
-            .filter(|&until| until > now && self.remaining <= reserve)
-            .map(|until| until - now)
+        let primary = self.reset.filter(|_| self.remaining <= reserve);
+        let overlap = self.overlap.filter(|&(_, n)| n <= reserve).map(|(t, _)| t);
+        primary.max(overlap).filter(|&t| t > now).map(|t| t - now)
     }
 
     fn update(&mut self, now: Instant, remaining: u64, seconds: u64, rejected: bool) {
         let until = now
             .checked_add(Duration::from_secs(seconds.max(1)))
             .unwrap_or(now + Duration::from_secs(1));
+        self.roll(now);
         // 同窗口的响应可能乱序，旧响应不能把已消耗的额度加回来。
         if let Some(reset) = self.reset.filter(|&reset| reset > now) {
             if self.estimated {
@@ -101,6 +116,11 @@ impl Window {
                 } else {
                     until
                 });
+            } else if until > reset {
+                // 旧计时器到期前，两份余量都要扣减本地新请求。
+                let (end, left) = self.overlap.get_or_insert((until, remaining));
+                *end = (*end).max(until);
+                *left = (*left).min(remaining);
             }
             self.remaining = self.remaining.min(remaining);
         } else {
@@ -173,9 +193,9 @@ impl Windows {
         } else {
             &mut self.trading
         };
-        minute.remaining = minute.remaining.saturating_sub(cost);
+        minute.spend(cost);
         if route.write() {
-            self.writes.remaining = self.writes.remaining.saturating_sub(cost);
+            self.writes.spend(cost);
         }
         Ok(())
     }
@@ -378,6 +398,55 @@ mod tests {
         }
         assert!(w.take(Submit, reset).is_err());
         w.take(Cancel, reset).unwrap();
+    }
+
+    #[test]
+    fn older_reset_cannot_erase_newer_limits_or_local_batch_costs() {
+        let mut w = Windows::default();
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let mut h = headers(r#""rps";r=39;t=1, "rpm";r=439;t=50"#);
+        h.insert(
+            "ratelimit-policy",
+            r#""rps";q=40;w=1, "rpm";q=500;w=60"#.parse().unwrap(),
+        );
+        w.observe(Submit, &h, false, at(800)).unwrap();
+        for n in [15, 15, 4] {
+            w.take_units(Submit, at(1600), n).unwrap();
+        }
+        w.observe(
+            Submit,
+            &headers(r#""rps";r=6;t=1, "rpm";r=405;t=49"#),
+            false,
+            at(1720),
+        )
+        .unwrap();
+        w.take(Cancel, at(1750)).unwrap();
+        w.observe(Submit, &headers(r#""rps";r=35;t=1"#), false, at(1760))
+            .unwrap();
+        assert!(w.wait(Submit, at(1820)).is_some());
+        assert!(w.take_units(Submit, at(1820), 5).is_err());
+        assert!(w.take(TradingRead, at(1820)).is_err());
+        for _ in 0..5 {
+            w.take(Cancel, at(1820)).unwrap();
+        }
+        assert!(w.take(Cancel, at(1820)).is_err());
+        w.take_units(Submit, at(2800), 5).unwrap();
+    }
+
+    #[test]
+    fn minute_reserve_survives_an_earlier_reset_without_policy() {
+        let mut w = Windows::default();
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        w.observe(Submit, &headers(r#""rpm";r=30;t=1"#), false, at(0))
+            .unwrap();
+        w.observe(Submit, &headers(r#""rpm";r=22;t=60"#), false, at(800))
+            .unwrap();
+        w.take_units(Submit, at(900), 2).unwrap();
+        assert!(w.take(Submit, at(1050)).is_err());
+        w.take(Cancel, at(1050)).unwrap();
+        w.take(Submit, at(60800)).unwrap();
     }
 
     #[test]
