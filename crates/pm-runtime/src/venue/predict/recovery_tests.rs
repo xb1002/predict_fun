@@ -1763,3 +1763,76 @@ async fn missing_post_keeps_collateral_before_any_settlement() {
     );
     assert_eq!(s.account.free_collateral, initial);
 }
+
+#[tokio::test]
+async fn partial_cancel_keeps_second_match_until_order_detail_catches_up() {
+    let (mut s, _dir, submitted, _) = tests::capture_fixture();
+    let mut r = s.assembly.state.records()["c-1"].clone();
+    r.details.as_mut().unwrap().intent.post_only = true;
+    s.assembly.state.append(&r).unwrap();
+    let h = cancel_harness(&mut s, &submitted, "CANCELLED").await;
+    let when = (chrono::Utc::now() - chrono::Duration::seconds(2)).to_rfc3339();
+    let newfill = |id: &str| {
+        json!({
+            "settlementId":id,
+            "transactionHash":format!("0x{}","ee".repeat(32)),
+            "executedAt":when,
+            "priceExecuted":"962000000000000000",
+            "taker":{"hash":format!("0x{}","ab".repeat(32))},
+            "makers":[{"hash":submitted["orderHash"], "price":"962000000000000000",
+                       "quoteType":"Bid","amount":"500000000000000000","fee":{"amount":"0","type":"COLLATERAL"}}]
+        })
+    };
+    let hash = submitted["orderHash"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    {
+        let mut m = h.remote.lock().unwrap();
+        m.matches = Some(vec![newfill("match1")]);
+        m.closed.get_mut(&hash).unwrap()["amountFilled"] = "500000000000000000".into();
+        m.rest_position = integer("500000000000000000").unwrap();
+        m.chain_position = m.rest_position;
+        m.collateral = integer("4519000000000000000").unwrap();
+    }
+    s.refresh().await.unwrap();
+    let half = integer("500000000000000000").unwrap();
+    assert_eq!(s.account.positions["123"], half);
+    // 第二笔单独出现时恰好等于旧累计量。缺少第一笔流水时仍须等待。
+    for rows in [
+        vec![newfill("match2")],
+        vec![newfill("match1"), newfill("match2")],
+        vec![newfill("match1")],
+    ] {
+        h.remote.lock().unwrap().matches = Some(rows);
+        s.refresh().await.unwrap();
+        assert!(s.assembly.state.market_needs_verification("123"));
+        assert_eq!(s.account.positions["123"], half);
+        assert_eq!(s.account.unresolved_orders.len(), 1);
+    }
+    {
+        let mut m = h.remote.lock().unwrap();
+        m.matches = Some(vec![
+            newfill("match2"),
+            newfill("match1"),
+            newfill("match2"),
+        ]);
+        m.closed.get_mut(&hash).unwrap()["amountFilled"] = "1000000000000000000".into();
+        m.rest_position = half + half;
+        m.chain_position = m.rest_position;
+        m.collateral = integer("4038000000000000000").unwrap();
+    }
+    for _ in 0..2 {
+        s.refresh().await.unwrap();
+        let d = s.assembly.state.records()["c-1"].details.as_ref().unwrap();
+        assert_eq!(d.applied_settlement_ids.len(), 2);
+        assert_eq!(s.account.positions["123"], half + half);
+        assert_eq!(
+            s.account.collateral,
+            integer("4038000000000000000").unwrap()
+        );
+        assert!(!s.assembly.state.market_needs_verification("123"));
+        assert!(s.account.unresolved_orders.is_empty());
+        assert!(s.account.ready);
+    }
+}

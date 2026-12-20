@@ -30,7 +30,6 @@ pub struct Account {
     pub external_orders: usize,
     pub settlement_count: usize,
     confirmed_settlements: HashSet<String>,
-    seen_matches: HashSet<alloy_primitives::B256>,
     pub(crate) stream_connected: bool,
     pub(crate) stream_required: bool,
     pub(crate) stream_recovery_required: bool,
@@ -639,14 +638,13 @@ impl Account {
             "Predict retired order reopened; reconciliation required"
         );
         let settlements = parse_settlements(&matches)?;
-        let mut changed_orders = HashSet::new();
-        changed_orders.extend(failed.iter().map(|(hash, _)| hash.clone()));
-        let mut match_ids = Vec::new();
+        // 一次撮合可命中多档。逐个订单去重，只有已入账的成交才算处理完毕。
+        let mut changed_orders = HashMap::<String, BTreeSet<&str>>::new();
+        for (hash, _) in &failed {
+            changed_orders.entry(hash.to_ascii_lowercase()).or_default();
+        }
         for row in &matches {
-            let id = alloy_primitives::keccak256(serde_json::to_vec(row)?);
-            if self.seen_matches.contains(&id) {
-                continue;
-            }
+            let id = row["settlementId"].as_str().unwrap_or_default();
             let makers = row["makers"]
                 .as_array()
                 .ok_or_else(|| anyhow::anyhow!("Predict match makers missing"))?;
@@ -658,9 +656,23 @@ impl Account {
                     hash.parse::<alloy_primitives::B256>().is_ok(),
                     "Predict matched order hash invalid"
                 );
-                changed_orders.insert(hash.to_ascii_lowercase());
+                if let Some(record) = state.record_by_hash(hash)
+                    && !record
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.settlements.get(id))
+                        .is_some_and(|e| {
+                            e.phase == super::settlement::Phase::Confirmed
+                                && e.evidence.verified == Some(e.phase)
+                                && e.evidence.quarantine.is_none()
+                        })
+                {
+                    changed_orders
+                        .entry(hash.to_ascii_lowercase())
+                        .or_default()
+                        .insert(id);
+                }
             }
-            match_ids.push(id);
         }
         let mut orders = BTreeMap::new();
         let mut external = 0;
@@ -692,7 +704,7 @@ impl Account {
             .collect();
         ids.extend(
             changed_orders
-                .iter()
+                .keys()
                 .chain(remote_orders.keys())
                 .chain(orders.keys())
                 .filter_map(|h| state.id_by_hash(h)),
@@ -707,23 +719,20 @@ impl Account {
                 continue;
             };
             // 成交列表可能先于订单详情更新，已撤单也要保留这次复核。
-            let late_match = record.status == RecoveryStatus::Canceled
-                && changed_orders.contains(&hash.to_ascii_lowercase())
-                && record
-                    .details
-                    .as_ref()
-                    .is_some_and(|d| d.filled_wei == "0" && d.settlements.is_empty());
+            let changed = changed_orders.get(&hash.to_ascii_lowercase());
+            let late_ids =
+                changed.filter(|ids| record.status == RecoveryStatus::Canceled && !ids.is_empty());
             let needs_match_recovery = self.stream_fill_recovery_required
-                || late_match
+                || late_ids.is_some()
                 || record.needs_match_recovery(state.session_id);
             if self.updated_at_ns > 0
                 && terminal(record.status)
-                && !changed_orders.contains(&hash.to_ascii_lowercase())
+                && changed.is_none()
                 && !needs_match_recovery
             {
                 continue;
             }
-            if record.details.is_none() {
+            let Some(details) = record.details.as_ref() else {
                 ensure!(
                     matches!(
                         record.status,
@@ -735,7 +744,7 @@ impl Account {
                     "Predict legacy active record lacks order details"
                 );
                 continue;
-            }
+            };
             let remote = if let Some(order) = orders.get(&hash.to_ascii_lowercase()) {
                 Some(order.clone())
             } else {
@@ -744,26 +753,67 @@ impl Account {
                     .cloned()
                     .flatten()
             };
+            let staged = details.fee_rate_bps.is_some() || !details.settlements.is_empty();
+            if staged {
+                ensure!(
+                    !details.settlements.is_empty() || details.applied_settlement_ids.is_empty(),
+                    "Predict legacy cumulative fills have no settlement stages; explicit coverage reconciliation required"
+                );
+                // 先校验远端身份，再允许 journal 与账户发生变化。
+                if let Some(order) = &remote {
+                    apply_remote(&record, order, wallet, now)?;
+                }
+            }
+            let mut late_fills = None;
+            if staged && let Some(ids) = late_ids {
+                if let Some(order) = &remote {
+                    late_fills = recover_match_fills(
+                        &matches,
+                        hash,
+                        details.intent.side,
+                        Some(integer(&order.amount_filled)?),
+                    )?
+                    .filter(|fills| {
+                        details
+                            .applied_settlement_ids
+                            .iter()
+                            .all(|id| fills.iter().any(|f| &f.settlement_id == id))
+                    });
+                }
+                if late_fills.is_none() {
+                    // 记录未核平的成交 ID，下一轮流水短暂缺行也不能清除待核实状态。
+                    let mut current = record.clone();
+                    for &id in ids {
+                        let pending = if details.settlements.contains_key(id) {
+                            ""
+                        } else {
+                            id
+                        };
+                        let (next, update) = super::settlement::quarantine(
+                            &current,
+                            pending,
+                            "canceled order awaiting complete venue matches",
+                            state.session_id,
+                            now,
+                        )?;
+                        if next != current {
+                            self.projection_invalid = true;
+                            state.append(&next)?;
+                            updates.push(update);
+                            current = next;
+                        }
+                    }
+                    unresolved_remote_fill = true;
+                    self.unresolved_orders
+                        .entry(hash.to_ascii_lowercase())
+                        .or_insert(details.created_at_ns);
+                    continue;
+                }
+            }
             if let Some(order) = remote {
                 let remote_gross = integer(&order.amount_filled)?;
-                let previous_gross = record
-                    .details
-                    .as_ref()
-                    .map(|details| integer(&details.filled_wei))
-                    .transpose()?
-                    .unwrap_or(U256::ZERO);
-                if record
-                    .details
-                    .as_ref()
-                    .is_some_and(|d| d.fee_rate_bps.is_some() || !d.settlements.is_empty())
-                {
-                    // 先校验远端身份，再允许 journal 与账户发生变化。
-                    apply_remote(&record, &order, wallet, now)?;
-                    let d = record.details.as_ref().expect("record details");
-                    ensure!(
-                        !d.settlements.is_empty() || d.applied_settlement_ids.is_empty(),
-                        "Predict legacy cumulative fills have no settlement stages; explicit coverage reconciliation required"
-                    );
+                let previous_gross = integer(&details.filled_wei)?;
+                if staged {
                     let mut current = record.clone();
                     for (_, id) in failed.iter().filter(|(h, _)| h.eq_ignore_ascii_case(hash)) {
                         let details = current.details.as_ref().expect("record details");
@@ -794,9 +844,13 @@ impl Account {
                     }
                     let mut coverage_complete = false;
                     if needs_match_recovery || remote_gross > previous_gross {
-                        if let Some(fills) =
-                            recover_match_fills(&matches, hash, order_side(&record)?, None)?
-                        {
+                        let fills = match late_fills {
+                            Some(fills) => Some(fills),
+                            None => {
+                                recover_match_fills(&matches, hash, order_side(&record)?, None)?
+                            }
+                        };
+                        if let Some(fills) = fills {
                             let settled = fills.iter().try_fold(U256::ZERO, |sum, f| {
                                 sum.checked_add(f.gross_shares)
                                     .context("Predict venue gross overflow")
@@ -1058,7 +1112,7 @@ impl Account {
                     state.append(&next)?;
                 }
             } else {
-                if late_match {
+                if late_ids.is_some() {
                     let (next, update) = super::settlement::quarantine(
                         &record,
                         "",
@@ -1073,7 +1127,7 @@ impl Account {
                     }
                 }
                 if !terminal(record.status)
-                    || late_match
+                    || late_ids.is_some()
                     || record.needs_match_recovery(state.session_id)
                 {
                     unresolved_remote_fill = true;
@@ -1185,7 +1239,6 @@ impl Account {
             self.external_signals.retain(|_, ids| !ids.is_empty());
         }
         self.confirmed_settlements.extend(settlements);
-        self.seen_matches.extend(match_ids);
         self.settlement_count = self.confirmed_settlements.len();
         if !self.dust_differences.is_empty() {
             tracing::info!(
