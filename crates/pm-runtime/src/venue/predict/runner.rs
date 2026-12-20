@@ -341,6 +341,10 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         let baseline=PredictPriceToBeatSource::default();let mut manager=PriceToBeatManager::default();
         let mut history=PricingPriceStream::new("btc".into(),"BTCUSDT.BINANCE".into(),assembly.snapshot_config().clone())?;
         let mut markets=BTreeMap::<String,Market>::new();let mut statuses=HashMap::<String,String>::new();
+        let record_commands = |session: &mut super::session::Session| -> Result<()> {
+            for command in session.drain_commands() { if let Some(r)=&recorder { r.record_critical(serde_json::json!({"kind":"execution_command_update","run_id":run_id,"update":command}))?; } }
+            Ok(())
+        };
         let mut economics=super::economic_recording::EconomicRecording::default();
         if let Some(s)=&mut execution {s.assembly.state.enable_audit();s.account.inventory_events=Some(Vec::new());}
         let started=Instant::now();let mut tick=tokio::time::interval(Duration::from_millis(100));
@@ -464,7 +468,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     }
                     recheck_quotes(session, &mut markets, settings.order_submission_enabled)?;
                 }
-                for command in session.drain_commands() { if let Some(r)=&recorder { r.record_critical(serde_json::json!({"kind":"execution_command_update","run_id":run_id,"update":command}))?; } }
+                record_commands(session)?;
                 if let Some(r)=&recorder {economics.record(r,&config,&run_id,&mut session.account,&mut session.assembly.state,now)?;}
                 for update in updates {
                     if update.reason == "local_dispatched" || update.status == pm_contracts::OrderEventStatus::Denied {
@@ -692,7 +696,12 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
             }
         }
         if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"run_stopped","run_id":run_id,"timestamp_ns":pm_market_data::time::now_ns(),"cancel_open_orders":true}))?;}
-        if let (Some(r),Some(s))=(&recorder,&mut execution) {s.cancel_all().await?;economics.record(r,&config,&run_id,&mut s.account,&mut s.assembly.state,pm_market_data::time::now_ns())?;}
+        if let (Some(r),Some(s))=(&recorder,&mut execution) {
+            let canceled=s.cancel_all().await;
+            record_commands(s)?;
+            canceled?;
+            economics.record(r,&config,&run_id,&mut s.account,&mut s.assembly.state,pm_market_data::time::now_ns())?;
+        }
         if let Some(t)=&mut transport {t.close()?;}
         if let Some(r)=&mut recorder {r.close()?;}
         completed_run=Some(run_id.clone());

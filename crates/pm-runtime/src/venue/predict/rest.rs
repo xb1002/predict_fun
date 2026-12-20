@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+pub(super) const MAX_REMOVALS: usize = 100;
+
 tokio::task_local! { static INPUT_RECEIVED: Option<u64>; }
 
 pub(super) fn input_received() -> Option<u64> {
@@ -875,7 +877,7 @@ impl PredictRest {
     // Session 在写入撤单派发证据前已取得一次请求许可，整批只扣一次。
     pub(super) async fn remove_admitted(&self, ids: Vec<String>) -> Result<Vec<Removal>> {
         ensure!(
-            (1..=100).contains(&ids.len())
+            (1..=MAX_REMOVALS).contains(&ids.len())
                 && ids.iter().all(|id| !id.is_empty() && id.len() <= 128),
             "Invalid Predict removal ids"
         );

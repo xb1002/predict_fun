@@ -1983,7 +1983,7 @@ async fn cancel_observation_capacity_never_counts_an_unsent_request() {
         .begin_cancel(&mut session.assembly.state, "c-1", 1)
         .unwrap()
         .unwrap();
-    for _ in 0..128 {
+    for _ in 0..COMMAND_CAPACITY {
         session.command_updates.push_back(command.clone());
     }
     session.start_cancel("c-1").unwrap();
@@ -2959,4 +2959,45 @@ async fn two_replacements_exhaust_the_slot_limit_until_a_terminal_or_timeout() {
     );
     assert_eq!(server.state.batches.load(Ordering::SeqCst), 2);
     assert_eq!(server.state.cancels.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn shutdown_removes_a_full_batch_even_with_previous_observations_not_drained() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    session.manual_cancels = true;
+    session.account.collateral = integer("500000000000000000000").unwrap();
+    session
+        .assembly
+        .state
+        .start_journal_sync(Duration::from_millis(50))
+        .unwrap();
+    let mut record = session.assembly.state.records()["c-1"].clone();
+    record.details.as_mut().unwrap().intent.post_only = true;
+    for i in 1..=MAX_REMOVALS {
+        record.client_order_id = format!("c-{i}");
+        if i > 1 {
+            record.order_hash = Some(format!("0x{i:064x}"));
+            record.details.as_mut().unwrap().order_id = Some(i.to_string());
+        }
+        session.assembly.state.append(&record).unwrap();
+    }
+    let ids: Vec<_> = session.assembly.state.records().keys().cloned().collect();
+    server
+        .state
+        .cancel_unavailable
+        .store(true, Ordering::SeqCst);
+    session.start_cancels(&ids).unwrap();
+    until(&mut session, |s| s.requests.is_empty()).await;
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(session.command_updates.len(), COMMAND_CAPACITY);
+    server
+        .state
+        .cancel_unavailable
+        .store(false, Ordering::SeqCst);
+    *server.state.removal.lock().unwrap() = "removed".into();
+    assert_eq!(session.cancel_all().await.unwrap().len(), MAX_REMOVALS);
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 2);
+    assert_eq!(session.drain_commands().len(), 2 * COMMAND_CAPACITY);
+    assert_eq!(session.assembly.state.active_records().count(), 0);
 }

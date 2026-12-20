@@ -2,7 +2,7 @@ use super::super::{
     account::{apply_remote, integer},
     account_stream::WalletEvent,
     execution_state::{OrderDetails, PredictRecoveryRecord},
-    rest::{Lookup, Submission},
+    rest::{Lookup, MAX_REMOVALS, Submission},
 };
 use super::*;
 use pm_contracts::{ExecutionCommandUpdate, OrderEventStatus, Validate};
@@ -10,6 +10,7 @@ use pm_nautilus::venue::predict::orders::{MarketBook, PreparedOrder, SignedOrder
 use std::sync::Arc;
 
 const MAX_REQUESTS: usize = 32;
+const COMMAND_CAPACITY: usize = 2 * MAX_REMOVALS;
 const INVALID_ORDER: &str = "preparation_expired_or_invalid";
 
 pub(super) enum CancelGate {
@@ -20,9 +21,9 @@ pub(super) enum CancelGate {
     RetryAt(Instant),
 }
 
-fn retry_at(interval_ms: u64, attempt: u64) -> Instant {
+fn retry_at(from: Instant, interval_ms: u64, attempt: u64) -> Instant {
     let delay = interval_ms.saturating_mul(1 << attempt.saturating_sub(1).min(6));
-    Instant::now() + Duration::from_millis(delay.min(interval_ms.max(5_000)))
+    from + Duration::from_millis(delay.min(interval_ms.max(5_000)))
 }
 
 #[cfg(test)]
@@ -62,6 +63,7 @@ pub(super) enum Response {
     },
     Submitted(Vec<(OrderIdentity, Submission)>),
     Cancelled {
+        received: Instant,
         commands: Vec<ExecutionCommandUpdate>,
         result: Result<Vec<super::super::rest::Removal>>,
     },
@@ -712,7 +714,7 @@ impl Session {
     fn publish_command(&mut self, command: ExecutionCommandUpdate) -> Result<()> {
         command.validate()?;
         ensure!(
-            self.command_updates.len() < 128,
+            self.closing || self.command_updates.len() < COMMAND_CAPACITY,
             "Predict command observation queue full"
         );
         if let Some(ledger) = self.ledgers.get_mut(&command.market_id) {
@@ -731,6 +733,7 @@ impl Session {
         if e.cancel_attempts > 0 && !terminal(r.status) {
             self.cancel_backoff.entry(id.into()).or_insert_with(|| {
                 CancelGate::RetryAt(retry_at(
+                    Instant::now(),
                     self.cancel_policy.cancel_retry_interval_ms,
                     e.cancel_attempts,
                 ))
@@ -809,16 +812,22 @@ impl Session {
             return Ok(());
         }
         let mut eligible = Vec::new();
+        // 一轮使用同一截止时刻，避免扫描过程中跨过重试时间，把同批订单拆散。
+        let (now_ns, now) = (pm_market_data::time::now_ns(), Instant::now());
         for id in ids {
-            if !eligible.contains(&id) && self.plan_removal(id)? {
+            if !eligible.contains(&id) && self.plan_removal(id, now_ns, now)? {
                 eligible.push(id);
             }
         }
-        for batch in eligible.chunks(100) {
-            // 一个 HTTP 请求对应多条命令，每条都要留出结果槽位。
-            let slots = 128usize
-                .saturating_sub(self.command_updates.len() + self.pending_cancel_results)
-                / 2;
+        for batch in eligible.chunks(MAX_REMOVALS) {
+            // 停机期间主循环已停止消费观测，清理结束后统一排出，不能因此卡住撤单。
+            let slots = if self.closing {
+                batch.len()
+            } else {
+                COMMAND_CAPACITY
+                    .saturating_sub(self.command_updates.len() + self.pending_cancel_results)
+                    / 2
+            };
             let n = if slots > 0
                 && self.requests.len() < MAX_REQUESTS
                 && self.rest.limits.take(Route::Cancel).is_ok()
@@ -835,10 +844,11 @@ impl Session {
             }
             let mut commands = Vec::with_capacity(n);
             let mut venue_ids = Vec::with_capacity(n);
+            let dispatched_ns = pm_market_data::time::now_ns();
             for id in &batch[..n] {
                 let command = self
                     .account
-                    .begin_cancel(&mut self.assembly.state, id, pm_market_data::time::now_ns())?
+                    .begin_cancel(&mut self.assembly.state, id, dispatched_ns)?
                     .context("Predict cancel command missing for active order")?;
                 self.publish_command(command.clone())?;
                 self.cancel_backoff
@@ -856,13 +866,17 @@ impl Session {
             let rest = self.rest.clone();
             self.requests.spawn(async move {
                 let result = rest.remove_admitted(venue_ids).await;
-                Response::Cancelled { commands, result }
+                Response::Cancelled {
+                    commands,
+                    result,
+                    received: Instant::now(),
+                }
             });
         }
         Ok(())
     }
 
-    fn plan_removal(&mut self, id: &str) -> Result<bool> {
+    fn plan_removal(&mut self, id: &str, now_ns: i64, now: Instant) -> Result<bool> {
         if self.config.dry_run {
             return Ok(false);
         }
@@ -923,17 +937,14 @@ impl Session {
             .get_mut(&details.intent.market_id)
             .context("Predict cancel ledger missing")?;
         // 先在内存中排期。能发送时由 begin_cancel 在同一条恢复记录中保存意图和派发证据。
-        ledger.plan_cancel(id, pm_market_data::time::now_ns())?;
-        let now = pm_market_data::time::now_ns();
-        let due = ledger.cancel_due(id, now);
+        ledger.plan_cancel(id, now_ns)?;
+        let due = ledger.cancel_due(id, now_ns);
         self.refresh_deadline(id);
-        if self
-            .lock_deadlines
-            .get(id)
-            .is_some_and(|(_, at)| *at > Instant::now())
-            || self.cancel_backoff.get(id).is_some_and(
-                |gate| !matches!(gate, CancelGate::RetryAt(at) if *at <= Instant::now()),
-            )
+        if self.lock_deadlines.get(id).is_some_and(|(_, at)| *at > now)
+            || self
+                .cancel_backoff
+                .get(id)
+                .is_some_and(|gate| !matches!(gate, CancelGate::RetryAt(at) if *at <= now))
             || !due
         {
             self.mark_cancel_pending(id)?;
@@ -1289,7 +1300,11 @@ impl Session {
                         }
                     }
                 }
-                Response::Cancelled { commands, result } => {
+                Response::Cancelled {
+                    commands,
+                    result,
+                    received,
+                } => {
                     self.pending_cancel_results -= commands.len();
                     for (index, command) in commands.into_iter().enumerate() {
                         let result = result.as_ref().map(|rows| rows[index]);
@@ -1330,7 +1345,7 @@ impl Session {
                                     (
                                         d.intent.market_id.clone(),
                                         d.intent.outcome,
-                                        Instant::now() + Duration::from_secs(1),
+                                        received + Duration::from_secs(1),
                                     ),
                                 );
                             }
@@ -1349,14 +1364,17 @@ impl Session {
                             {
                                 self.failed_cancels.insert(id.clone());
                             }
-                            let retry =
-                                retry_at(self.cancel_policy.cancel_retry_interval_ms, attempt);
+                            let retry = retry_at(
+                                received,
+                                self.cancel_policy.cancel_retry_interval_ms,
+                                attempt,
+                            );
                             result
                                 .as_ref()
                                 .err()
                                 .and_then(|e| e.downcast_ref::<super::super::recovery::Retryable>())
                                 .and_then(|e| e.retry_after)
-                                .and_then(|d| Instant::now().checked_add(d))
+                                .and_then(|d| received.checked_add(d))
                                 .map_or(retry, |at| at.max(retry))
                         };
                         let gate = if matches!(result, Ok(Removal::Removed | Removal::Noop)) {
