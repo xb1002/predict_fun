@@ -169,9 +169,10 @@ impl Session {
             Some("unsupported_combination")
         } else if self.closing {
             Some("session_closing")
-        } else if let Some(reason) =
-            self.submit_block_reason(intent.post_only && intent.side == OrderSide::Buy)
-        {
+        } else if let Some(reason) = self.submit_block_reason(
+            intent.post_only && intent.side == OrderSide::Buy,
+            &intent.market_id,
+        ) {
             Some(reason)
         } else if self.preparing.contains(&intent.market_id) {
             Some("market_refresh_pending")
@@ -312,9 +313,10 @@ impl Session {
     ) -> Result<Option<OrderUpdate>> {
         let now = pm_market_data::time::now_ns();
         telemetry::diagnostic("predict_submit", id, "owner_start");
-        if let Some(reason) =
-            self.submit_block_reason(intent.post_only && intent.side == OrderSide::Buy)
-        {
+        if let Some(reason) = self.submit_block_reason(
+            intent.post_only && intent.side == OrderSide::Buy,
+            &intent.market_id,
+        ) {
             return Ok(Some(self.deny(id, intent, reason)?));
         }
         let current = match (self.instruments.get(&intent.market_id), &p.instrument) {
@@ -743,7 +745,6 @@ impl Session {
         // 每个在途请求预留结果观察槽，禁止记下派发后因观察队列已满而未发送。
         if self.requests.len() >= MAX_REQUESTS
             || self.command_updates.len() + self.requests.len() + 2 > 128
-            || !self.retry.due()
             || !self.rest.limits.allows(Route::Cancel)
             || self
                 .lock_deadlines
@@ -872,7 +873,7 @@ impl Session {
 
     // WS 未到或字段不全时，只补查原订单。整轮账户核对仍由 poll 的周期和异常门禁控制。
     pub(super) fn check_due_cancels(&mut self) {
-        if self.cancel_backoff.is_empty() || !self.retry.due() {
+        if self.cancel_backoff.is_empty() {
             return;
         }
         let now = Instant::now();
@@ -1094,12 +1095,6 @@ impl Session {
                 }
                 Response::Cancelled { command, result } => {
                     if let Err(error) = &result {
-                        if !error.is::<RateLimited>()
-                            && let Some(retry) =
-                                error.downcast_ref::<super::super::recovery::Retryable>()
-                        {
-                            self.retry.fail(retry);
-                        }
                         if error
                             .downcast_ref::<super::super::rest::SessionExpired>()
                             .is_some()
@@ -1129,13 +1124,26 @@ impl Session {
                         updates.push(canceled);
                         continue;
                     }
+                    use super::super::rest::Removal;
                     let at = if result.as_ref().is_err_and(|e| e.is::<RateLimited>()) {
                         // 限频到期由共享窗口控制，避免再叠加指数退避。
                         Instant::now()
                     } else {
-                        retry_at(self.cancel_policy.cancel_retry_interval_ms, attempt)
+                        // 同一轮失败只影响各自的撤单，不能叠加到全局对账退避。
+                        if (result.is_err() || matches!(result, Ok(Removal::Unknown)))
+                            && !terminal(self.assembly.state.records()[&id].status)
+                        {
+                            self.failed_cancels.insert(id.clone());
+                        }
+                        let retry = retry_at(self.cancel_policy.cancel_retry_interval_ms, attempt);
+                        result
+                            .as_ref()
+                            .err()
+                            .and_then(|e| e.downcast_ref::<super::super::recovery::Retryable>())
+                            .and_then(|e| e.retry_after)
+                            .and_then(|d| Instant::now().checked_add(d))
+                            .map_or(retry, |at| at.max(retry))
                     };
-                    use super::super::rest::Removal;
                     let gate = if matches!(result, Ok(Removal::Removed | Removal::Noop)) {
                         // 重发会推进 revision，导致较慢的账户核对永远过期。
                         // 等待 WS 佐证，超时再按订单哈希补查。

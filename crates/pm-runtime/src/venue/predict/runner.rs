@@ -161,6 +161,7 @@ impl MakerEvents {
         let reason = update.reason.split(':').next().unwrap_or_default();
         match reason {
             "predict_rate_limit"
+            | "predict_cancel_unresolved"
             | "predict_collateral_pending"
             | "account_not_ready"
             | "market_refresh_pending"
@@ -545,7 +546,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 let resume_trigger = execution.as_ref().filter(|_| child.strategy.is_maker()).is_some_and(|s| {
                     let ready = !repairing && market_ready && settings.order_submission_enabled && !s.dry_run() && s.ready(now)
                         && (!child.maker.resume_pending || !s.assembly.state.market_needs_verification(id));
-                    child.maker.take_resume(ready && s.submit_block_reason(true).is_none())
+                    child.maker.take_resume(ready && s.submit_block_reason(true, id).is_none())
                 });
                 if !market_ready {continue;}
                 child.snapshots.advance(now)?;child.snapshots.drain_model_events();
@@ -616,7 +617,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 let (mut intents,mut reason)=observation::decide_for_mode(&mut child.strategy,&context,execution.is_some(),settings.order_submission_enabled)?;
                 // 限频或待核实余额时继续管理旧报价，恢复后按最新行情决策。
                 if !intents.is_empty()
-                    && let Some(block) = execution.as_ref().and_then(|s| s.submit_block_reason(child.strategy.is_maker()))
+                    && let Some(block) = execution.as_ref().and_then(|s| s.submit_block_reason(child.strategy.is_maker(), id))
                 {
                     child.maker.resume_pending |= child.strategy.is_maker();
                     intents.clear();

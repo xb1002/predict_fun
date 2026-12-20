@@ -918,7 +918,8 @@ async fn cancel_network_error_keeps_pending_state_and_shutdown_reports_it() {
     session.sync_orders().unwrap();
     assert!(session.cancel("c-1").await.unwrap().is_none());
     assert!(session.account.ready);
-    assert!(!session.retry.due());
+    assert!(session.retry.due());
+    assert!(session.failed_cancels.contains("c-1"));
     assert!(
         session.assembly.state.records()["c-1"]
             .details

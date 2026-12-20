@@ -24,6 +24,7 @@ struct Http {
     insufficient_balance: AtomicBool,
     cancel_blocked: AtomicBool,
     cancel_limited: AtomicBool,
+    cancel_unavailable: AtomicBool,
     get_blocked: AtomicBool,
     submits: AtomicUsize,
     cancels: AtomicUsize,
@@ -124,6 +125,9 @@ async fn server(session: &mut Session) -> Server {
             let gate = cg.clone(); async move {
                 use axum::response::IntoResponse;
                 s.cancels.fetch_add(1, Ordering::SeqCst);
+                if s.cancel_unavailable.load(Ordering::SeqCst) {
+                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
                 if s.cancel_limited.swap(false, Ordering::SeqCst) {
                     return (axum::http::StatusCode::TOO_MANY_REQUESTS, [("ratelimit-reset", "1")], "limited").into_response();
                 }
@@ -203,7 +207,7 @@ async fn cancel_only_blocks_preparing_quotes_and_reconciliation_but_not_removal(
     assert!(immediate.is_none());
     session.rest.clone().open_orders().await.unwrap();
     assert_eq!(
-        session.submit_block_reason(true),
+        session.submit_block_reason(true, "456"),
         Some("predict_rate_limit")
     );
     let updates = until(&mut session, |s| s.requests.is_empty()).await;
@@ -312,19 +316,19 @@ async fn maker_balance_rejection_waits_for_cash_evidence_across_prices_and_marke
     other.limit_price = Some(0.38);
     let (_, denied) = session.start_submit(&other, &context).unwrap();
     assert_eq!(denied.unwrap().reason, "predict_collateral_pending");
-    assert_eq!(session.submit_block_reason(false), None);
+    assert_eq!(session.submit_block_reason(false, "456"), None);
     session.cancel("c-1").await.unwrap();
     assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
     assert_eq!(server.state.submits.load(Ordering::SeqCst), 2);
     assert_eq!(
-        session.submit_block_reason(true),
+        session.submit_block_reason(true, "456"),
         Some("predict_collateral_pending")
     );
 
     fill["type"] = "orderTransactionSuccess".into();
     fill["fee"] = json!({"amountWei":"0","type":"SHARES"});
     deliver(&mut session, fill);
-    assert_eq!(session.submit_block_reason(true), None);
+    assert_eq!(session.submit_block_reason(true, "456"), None);
     server
         .state
         .insufficient_balance
@@ -351,7 +355,7 @@ async fn maker_balance_rejection_rechecks_account_if_no_settlement_arrives() {
     assert!(session.recovery_task.is_some());
     session.recovery_task.take().unwrap().abort();
     session.finish_refresh(vec![]).unwrap();
-    assert_eq!(session.submit_block_reason(true), None);
+    assert_eq!(session.submit_block_reason(true, "456"), None);
 }
 
 #[tokio::test]
@@ -2593,4 +2597,69 @@ async fn dependent_sale_keeps_failed_terminal_evidence_across_real_journal_reope
         super::super::super::settlement::reduce(&record, &event, pm_market_data::time::now_ns())
             .is_err()
     );
+}
+
+async fn five_quotes(s: &mut Session) -> (pm_strategies::SelectedStrategy, MarketContext) {
+    s.manual_cancels = true;
+    s.account.collateral = integer("50000000000000000000").unwrap();
+    s.account.recompute_available(&s.assembly.state).unwrap();
+    let (mut order, market) = intent(s, "456", 5.);
+    order.post_only = true;
+    let mut maker =
+        pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V2, None).unwrap();
+    for price in 36..=40 {
+        order.limit_price = Some(f64::from(price) / 100.);
+        let (id, denied) = s.start_submit(&order, &market).unwrap();
+        assert!(denied.is_none());
+        maker.register_order(&id, &order).unwrap();
+    }
+    for update in until(s, |s| s.requests.is_empty()).await {
+        maker.apply_order_update(&update).unwrap();
+        s.observe_quote_id(&mut maker, &update);
+    }
+    (maker, market)
+}
+
+#[tokio::test]
+async fn cancel_failures_do_not_compound_or_wait_for_read_recovery() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    let (mut maker, market) = five_quotes(&mut s).await;
+    server
+        .state
+        .cancel_unavailable
+        .store(true, Ordering::SeqCst);
+    s.sync_quotes(&mut maker, true).unwrap();
+    until(&mut s, |s| s.requests.is_empty()).await;
+    assert!(s.retry.due());
+    assert_eq!(s.failed_cancels.len(), 5);
+    assert_eq!(
+        s.submit_block_reason(true, "456"),
+        Some("predict_cancel_unresolved")
+    );
+    assert_eq!(s.submit_block_reason(true, "789"), None);
+    s.defer_read_error(
+        super::super::super::recovery::Retryable {
+            retry_after: Some(Duration::from_secs(60)),
+        }
+        .into(),
+    )
+    .unwrap();
+    server
+        .state
+        .cancel_unavailable
+        .store(false, Ordering::SeqCst);
+    *server.state.removal.lock().unwrap() = "removed".into();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    s.dispatch_due_cancels().unwrap();
+    let updates = until(&mut s, |s| s.requests.is_empty()).await;
+    assert_eq!(updates.len(), 5);
+    assert_eq!(
+        s.snapshot(&market, pm_market_data::time::now_ns())
+            .unwrap()
+            .pending_yes_qty,
+        0.
+    );
+    assert!(!s.retry.due());
+    assert_eq!(s.submit_block_reason(true, "456"), None);
 }

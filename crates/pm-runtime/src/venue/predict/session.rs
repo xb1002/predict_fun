@@ -37,6 +37,7 @@ pub struct Session {
     command_updates: std::collections::VecDeque<pm_contracts::ExecutionCommandUpdate>,
     lock_deadlines: BTreeMap<String, (i64, Instant)>,
     cancel_backoff: BTreeMap<String, requests::CancelGate>,
+    failed_cancels: std::collections::BTreeSet<String>,
     closing: bool,
     pub assembly: PredictExecutionAssembly,
     pub rest: PredictRest,
@@ -113,6 +114,7 @@ mod tests {
                 command_updates: Default::default(),
                 lock_deadlines: Default::default(),
                 cancel_backoff: Default::default(),
+                failed_cancels: Default::default(),
                 closing: false,
                 assembly,
                 rest: PredictRest::mock("http://127.0.0.1:1".into()),
@@ -2083,6 +2085,7 @@ impl Session {
             command_updates: Default::default(),
             lock_deadlines: Default::default(),
             cancel_backoff: Default::default(),
+            failed_cancels: Default::default(),
             closing: false,
         };
         session.configure_journal()?;
@@ -2114,9 +2117,24 @@ impl Session {
         self.account.fresh(now) && self.assembly.state.check_journal().is_ok()
     }
 
-    pub(super) fn submit_block_reason(&self, maker_buy: bool) -> Option<&'static str> {
+    pub(super) fn submit_block_reason(
+        &self,
+        maker_buy: bool,
+        market: &str,
+    ) -> Option<&'static str> {
         if maker_buy && self.maker_balance_rejected_at.is_some() {
             Some("predict_collateral_pending")
+        } else if maker_buy
+            && self.failed_cancels.iter().any(|id| {
+                self.assembly.state.records().get(id).is_some_and(|r| {
+                    !terminal(r.status)
+                        && r.details
+                            .as_ref()
+                            .is_some_and(|d| d.intent.market_id == market)
+                })
+            })
+        {
+            Some("predict_cancel_unresolved")
         } else if !self.rest.limits.allows(Route::Submit) {
             Some("predict_rate_limit")
         } else {
@@ -2184,6 +2202,13 @@ impl Session {
 
     fn finish_refresh(&mut self, updates: Vec<OrderUpdate>) -> Result<Vec<OrderUpdate>> {
         // 只有已通过版本和账户校验的快照，才能允许对仍在挂的订单再次撤单。
+        self.failed_cancels.retain(|id| {
+            self.assembly
+                .state
+                .records()
+                .get(id)
+                .is_some_and(|r| !terminal(r.status))
+        });
         self.cancel_backoff.retain(|id, gate| {
             let Some(record) = self.assembly.state.records().get(id) else {
                 return false;
@@ -3011,6 +3036,7 @@ impl Session {
             .context("Predict order missing")?;
         if terminal(record.status) {
             self.cancel_backoff.remove(id);
+            self.failed_cancels.remove(id);
             self.lock_deadlines.remove(id);
         }
         Self::project_order(
