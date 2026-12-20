@@ -34,6 +34,7 @@ pub(super) const INSUFFICIENT_COLLATERAL: &str =
 pub struct Session {
     requests: tokio::task::JoinSet<requests::Response>,
     ready_request: Option<Result<requests::Response, tokio::task::JoinError>>,
+    pending_cancel_results: usize,
     command_updates: std::collections::VecDeque<pm_contracts::ExecutionCommandUpdate>,
     lock_deadlines: BTreeMap<String, (i64, Instant)>,
     cancel_backoff: BTreeMap<String, requests::CancelGate>,
@@ -111,6 +112,7 @@ mod tests {
             Session {
                 requests: Default::default(),
                 ready_request: None,
+                pending_cancel_results: 0,
                 command_updates: Default::default(),
                 lock_deadlines: Default::default(),
                 cancel_backoff: Default::default(),
@@ -2082,6 +2084,7 @@ impl Session {
             reauth_attempted: false,
             requests: Default::default(),
             ready_request: None,
+            pending_cancel_results: 0,
             command_updates: Default::default(),
             lock_deadlines: Default::default(),
             cancel_backoff: Default::default(),
@@ -2194,9 +2197,7 @@ impl Session {
             })
             .map(|r| r.client_order_id.clone())
             .collect();
-        for id in ids {
-            self.start_cancel(&id)?;
-        }
+        self.start_cancels(&ids)?;
         Ok(())
     }
 
@@ -2422,9 +2423,7 @@ impl Session {
             })
             .collect();
 
-        for id in ids {
-            self.start_cancel(&id)?;
-        }
+        self.start_cancels(&ids)?;
         Ok(())
     }
 
@@ -3349,9 +3348,7 @@ impl Session {
         for id in &ids {
             self.mark_cancel_pending(id)?;
         }
-        for id in &ids {
-            self.start_cancel(id)?;
-        }
+        self.start_cancels(&ids)?;
         // 缺号时先按哈希查原单，未知或矛盾结果再由 poll 升级为账户对账。
         self.check_due_cancels();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -3385,9 +3382,7 @@ impl Session {
                     .filter(|r| !terminal(r.status))
                     .map(|r| r.client_order_id.clone()),
             );
-            for id in &ids {
-                self.start_cancel(id)?;
-            }
+            self.start_cancels(&ids)?;
             if ids.is_empty() && self.requests.is_empty() {
                 break;
             }
@@ -3415,9 +3410,7 @@ impl Session {
             })
             .map(|r| r.client_order_id.clone())
             .collect();
-        for id in ids {
-            self.start_cancel(&id)?;
-        }
+        self.start_cancels(&ids)?;
         Ok(Vec::new())
     }
 }

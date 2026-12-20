@@ -1364,7 +1364,7 @@ impl Account {
         &mut self,
         state: &mut PredictExecutionState,
         mut command: pm_contracts::ExecutionCommandUpdate,
-        removal: &Result<Removal>,
+        removal: Result<Removal, &anyhow::Error>,
         now: i64,
     ) -> Result<(pm_contracts::ExecutionCommandUpdate, Option<OrderUpdate>)> {
         command.ts_init_ns = now;
@@ -1429,8 +1429,12 @@ impl Account {
         let result = rest
             .remove(command.venue_order_id.as_deref().expect("cancel venue id"))
             .await;
-        let (_, update) =
-            self.finish_cancel(state, command, &result, pm_market_data::time::now_ns())?;
+        let (_, update) = self.finish_cancel(
+            state,
+            command,
+            result.as_ref().copied(),
+            pm_market_data::time::now_ns(),
+        )?;
         result?;
         Ok(update)
     }

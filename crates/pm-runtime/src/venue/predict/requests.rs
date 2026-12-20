@@ -53,8 +53,8 @@ pub(super) enum Response {
         result: Result<super::super::rest::Submission>,
     },
     Cancelled {
-        command: ExecutionCommandUpdate,
-        result: Result<super::super::rest::Removal>,
+        commands: Vec<ExecutionCommandUpdate>,
+        result: Result<Vec<super::super::rest::Removal>>,
     },
     CancelChecked {
         id: String,
@@ -661,6 +661,7 @@ impl Session {
             strategy.retire_quotes();
         }
         let ladder = matches!(strategy, pm_strategies::SelectedStrategy::MakerV2(_));
+        let mut ids = Vec::new();
         for order in strategy.retiring_orders() {
             // 准备中的报价还没有进入执行账本，禁止异步返回后再发单。
             let id = &order.client_order_id;
@@ -671,16 +672,78 @@ impl Session {
                     retire || !ladder || r.details.as_ref().is_some_and(|d| d.order_id.is_some())
                 })
             {
-                self.start_cancel(id)?;
+                ids.push(id.clone());
             }
         }
-        Ok(())
+        self.start_cancels(&ids)
     }
 
     /// 显式撤单、策略、恢复与关闭都只添加意图，发送共享计划中已到期的请求。
     pub fn start_cancel(&mut self, id: &str) -> Result<()> {
-        if self.config.dry_run {
+        self.start_cancels(&[id.to_owned()])
+    }
+
+    pub(super) fn start_cancels(&mut self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
             return Ok(());
+        }
+        let mut eligible = Vec::new();
+        for id in ids {
+            if !eligible.contains(&id) && self.plan_removal(id)? {
+                eligible.push(id);
+            }
+        }
+        for batch in eligible.chunks(100) {
+            // 一个 HTTP 请求对应多条命令，每条都要留出结果槽位。
+            let slots = 128usize
+                .saturating_sub(self.command_updates.len() + self.pending_cancel_results)
+                / 2;
+            let n = if slots > 0
+                && self.requests.len() < MAX_REQUESTS
+                && self.rest.limits.take(Route::Cancel).is_ok()
+            {
+                slots.min(batch.len())
+            } else {
+                0
+            };
+            for id in &batch[n..] {
+                self.mark_cancel_pending(id)?;
+            }
+            if n == 0 {
+                continue;
+            }
+            let mut commands = Vec::with_capacity(n);
+            let mut venue_ids = Vec::with_capacity(n);
+            for id in &batch[..n] {
+                let command = self
+                    .account
+                    .begin_cancel(&mut self.assembly.state, id, pm_market_data::time::now_ns())?
+                    .context("Predict cancel command missing for active order")?;
+                self.publish_command(command.clone())?;
+                self.cancel_backoff
+                    .insert((*id).clone(), CancelGate::InFlight(None));
+                venue_ids.push(
+                    command
+                        .venue_order_id
+                        .clone()
+                        .context("Predict cancel venue id missing")?,
+                );
+                commands.push(command);
+            }
+            self.pending_cancel_results += n;
+            self.revision = self.revision.wrapping_add(1);
+            let rest = self.rest.clone();
+            self.requests.spawn(async move {
+                let result = rest.remove_admitted(venue_ids).await;
+                Response::Cancelled { commands, result }
+            });
+        }
+        Ok(())
+    }
+
+    fn plan_removal(&mut self, id: &str) -> Result<bool> {
+        if self.config.dry_run {
+            return Ok(false);
         }
         let record = self
             .assembly
@@ -689,7 +752,7 @@ impl Session {
             .get(id)
             .context("Predict cancel order missing")?;
         if terminal(record.status) {
-            return Ok(());
+            return Ok(false);
         }
         let details = record
             .details
@@ -711,7 +774,7 @@ impl Session {
                     | CancelGate::Reconcile(_)
             )
         ) {
-            return Ok(());
+            return Ok(false);
         }
         if details.order_id.is_none() {
             // POST 和 WS 都可能先给出订单号。等待期间只记一次撤单意图。
@@ -719,7 +782,8 @@ impl Session {
                 self.cancel_backoff
                     .insert(id.into(), CancelGate::Verifying { at: Instant::now() });
             }
-            return self.mark_cancel_pending(id);
+            self.mark_cancel_pending(id)?;
+            return Ok(false);
         }
         if !self
             .ledgers
@@ -742,37 +806,19 @@ impl Session {
         let now = pm_market_data::time::now_ns();
         let due = ledger.cancel_due(id, now);
         self.refresh_deadline(id);
-        // 每个在途请求预留结果观察槽，禁止记下派发后因观察队列已满而未发送。
-        if self.requests.len() >= MAX_REQUESTS
-            || self.command_updates.len() + self.requests.len() + 2 > 128
-            || !self.rest.limits.allows(Route::Cancel)
-            || self
-                .lock_deadlines
-                .get(id)
-                .is_some_and(|(_, at)| *at > Instant::now())
+        if self
+            .lock_deadlines
+            .get(id)
+            .is_some_and(|(_, at)| *at > Instant::now())
             || self.cancel_backoff.get(id).is_some_and(
                 |gate| !matches!(gate, CancelGate::RetryAt(at) if *at <= Instant::now()),
             )
             || !due
         {
-            return self.mark_cancel_pending(id);
+            self.mark_cancel_pending(id)?;
+            return Ok(false);
         }
-        let command = self
-            .account
-            .begin_cancel(&mut self.assembly.state, id, now)?
-            .context("Predict cancel command missing for active order")?;
-        self.publish_command(command.clone())?;
-        self.cancel_backoff
-            .insert(id.into(), CancelGate::InFlight(None));
-        self.revision = self.revision.wrapping_add(1);
-        let rest = self.rest.clone();
-        self.requests.spawn(async move {
-            let result = rest
-                .remove(command.venue_order_id.as_deref().expect("cancel venue id"))
-                .await;
-            Response::Cancelled { command, result }
-        });
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn can_verify_cancel(&self, d: &OrderDetails) -> bool {
@@ -976,6 +1022,7 @@ impl Session {
 
     pub(super) fn poll_requests(&mut self) -> Result<Vec<OrderUpdate>> {
         let mut updates = Vec::new();
+        let mut newly_identified = Vec::new();
         // 一个轮次最多消费有界任务快照，给行情和控制请求保留调度机会。
         for _ in 0..MAX_REQUESTS {
             let Some(response) = self
@@ -1090,81 +1137,86 @@ impl Session {
                         && details.pending_cancel
                         && details.order_id.is_some()
                     {
-                        self.start_cancel(id)?;
+                        newly_identified.push(id.clone());
                     }
                 }
-                Response::Cancelled { command, result } => {
-                    if let Err(error) = &result {
-                        if error
-                            .downcast_ref::<super::super::rest::SessionExpired>()
-                            .is_some()
-                        {
-                            self.last_refresh = Instant::now() - Duration::from_secs(61);
+                Response::Cancelled { commands, result } => {
+                    self.pending_cancel_results -= commands.len();
+                    for (index, command) in commands.into_iter().enumerate() {
+                        let result = result.as_ref().map(|rows| rows[index]);
+                        if let Err(error) = &result {
+                            if error
+                                .downcast_ref::<super::super::rest::SessionExpired>()
+                                .is_some()
+                            {
+                                self.last_refresh = Instant::now() - Duration::from_secs(61);
+                            }
                         }
-                    }
-                    let (update, canceled) = self.account.finish_cancel(
-                        &mut self.assembly.state,
-                        command,
-                        &result,
-                        pm_market_data::time::now_ns(),
-                    )?;
-                    let id = update.client_order_id.clone();
-                    let attempt = update.attempt.unwrap_or_default();
-                    self.publish_command(update)?;
-                    if self.assembly.state.records()[&id]
-                        .details
-                        .as_ref()
-                        .is_none_or(|d| d.execution_evidence.cancel_attempts != attempt)
-                    {
-                        continue;
-                    }
-                    self.revision = self.revision.wrapping_add(1);
-                    if let Some(canceled) = canceled {
-                        self.sync_order(&id)?;
-                        updates.push(canceled);
-                        continue;
-                    }
-                    use super::super::rest::Removal;
-                    let at = if result.as_ref().is_err_and(|e| e.is::<RateLimited>()) {
-                        // 限频到期由共享窗口控制，避免再叠加指数退避。
-                        Instant::now()
-                    } else {
-                        // 同一轮失败只影响各自的撤单，不能叠加到全局对账退避。
-                        if (result.is_err() || matches!(result, Ok(Removal::Unknown)))
-                            && !terminal(self.assembly.state.records()[&id].status)
-                        {
-                            self.failed_cancels.insert(id.clone());
-                        }
-                        let retry = retry_at(self.cancel_policy.cancel_retry_interval_ms, attempt);
-                        result
+                        let (update, canceled) = self.account.finish_cancel(
+                            &mut self.assembly.state,
+                            command,
+                            result,
+                            pm_market_data::time::now_ns(),
+                        )?;
+                        let id = update.client_order_id.clone();
+                        let attempt = update.attempt.unwrap_or_default();
+                        self.publish_command(update)?;
+                        if self.assembly.state.records()[&id]
+                            .details
                             .as_ref()
-                            .err()
-                            .and_then(|e| e.downcast_ref::<super::super::recovery::Retryable>())
-                            .and_then(|e| e.retry_after)
-                            .and_then(|d| Instant::now().checked_add(d))
-                            .map_or(retry, |at| at.max(retry))
-                    };
-                    let gate = if matches!(result, Ok(Removal::Removed | Removal::Noop)) {
-                        // 重发会推进 revision，导致较慢的账户核对永远过期。
-                        // 等待 WS 佐证，超时再按订单哈希补查。
-                        CancelGate::Verifying { at }
-                    } else {
-                        CancelGate::RetryAt(at)
-                    };
-                    let previous = self.cancel_backoff.insert(id.clone(), gate);
-                    let record = self.assembly.state.records().get(&id);
-                    if record.is_none_or(|r| terminal(r.status)) {
-                        self.cancel_backoff.remove(&id);
-                    } else if let Some(CancelGate::InFlight(Some(event))) = previous {
-                        updates.extend(self.apply_execution_event(&event)?);
-                    } else if matches!(
-                        self.cancel_backoff.get(&id),
-                        Some(CancelGate::Verifying { .. })
-                    ) && !record
-                        .and_then(|r| r.details.as_ref())
-                        .is_some_and(|d| self.can_verify_cancel(d))
-                    {
-                        self.escalate_cancel(&id);
+                            .is_none_or(|d| d.execution_evidence.cancel_attempts != attempt)
+                        {
+                            continue;
+                        }
+                        self.revision = self.revision.wrapping_add(1);
+                        if let Some(canceled) = canceled {
+                            self.sync_order(&id)?;
+                            updates.push(canceled);
+                            continue;
+                        }
+                        use super::super::rest::Removal;
+                        let at = if result.as_ref().is_err_and(|e| e.is::<RateLimited>()) {
+                            // 限频到期由共享窗口控制，避免再叠加指数退避。
+                            Instant::now()
+                        } else {
+                            // 同一轮失败只影响各自的撤单，不能叠加到全局对账退避。
+                            if (result.is_err() || matches!(result, Ok(Removal::Unknown)))
+                                && !terminal(self.assembly.state.records()[&id].status)
+                            {
+                                self.failed_cancels.insert(id.clone());
+                            }
+                            let retry =
+                                retry_at(self.cancel_policy.cancel_retry_interval_ms, attempt);
+                            result
+                                .as_ref()
+                                .err()
+                                .and_then(|e| e.downcast_ref::<super::super::recovery::Retryable>())
+                                .and_then(|e| e.retry_after)
+                                .and_then(|d| Instant::now().checked_add(d))
+                                .map_or(retry, |at| at.max(retry))
+                        };
+                        let gate = if matches!(result, Ok(Removal::Removed | Removal::Noop)) {
+                            // 重发会推进 revision，导致较慢的账户核对永远过期。
+                            // 等待 WS 佐证，超时再按订单哈希补查。
+                            CancelGate::Verifying { at }
+                        } else {
+                            CancelGate::RetryAt(at)
+                        };
+                        let previous = self.cancel_backoff.insert(id.clone(), gate);
+                        let record = self.assembly.state.records().get(&id);
+                        if record.is_none_or(|r| terminal(r.status)) {
+                            self.cancel_backoff.remove(&id);
+                        } else if let Some(CancelGate::InFlight(Some(event))) = previous {
+                            updates.extend(self.apply_execution_event(&event)?);
+                        } else if matches!(
+                            self.cancel_backoff.get(&id),
+                            Some(CancelGate::Verifying { .. })
+                        ) && !record
+                            .and_then(|r| r.details.as_ref())
+                            .is_some_and(|d| self.can_verify_cancel(d))
+                        {
+                            self.escalate_cancel(&id);
+                        }
                     }
                 }
                 Response::CancelChecked {
@@ -1259,6 +1311,7 @@ impl Session {
                 }
             }
         }
+        self.start_cancels(&newly_identified)?;
         Ok(updates)
     }
 }

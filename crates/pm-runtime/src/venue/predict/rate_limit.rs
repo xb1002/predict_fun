@@ -7,6 +7,7 @@ use std::{
 };
 
 const CANCEL_RESERVE: u64 = 20;
+const CANCEL_RESERVE_PER_SECOND: u64 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
@@ -62,9 +63,22 @@ fn limited(wait: Duration) -> anyhow::Error {
 struct Window {
     remaining: u64,
     reset: Option<Instant>,
+    policy: Option<(u64, Duration)>,
+    estimated: bool,
 }
 
 impl Window {
+    // 已知策略的窗口重置后，第一批响应到达前也要累计扣减并发请求。
+    fn roll(&mut self, now: Instant) {
+        if let Some((quota, width)) = self.policy
+            && self.reset.is_some_and(|t| t <= now)
+        {
+            self.remaining = quota;
+            self.reset = now.checked_add(width);
+            self.estimated = true;
+        }
+    }
+
     fn wait(&self, now: Instant, reserve: u64) -> Option<Duration> {
         self.reset
             .filter(|&until| until > now && self.remaining <= reserve)
@@ -77,7 +91,10 @@ impl Window {
             .unwrap_or(now + Duration::from_secs(1));
         // 同窗口的响应可能乱序，旧响应不能把已消耗的额度加回来。
         if let Some(reset) = self.reset.filter(|&reset| reset > now) {
-            if rejected && remaining == 0 {
+            if self.estimated {
+                self.reset = Some(until);
+                self.estimated = false;
+            } else if rejected && remaining == 0 {
                 // 迟到的 429 可能缺少重置头，不能用兜底时间提前打开已耗尽的窗口。
                 self.reset = Some(if self.remaining == 0 {
                     reset.max(until)
@@ -89,6 +106,7 @@ impl Window {
         } else {
             self.reset = Some(until);
             self.remaining = remaining;
+            self.estimated = false;
         }
     }
 }
@@ -102,6 +120,10 @@ struct Windows {
 
 impl Windows {
     fn wait(&self, route: Route, now: Instant) -> Option<Duration> {
+        self.wait_for(route, now, 1)
+    }
+
+    fn wait_for(&self, route: Route, now: Instant, cost: u64) -> Option<Duration> {
         if route == Route::Other {
             return self.other.wait(now, 0);
         }
@@ -110,16 +132,33 @@ impl Windows {
         } else {
             CANCEL_RESERVE
         };
-        let wait = self.trading.wait(now, reserve);
+        let extra = cost - 1;
+        let wait = self.trading.wait(now, reserve + extra);
         if route.write() {
-            wait.max(self.writes.wait(now, 0))
+            let keep = if route == Route::Submit {
+                CANCEL_RESERVE_PER_SECOND
+            } else {
+                0
+            };
+            wait.max(self.writes.wait(now, keep + extra))
         } else {
             wait
         }
     }
 
     fn take(&mut self, route: Route, now: Instant) -> anyhow::Result<()> {
-        if let Some(wait) = self.wait(route, now) {
+        self.take_units(route, now, 1)
+    }
+
+    fn take_units(&mut self, route: Route, now: Instant, cost: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=15).contains(&cost) && (cost == 1 || route == Route::Submit),
+            "invalid Predict request cost"
+        );
+        self.writes.roll(now);
+        self.trading.roll(now);
+        self.other.roll(now);
+        if let Some(wait) = self.wait_for(route, now, cost) {
             return Err(limited(wait));
         }
         // 只在发送时扣减已知余量，避免并发请求同时用掉第 21 次。
@@ -128,9 +167,9 @@ impl Windows {
         } else {
             &mut self.trading
         };
-        minute.remaining = minute.remaining.saturating_sub(1);
+        minute.remaining = minute.remaining.saturating_sub(cost);
         if route.write() {
-            self.writes.remaining = self.writes.remaining.saturating_sub(1);
+            self.writes.remaining = self.writes.remaining.saturating_sub(cost);
         }
         Ok(())
     }
@@ -163,6 +202,9 @@ impl Windows {
                 ("rpm", _) | (_, Some(60)) => &mut *minute,
                 _ => continue,
             };
+            if let (Some(q), Some(w @ (1 | 60))) = (policy.and_then(|p| number(p, "q")), width) {
+                bucket.policy = Some((q, Duration::from_secs(w)));
+            }
             bucket.update(now, left, reset, rejected);
             parsed = true;
             exhausted |= left == 0;
@@ -257,7 +299,7 @@ mod tests {
         let limits = Limits::default();
         let clone = limits.clone();
         limits
-            .observe(Submit, &headers(r#""rps";r=3;t=1, "rpm";r=21;t=30"#), false)
+            .observe(Submit, &headers(r#""rps";r=8;t=1, "rpm";r=21;t=30"#), false)
             .unwrap();
         assert!(clone.allows(Submit));
         assert!(clone.allows(TradingRead));
@@ -277,6 +319,34 @@ mod tests {
         limits.take(Cancel).unwrap();
         assert!(clone.allows(Cancel));
         assert!(clone.allows(Other));
+    }
+
+    #[test]
+    fn weighted_submit_leaves_five_writes_and_twenty_minute_tokens() {
+        let now = Instant::now();
+        let mut w = Windows::default();
+        let mut h = headers(r#""rps";r=10;t=1, "rpm";r=30;t=20"#);
+        h.insert(
+            "ratelimit-policy",
+            r#""rps";q=40;w=1, "rpm";q=500;w=60"#.parse().unwrap(),
+        );
+        w.observe(Submit, &h, false, now).unwrap();
+        assert!(w.take_units(Submit, now, 6).is_err());
+        w.take_units(Submit, now, 5).unwrap();
+        assert!(w.take(Submit, now).is_err());
+        for _ in 0..5 {
+            w.take(Cancel, now).unwrap();
+        }
+        assert!(w.take(Cancel, now).is_err());
+        let next = now + Duration::from_secs(1);
+        assert!(w.take(Submit, next).is_err());
+        w.take(Cancel, next).unwrap();
+        let reset = now + Duration::from_secs(21);
+        for n in [15, 15, 5] {
+            w.take_units(Submit, reset, n).unwrap();
+        }
+        assert!(w.take(Submit, reset).is_err());
+        w.take(Cancel, reset).unwrap();
     }
 
     #[test]

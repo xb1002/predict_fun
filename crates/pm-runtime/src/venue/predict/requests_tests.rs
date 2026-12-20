@@ -133,7 +133,13 @@ async fn server(session: &mut Session) -> Server {
                 }
                 if s.cancel_blocked.load(Ordering::SeqCst) { gate.acquire().await.unwrap().forget(); }
                 let mut value = json!({"success":true,"removed":[],"noop":[],"rejected":[]});
-                value[s.removal.lock().unwrap().as_str()] = body["data"]["ids"].clone();
+                if *s.removal.lock().unwrap()=="mixed" {
+                    let ids=body["data"]["ids"].as_array().unwrap();
+                    assert_eq!(ids.len(),5);
+                    value=json!({"success":true,"removed":[ids[3],ids[0]],"noop":[ids[1],ids[3]],"rejected":[ids[2]]});
+                }else{
+                    value[s.removal.lock().unwrap().as_str()] = body["data"]["ids"].clone();
+                }
                 Json(value).into_response()
             }
         }))
@@ -2662,4 +2668,46 @@ async fn cancel_failures_do_not_compound_or_wait_for_read_recovery() {
     );
     assert!(!s.retry.due());
     assert_eq!(s.submit_block_reason(true, "456"), None);
+}
+
+#[tokio::test]
+async fn one_cancel_token_handles_five_quotes_with_per_id_outcomes() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    let (mut maker, market) = five_quotes(&mut s).await;
+    *server.state.removal.lock().unwrap() = "mixed".into();
+    let mut h = reqwest::header::HeaderMap::new();
+    h.insert(
+        "ratelimit",
+        r#""rps";r=1;t=1, "rpm";r=20;t=48"#.parse().unwrap(),
+    );
+    s.rest.limits.observe(Route::Submit, &h, false).unwrap();
+    s.sync_quotes(&mut maker, true).unwrap();
+    assert!(!s.rest.limits.allows(Route::Cancel));
+    let done = until(&mut s, |s| s.requests.is_empty()).await;
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(s.pending_cancel_results, 0);
+    assert_eq!(done.len(), 1);
+    let commands = s.drain_commands();
+    assert_eq!(commands.len(), 10);
+    assert_eq!(
+        commands[5..]
+            .iter()
+            .map(|c| c.reason.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "removed",
+            "noop_pending_terminal",
+            "locked",
+            "unknown",
+            "unknown"
+        ]
+    );
+    assert_eq!(done[0].client_order_id, commands[0].client_order_id);
+    assert_eq!(
+        s.snapshot(&market, pm_market_data::time::now_ns())
+            .unwrap()
+            .pending_yes_qty,
+        20.
+    );
 }

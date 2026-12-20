@@ -225,6 +225,17 @@ impl PredictRest {
     ) -> Result<(StatusCode, Value)> {
         let route = Route::new(&method, path);
         self.limits.take(route)?;
+        self.request_admitted(method, path, query, body).await
+    }
+
+    async fn request_admitted(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+        body: Option<&Value>,
+    ) -> Result<(StatusCode, Value)> {
+        let route = Route::new(&method, path);
         let private_read = method == Method::GET && path != "/auth/message";
         let retryable_request = method == Method::GET || matches!(path, "/auth" | "/orders/remove");
         let mut request = self
@@ -802,49 +813,65 @@ impl PredictRest {
             !order_id.is_empty() && order_id.len() <= 128,
             "Invalid Predict removal id"
         );
-        telemetry::scope(vec![order_id.into()], "cancel", async {
+        self.limits.take(Route::Cancel)?;
+        Ok(self.remove_admitted(vec![order_id.to_owned()]).await?[0])
+    }
+
+    // Session 在写入撤单派发证据前已取得一次请求许可，整批只扣一次。
+    pub(super) async fn remove_admitted(&self, ids: Vec<String>) -> Result<Vec<Removal>> {
+        ensure!(
+            (1..=100).contains(&ids.len())
+                && ids.iter().all(|id| !id.is_empty() && id.len() <= 128),
+            "Invalid Predict removal ids"
+        );
+        telemetry::scope(ids.clone(), "cancel", async {
             let (status, body) = self
-                .request(
+                .request_admitted(
                     Method::POST,
                     "/orders/remove",
                     &[],
-                    Some(&json!({"data":{"ids":[order_id]}})),
+                    Some(&json!({"data":{"ids":ids}})),
                 )
                 .await?;
-            if !status.is_success() || body["success"] != true {
-                telemetry::business(order_id, "unknown");
-                return Ok(Removal::Unknown);
-            }
-            let mut found = None;
-            for (key, outcome) in [
-                ("removed", Removal::Removed),
-                ("noop", Removal::Noop),
-                ("rejected", Removal::Locked),
-            ] {
-                let rows = body[key]
-                    .as_array()
-                    .ok_or_else(|| anyhow::anyhow!("Predict removal schema invalid"))?;
-                for id in rows {
-                    let id = id
-                        .as_str()
-                        .ok_or_else(|| anyhow::anyhow!("Predict removal id invalid"))?;
-                    if id == order_id {
-                        ensure!(found.is_none(), "Predict removal result conflicting");
-                        found = Some(outcome);
+            let mut results = vec![Removal::Unknown; ids.len()];
+            if status.is_success() && body["success"] == true {
+                let mut by_id = std::collections::HashMap::new();
+                for (key, outcome) in [
+                    ("removed", Removal::Removed),
+                    ("noop", Removal::Noop),
+                    ("rejected", Removal::Locked),
+                ] {
+                    for row in body[key]
+                        .as_array()
+                        .ok_or_else(|| anyhow::anyhow!("Predict removal schema invalid"))?
+                    {
+                        let id = row
+                            .as_str()
+                            .ok_or_else(|| anyhow::anyhow!("Predict removal id invalid"))?;
+                        by_id
+                            .entry(id)
+                            .and_modify(|v| *v = Removal::Unknown)
+                            .or_insert(outcome);
+                    }
+                }
+                for (id, result) in ids.iter().zip(&mut results) {
+                    if let Some(value) = by_id.get(id.as_str()) {
+                        *result = *value;
                     }
                 }
             }
-            let result = found.unwrap_or(Removal::Unknown);
-            telemetry::business(
-                order_id,
-                match result {
-                    Removal::Removed => "removed",
-                    Removal::Noop => "noop",
-                    Removal::Locked => "locked",
-                    Removal::Unknown => "unknown",
-                },
-            );
-            Ok(result)
+            for (id, result) in ids.iter().zip(&results) {
+                telemetry::business(
+                    id,
+                    match result {
+                        Removal::Removed => "removed",
+                        Removal::Noop => "noop",
+                        Removal::Locked => "locked",
+                        Removal::Unknown => "unknown",
+                    },
+                );
+            }
+            Ok(results)
         })
         .await
     }
