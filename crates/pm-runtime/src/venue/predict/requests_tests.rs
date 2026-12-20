@@ -3025,3 +3025,81 @@ async fn frozen_after_last_reservation_rejects_unsent_ladder() {
     assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
     assert_eq!(s.inflight_counts("456"), [0, 0]);
 }
+
+#[tokio::test]
+async fn stalled_removal_stops_only_its_market_and_late_removed_releases_immediately() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    *server.state.removal.lock().unwrap() = "removed".into();
+    server.state.cancel_blocked.store(true, Ordering::SeqCst);
+    let (mut maker, ctx) = five_quotes(&mut s).await;
+    s.enable_ladder();
+    s.sync_quotes(&mut maker, true).unwrap();
+    until(&mut s, |_| server.state.cancels.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(s.submit_block_reason(true, "456"), None);
+    let (mut q, _) = intent(&s, "456", 5.);
+    q.post_only = true;
+    q.limit_price = Some(0.45);
+    let (_, denied) = s.start_submit(&q, &ctx).unwrap();
+    assert!(denied.is_none());
+    until(&mut s, |s| s.has_prepared_quotes()).await;
+    for gate in s.cancel_backoff.values_mut() {
+        if let CancelGate::InFlight(start, _) = gate {
+            *start -= Duration::from_millis(600);
+        }
+    }
+    assert_eq!(s.submit_block_reason(true, "789"), None);
+    assert_eq!(
+        s.submit_block_reason(true, "456"),
+        Some("predict_cancel_unresolved")
+    );
+    s.dispatch_ladder(|_| Some((i64::MAX, 10))).unwrap();
+    assert_eq!(
+        s.poll().await.unwrap()[0].reason,
+        "predict_cancel_unresolved"
+    );
+    assert_eq!(s.inflight_counts("456"), [5, 0]);
+    server.cancel_gate.add_permits(1);
+    assert_eq!(until(&mut s, |s| s.requests.is_empty()).await.len(), 5);
+    assert_eq!(s.submit_block_reason(true, "456"), None);
+    assert_eq!(
+        s.snapshot(&ctx, pm_market_data::time::now_ns())
+            .unwrap()
+            .pending_yes_qty,
+        0.
+    );
+    assert_eq!(s.inflight_counts("456"), [5, 0]);
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn timed_out_removal_keeps_exposure_and_retries_the_batch() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    *server.state.removal.lock().unwrap() = "removed".into();
+    server.state.cancel_blocked.store(true, Ordering::SeqCst);
+    let (mut maker, ctx) = five_quotes(&mut s).await;
+    s.sync_quotes(&mut maker, true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), s.wait_for_activity())
+        .await
+        .unwrap();
+    assert!(s.poll_requests().unwrap().is_empty());
+    assert_eq!(s.failed_cancels.len(), 5);
+    assert_eq!(
+        s.snapshot(&ctx, pm_market_data::time::now_ns())
+            .unwrap()
+            .pending_yes_qty,
+        25.
+    );
+    assert_eq!(
+        s.submit_block_reason(true, "456"),
+        Some("predict_cancel_unresolved")
+    );
+    server.state.cancel_blocked.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    s.dispatch_due_cancels().unwrap();
+    let updates = until(&mut s, |s| s.requests.is_empty()).await;
+    assert_eq!(updates.len(), 5);
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 2);
+    assert_eq!(s.submit_block_reason(true, "456"), None);
+}

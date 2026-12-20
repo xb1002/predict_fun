@@ -2202,17 +2202,23 @@ impl Session {
         maker_buy: bool,
         market: &str,
     ) -> Option<&'static str> {
+        let in_market = |id: &String| {
+            self.assembly.state.records().get(id).is_some_and(|r| {
+                !terminal(r.status)
+                    && r.details
+                        .as_ref()
+                        .is_some_and(|d| d.intent.market_id == market)
+            })
+        };
         if maker_buy && self.maker_balance_rejected_at.is_some() {
             Some("predict_collateral_pending")
         } else if maker_buy
-            && self.failed_cancels.iter().any(|id| {
-                self.assembly.state.records().get(id).is_some_and(|r| {
-                    !terminal(r.status)
-                        && r.details
-                            .as_ref()
-                            .is_some_and(|d| d.intent.market_id == market)
-                })
-            })
+            && (self.failed_cancels.iter().any(in_market)
+                || self.cancel_backoff.iter().any(|(id, gate)| {
+                    // 半秒还没有撤单结果时先停同市场新单，仍接收本次 HTTP 回执。
+                    matches!(gate, requests::CancelGate::InFlight(start, _) if start.elapsed() >= Duration::from_millis(500))
+                        && in_market(id)
+                }))
         {
             Some("predict_cancel_unresolved")
         } else if !self.rest.limits.allows(Route::Submit) {
@@ -2411,7 +2417,7 @@ impl Session {
                 !matches!(
                     self.cancel_backoff.get(&r.client_order_id),
                     Some(
-                        requests::CancelGate::InFlight(_)
+                        requests::CancelGate::InFlight(..)
                             | requests::CancelGate::Verifying { .. }
                             | requests::CancelGate::Checking
                     )

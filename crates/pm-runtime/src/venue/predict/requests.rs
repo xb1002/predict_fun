@@ -14,7 +14,7 @@ const COMMAND_CAPACITY: usize = 2 * MAX_REMOVALS;
 const INVALID_ORDER: &str = "preparation_expired_or_invalid";
 
 pub(super) enum CancelGate {
-    InFlight(Option<Box<WalletEvent>>),
+    InFlight(Instant, Option<Box<WalletEvent>>),
     Verifying { at: Instant },
     Checking,
     Reconcile(Instant),
@@ -859,7 +859,7 @@ impl Session {
                     .context("Predict cancel command missing for active order")?;
                 self.publish_command(command.clone())?;
                 self.cancel_backoff
-                    .insert((*id).clone(), CancelGate::InFlight(None));
+                    .insert((*id).clone(), CancelGate::InFlight(now, None));
                 venue_ids.push(
                     command
                         .venue_order_id
@@ -910,7 +910,7 @@ impl Session {
         if matches!(
             self.cancel_backoff.get(id),
             Some(
-                CancelGate::InFlight(_)
+                CancelGate::InFlight(..)
                     | CancelGate::Verifying { .. }
                     | CancelGate::Checking
                     | CancelGate::Reconcile(_)
@@ -1010,7 +1010,7 @@ impl Session {
             && (filled.is_none() || filled == Some(integer(&d.filled_wei)?))
             && market.as_ref().is_none_or(|m| m == &d.intent.market_id)
             && info["quoteType"].as_str().is_none_or(|s| s == side);
-        if let Some(CancelGate::InFlight(early)) = self.cancel_backoff.get_mut(id) {
+        if let Some(CancelGate::InFlight(_, early)) = self.cancel_backoff.get_mut(id) {
             // 乱序回报里只要有一条与本地冲突，就优先复核它。
             if early.is_none() || !clean {
                 *early = Some(Box::new(event.clone()));
@@ -1344,7 +1344,7 @@ impl Session {
                             // 早到的 WS 撤单终态已在 InFlight 中，不能重新占用笔数。
                             if !matches!(
                                 self.cancel_backoff.get(&id),
-                                Some(CancelGate::InFlight(Some(_)))
+                                Some(CancelGate::InFlight(_, Some(_)))
                             ) && let Some(d) = &self.assembly.state.records()[&id].details
                             {
                                 self.removed_quotes.insert(
@@ -1395,7 +1395,7 @@ impl Session {
                         let record = self.assembly.state.records().get(&id);
                         if record.is_none_or(|r| terminal(r.status)) {
                             self.cancel_backoff.remove(&id);
-                        } else if let Some(CancelGate::InFlight(Some(event))) = previous {
+                        } else if let Some(CancelGate::InFlight(_, Some(event))) = previous {
                             updates.extend(self.apply_execution_event(&event)?);
                         } else if matches!(
                             self.cancel_backoff.get(&id),

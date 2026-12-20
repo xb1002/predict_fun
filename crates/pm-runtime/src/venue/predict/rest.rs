@@ -245,6 +245,10 @@ impl PredictRest {
             .request(method, format!("{}/v1{path}", self.base))
             .headers(self.headers.clone())
             .query(query);
+        if route == Route::Cancel {
+            // 给停机清理留出重试时间，超时按结果未知处理，不能释放余量。
+            request = request.timeout(Duration::from_secs(1));
+        }
         if let Some(body) = body {
             request = request.json(body);
         }
