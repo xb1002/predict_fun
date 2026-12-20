@@ -413,6 +413,7 @@ impl Session {
         }
         // 逐笔整数预留可能冻结账户，整批未发送的订单也必须沿正常拒单路径释放。
         let ready = self.ready(pm_market_data::time::now_ns());
+        self.pending_submit_batches += 1;
         let rest = self.rest.clone();
         self.requests.spawn(async move {
             let results = super::super::rest::with_input(received, async {
@@ -1247,6 +1248,7 @@ impl Session {
                     }
                 }
                 Response::Submitted(results) => {
+                    self.pending_submit_batches -= 1;
                     for (identity, result) in results {
                         let id = &identity.client_order_id;
                         let awaiting_submission = self

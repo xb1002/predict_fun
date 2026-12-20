@@ -223,6 +223,23 @@ fn recheck_quotes(
     Ok(())
 }
 
+fn shutdown_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
+            tokio::select! {
+                _ = terminate.recv() => Ok(()),
+                _ = interrupt.recv() => Ok(()),
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    Ok(tokio::signal::ctrl_c())
+}
+
 pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> {
     ensure!(
         config.venue == crate::config::Venue::Predict,
@@ -241,6 +258,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         sources: assembly,
     } = crate::live::RuntimeInputs::load(&config)?;
     let mut input_health = crate::health::InputHealth::from_config(&data);
+    // 恢复旧单前即订阅，启动和预热期间的停止请求也要进入撤单清理。
+    let stop_request = shutdown_signal()?;
+    tokio::pin!(stop_request);
     let _state_lock = observation::initialize_state(&config)?;
     super::maintenance::begin(&config)?;
     // 先接流，再预热：模型等待期间不能错过开盘样本和价格历史。
@@ -323,8 +343,17 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
     let mut completed_run = None;
     let mut dispatch_contexts = BTreeMap::<String, serde_json::Value>::new();
     let result=async {
-        crate::warmup::prepare(&mut pricing,&config,pm_market_data::time::now_ns()).await?;
-        if factor_service.is_some(){crate::warmup::prepare_factor_history(&config,&app,pm_market_data::time::now_ns()).await?;}
+        let stopped = tokio::select! {
+            biased;
+            result = &mut stop_request => { result?; true },
+            result = async {
+                crate::warmup::prepare(&mut pricing, &config, pm_market_data::time::now_ns()).await?;
+                if factor_service.is_some() {
+                    crate::warmup::prepare_factor_history(&config, &app, pm_market_data::time::now_ns()).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            } => { result?; false },
+        };
         let run_id=format!("predict-{}-{}",config.trader_id,pm_market_data::time::now_ns());
         let mut settings=restored.unwrap_or(pm_control::Settings {schema_version:1,revision:0,trader_id:config.trader_id.clone(),symbol:config.symbol.clone(),strategy_name:config.strategy_name.clone(),strategy:pm_control::canonical(&config.strategy_name,config.strategy.clone())?,gtc:Some(pm_control::GtcSettings{cancel_mode:config.gtc_cancel_mode,cancel_after_ms:config.gtc_cancel_after_ms,cancel_retry_interval_ms:config.gtc_cancel_retry_interval_ms}),order_submission_enabled:config.order_submission_enabled && execution.as_ref().is_some_and(|s|!s.dry_run()),applied_at_ns:pm_market_data::time::now_ns(),request:None,restart_source:None});
         settings.order_submission_enabled &= execution.as_ref().is_some_and(|s| !s.dry_run());
@@ -352,13 +381,10 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         let mut metrics=pm_nautilus::metrics::Metrics::new(config.observability.enabled);
         let mut health_window_start=pm_market_data::time::now_ns();
         let mut last_health=Instant::now()-Duration::from_secs(config.observability.window_seconds);
-        // 保留订阅，避免处理行情或维护回复期间到达的 SIGINT 被下一轮订阅遗漏。
-        let stop_request=tokio::signal::ctrl_c();
-        tokio::pin!(stop_request);
         let mut waiting_bars = VecDeque::new();
         let mut backfill = tokio::task::JoinSet::<Result<BarHistory>>::new();
         loop {
-            if seconds.is_some_and(|s|started.elapsed()>=Duration::from_secs(s)){break;}
+            if stopped || seconds.is_some_and(|s|started.elapsed()>=Duration::from_secs(s)){break;}
             let mut control = None;
             let quote_deadline = markets.values()
                 .filter_map(|child| child.maker.ladder_quote.as_ref().map(|q| q.0))
@@ -688,6 +714,13 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 }
             }
             if let Some(session)=&mut execution {
+                // 行情和停止信号可能同时就绪。批量派发前再检查一次，保留主循环的公平调度。
+                if session.has_prepared_quotes()
+                    && let Some(result) = futures_util::FutureExt::now_or_never(stop_request.as_mut())
+                {
+                    result?;
+                    break;
+                }
                 session.dispatch_ladder(|id| {
                     if repairing || !settings.order_submission_enabled {return None;}
                     let child=markets.get(id)?;
@@ -698,11 +731,13 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
             }
         }
         if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"run_stopped","run_id":run_id,"timestamp_ns":pm_market_data::time::now_ns(),"cancel_open_orders":true}))?;}
-        if let (Some(r),Some(s))=(&recorder,&mut execution) {
-            let canceled=s.cancel_all().await;
+        if let Some(s) = &mut execution {
+            let canceled = s.cancel_all().await;
             record_commands(s)?;
             canceled?;
-            economics.record(r,&config,&run_id,&mut s.account,&mut s.assembly.state,pm_market_data::time::now_ns())?;
+            if let Some(r) = &recorder {
+                economics.record(r,&config,&run_id,&mut s.account,&mut s.assembly.state,pm_market_data::time::now_ns())?;
+            }
         }
         if let Some(t)=&mut transport {t.close()?;}
         if let Some(r)=&mut recorder {r.close()?;}
@@ -710,7 +745,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         println!("{}",serde_json::json!({"venue":"predict","run_id":run_id,"decisions":decisions,"candidates":candidates,"execution_available":execution.is_some(),"health":app.health()}));
         Ok(())
     }.await;
-    let cancel = if let Some(session) = &mut execution {
+    let cancel = if completed_run.is_none()
+        && let Some(session) = &mut execution
+    {
         session.cancel_all().await.map(|_| ())
     } else {
         Ok(())
@@ -938,6 +975,36 @@ mod tests {
     use super::super::common;
     use super::*;
     use pm_contracts::{Outcome, Strategy};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_and_sigint_survive_until_the_next_poll() -> Result<()> {
+        use std::process::Command;
+
+        // 隔离真实信号，避免安装的进程级处理器影响并行测试。
+        if std::env::var_os("PM_PREDICT_SIGNAL_TEST_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env("PM_PREDICT_SIGNAL_TEST_CHILD", "1")
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return Ok(());
+        }
+        for signal in ["-TERM", "-INT"] {
+            let stop = shutdown_signal()?;
+            let sent = Command::new("kill")
+                .args([signal, &std::process::id().to_string()])
+                .status()?;
+            assert!(sent.success());
+            tokio::time::timeout(Duration::from_secs(2), stop).await??;
+        }
+        Ok(())
+    }
 
     #[test]
     fn v2_order_updates_reuse_fair_without_moving_the_deadline() {

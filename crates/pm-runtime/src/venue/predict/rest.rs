@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 pub(super) const MAX_REMOVALS: usize = 100;
+pub(super) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 tokio::task_local! { static INPUT_RECEIVED: Option<u64>; }
 
@@ -207,7 +208,7 @@ impl PredictRest {
         Ok(Self {
             limits: Limits::default(),
             client: Client::builder()
-                .timeout(Duration::from_secs(10))
+                .timeout(HTTP_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|_| anyhow::anyhow!("Predict HTTP client initialization failed"))?,

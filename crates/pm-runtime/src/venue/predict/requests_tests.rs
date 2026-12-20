@@ -62,6 +62,7 @@ async fn server(session: &mut Session) -> Server {
     let cancel_gate = Arc::new(Semaphore::new(0));
     let get_gate = Arc::new(Semaphore::new(0));
     let sg = submit_gate.clone();
+    let batch_gate = submit_gate.clone();
     let cg = cancel_gate.clone();
     let gg = get_gate.clone();
     let auth_gate = get_gate.clone();
@@ -112,8 +113,10 @@ async fn server(session: &mut Session) -> Server {
                 (axum::http::StatusCode::CREATED, Json(json!({"success":true,"data":{"code":"OK","orderId":id,"orderHash":hash}}))).into_response()
             }
         }))
-        .route("/v1/orders/batch",post(|State(s): State<Arc<Http>>,Json(body):Json<Value>| async move {
+        .route("/v1/orders/batch",post(move |State(s): State<Arc<Http>>,Json(body):Json<Value>| {
+            let gate = batch_gate.clone(); async move {
             s.batches.fetch_add(1,Ordering::SeqCst);
+            if s.submit_blocked.load(Ordering::SeqCst) { gate.acquire().await.unwrap().forget(); }
             let mut rows=Vec::new();
             let mut previous=0;
             for (i,order) in body["data"].as_array().unwrap().iter().enumerate(){
@@ -131,7 +134,7 @@ async fn server(session: &mut Session) -> Server {
                 }
             }
             Json(json!({"success":true,"data":rows}))
-        }))
+        }}))
         .route("/v1/orders/{hash}", get(|Path(hash): Path<String>, State(s): State<Arc<Http>>| async move {
             s.gets.fetch_add(1, Ordering::SeqCst);
             let Some(mut order) = s.lookup.lock().unwrap().clone() else {
@@ -2121,6 +2124,31 @@ async fn shutdown_resolves_unknown_post_by_hash_and_waits_for_terminal() {
             assert_eq!(server.state.cancels.load(Ordering::SeqCst), 0);
         }
     }
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_slow_batch_post_and_removes_it_without_ws() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    *server.state.removal.lock().unwrap() = "removed".into();
+    server.state.submit_blocked.store(true, Ordering::SeqCst);
+    let mut existing = s.assembly.state.records()["c-1"].clone();
+    existing.details.as_mut().unwrap().intent.post_only = true;
+    s.assembly.state.append(&existing).unwrap();
+    s.enable_ladder();
+    five_quotes(&mut s).await;
+    s.dispatch_ladder(|_| Some((i64::MAX, 10))).unwrap();
+    until(&mut s, |_| server.state.batches.load(Ordering::SeqCst) == 1).await;
+    let delayed = async {
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        server.submit_gate.add_permits(1);
+    };
+    let (result, ()) = tokio::join!(s.cancel_all(), delayed);
+    result.unwrap();
+    assert_eq!(server.state.batches.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 2);
+    assert_eq!(s.assembly.state.active_records().count(), 0);
 }
 
 #[tokio::test]

@@ -35,6 +35,7 @@ pub struct Session {
     requests: tokio::task::JoinSet<requests::Response>,
     ladder: Option<requests::LadderQueue>,
     ready_request: Option<Result<requests::Response, tokio::task::JoinError>>,
+    pending_submit_batches: usize,
     pending_cancel_results: usize,
     command_updates: std::collections::VecDeque<pm_contracts::ExecutionCommandUpdate>,
     lock_deadlines: BTreeMap<String, (i64, Instant)>,
@@ -116,6 +117,7 @@ mod tests {
                 requests: Default::default(),
                 ready_request: None,
                 ladder: None,
+                pending_submit_batches: 0,
                 pending_cancel_results: 0,
                 command_updates: Default::default(),
                 lock_deadlines: Default::default(),
@@ -2092,6 +2094,7 @@ impl Session {
             requests: Default::default(),
             ready_request: None,
             ladder: None,
+            pending_submit_batches: 0,
             pending_cancel_results: 0,
             command_updates: Default::default(),
             lock_deadlines: Default::default(),
@@ -3473,18 +3476,25 @@ impl Session {
         self.start_cancels(&ids)?;
         // 缺号时先按哈希查原单，未知或矛盾结果再由 poll 升级为账户对账。
         self.check_due_cancels();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // 停机时 POST 可能尚未返回。先按哈希查单，保留接收最后一批订单号和重试撤单的时间。
+        let grace = Duration::from_secs(3);
+        let mut deadline = Instant::now() + super::rest::HTTP_TIMEOUT + grace;
         let mut updates = Vec::new();
         while Instant::now() < deadline {
-            if self.ready_recovery.is_some()
-                || self.cancel_backoff.values().any(|gate| {
-                    matches!(
-                        gate,
-                        requests::CancelGate::Verifying { .. }
-                            | requests::CancelGate::Checking
-                            | requests::CancelGate::Reconcile(_)
-                    )
-                })
+            if self.pending_submit_batches == 0 {
+                deadline = deadline.min(Instant::now() + grace);
+            }
+            // 挂单还在途中时，空的查单结果可能触发过早的全账户对账并中断清理。
+            if self.pending_submit_batches == 0
+                && (self.ready_recovery.is_some()
+                    || self.cancel_backoff.values().any(|gate| {
+                        matches!(
+                            gate,
+                            requests::CancelGate::Verifying { .. }
+                                | requests::CancelGate::Checking
+                                | requests::CancelGate::Reconcile(_)
+                        )
+                    }))
             {
                 updates.extend(
                     self.poll()
@@ -3508,10 +3518,16 @@ impl Session {
             if ids.is_empty() && self.requests.is_empty() {
                 break;
             }
-            let _ = tokio::time::timeout(Duration::from_millis(10), self.wait_for_activity()).await;
+            let interval = Duration::from_millis(10);
+            if self.ready_recovery.is_some() {
+                // 已到达的对账回报暂缓处理，避免 wait_for_activity 持续立即返回。
+                tokio::time::sleep(interval).await;
+            } else {
+                let _ = tokio::time::timeout(interval, self.wait_for_activity()).await;
+            }
         }
         ensure!(
-            ids.is_empty(),
+            ids.is_empty() && self.pending_submit_batches == 0,
             "Predict shutdown has unresolved cancellations; journal retained"
         );
         Ok(updates)
