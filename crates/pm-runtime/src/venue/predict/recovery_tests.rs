@@ -1615,3 +1615,71 @@ async fn first_fill_from_prior_session_waits_for_rest_and_retains_its_original_t
             .needs_verification(session.assembly.state.session_id)
     );
 }
+
+#[tokio::test]
+async fn canceled_maker_without_wallet_fills_recovers_once_from_timestamped_matches() {
+    let (mut session, _dir, submitted, _) = tests::capture_fixture();
+    let mut record = session.assembly.state.records()["c-1"].clone();
+    record.details.as_mut().unwrap().intent.post_only = true;
+    session.assembly.state.append(&record).unwrap();
+    let h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
+    session.account.freeze();
+    session.refresh().await.unwrap();
+    assert_eq!(session.assembly.state.account_records().count(), 0);
+    let executed = chrono::Utc::now() - chrono::Duration::seconds(2);
+    let fill = json!({
+        "settlementId":submitted["settlementId"],
+        "transactionHash":format!("0x{}","ee".repeat(32)),
+        "executedAt":executed.to_rfc3339(),
+        "priceExecuted":"962000000000000000",
+        "taker":{"hash":format!("0x{}","ab".repeat(32))},
+        "makers":[{"hash":submitted["orderHash"], "price":"962000000000000000",
+                   "quoteType":"Bid","amount":"1300000000000000000","fee":{"amount":"0","type":"COLLATERAL"}}]
+    });
+    let net = integer("1300000000000000000").unwrap();
+    let cash = integer("3749400000000000000").unwrap();
+    {
+        let mut r = h.remote.lock().unwrap();
+        r.matches = Some(vec![fill]);
+        r.absent = true;
+    }
+    // 同一笔成交先在 matches 出现，查单先缺失，随后累计量仍为零。
+    for _ in 0..2 {
+        session.refresh().await.unwrap();
+        assert!(session.assembly.state.market_needs_verification("123"));
+        assert_eq!(session.account.unresolved_orders.len(), 1);
+        assert!(
+            session
+                .account
+                .positions
+                .get("123")
+                .is_none_or(|p| p.is_zero())
+        );
+        h.remote.lock().unwrap().absent = false;
+    }
+    {
+        let mut r = h.remote.lock().unwrap();
+        r.closed.clear();
+        r.rest_position = net;
+        r.chain_position = net;
+        r.collateral = cash;
+    }
+    for _ in 0..2 {
+        session.refresh().await.unwrap();
+        let state = &session.assembly.state;
+        assert_eq!(state.account_records().count(), 1);
+        assert!(!state.market_needs_verification("123"));
+        let d = state.records()["c-1"].details.as_ref().unwrap();
+        assert_eq!(d.settlements.len(), 1);
+        let entry = d.settlements.values().next().unwrap();
+        assert_eq!(entry.economic_at_ns, executed.timestamp_nanos_opt());
+        assert!(entry.fact.as_ref().unwrap().is_maker);
+        assert_eq!(session.account.positions["123"], net);
+        assert_eq!(session.account.collateral, cash);
+        assert!(terminal(state.records()["c-1"].status));
+    }
+    let mut restored = Account::default();
+    restored.restore_baseline(&session.assembly.state).unwrap();
+    assert_eq!(restored.positions["123"], net);
+    assert_eq!(restored.collateral, cash);
+}

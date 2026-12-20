@@ -725,8 +725,16 @@ impl Account {
             let Some(hash) = record.order_hash.as_deref() else {
                 continue;
             };
-            let needs_match_recovery =
-                self.stream_fill_recovery_required || record.needs_match_recovery(state.session_id);
+            // 成交列表可能先于订单详情更新，已撤单也要保留这次复核。
+            let late_match = record.status == RecoveryStatus::Canceled
+                && changed_orders.contains(&hash.to_ascii_lowercase())
+                && record
+                    .details
+                    .as_ref()
+                    .is_some_and(|d| d.filled_wei == "0" && d.settlements.is_empty());
+            let needs_match_recovery = self.stream_fill_recovery_required
+                || late_match
+                || record.needs_match_recovery(state.session_id);
             if self.updated_at_ns > 0
                 && terminal(record.status)
                 && !changed_orders.contains(&hash.to_ascii_lowercase())
@@ -854,13 +862,18 @@ impl Account {
                                     .get(&fill.settlement_id)
                                     .and_then(|e| e.fact.clone());
                                 let fact = fill.fact.or(known);
-                                if fact.is_none()
-                                    || details
-                                        .settlements
-                                        .get(&fill.settlement_id)
-                                        .and_then(|e| e.economic_at_ns)
-                                        .is_none()
-                                {
+                                // 断流可能漏掉全部 WS 证据，仅在整单数量闭合时采用交易所的逐笔时间。
+                                let timestamp_ns = details
+                                    .settlements
+                                    .get(&fill.settlement_id)
+                                    .and_then(|e| e.economic_at_ns)
+                                    .or_else(|| {
+                                        fill.executed_at_ns.filter(|t| {
+                                            coverage_complete
+                                                && (details.created_at_ns..=now).contains(t)
+                                        })
+                                    });
+                                if fact.is_none() || timestamp_ns.is_none() {
                                     let (next, update) = super::settlement::quarantine(
                                         &current,
                                         &fill.settlement_id,
@@ -880,10 +893,7 @@ impl Account {
                                 let event = super::settlement::Event {
                                     source: super::settlement::Source::Venue,
                                     session: 0,
-                                    timestamp_ns: details
-                                        .settlements
-                                        .get(&fill.settlement_id)
-                                        .and_then(|e| e.economic_at_ns),
+                                    timestamp_ns,
                                     settlement_id: fill.settlement_id,
                                     order_id: order.id.clone(),
                                     order_hash: hash.to_owned(),
@@ -1067,7 +1077,24 @@ impl Account {
                     state.append(&next)?;
                 }
             } else {
-                if !terminal(record.status) {
+                if late_match {
+                    let (next, update) = super::settlement::quarantine(
+                        &record,
+                        "",
+                        "matched canceled order missing venue details",
+                        state.session_id,
+                        now,
+                    )?;
+                    if next != record {
+                        self.projection_invalid = true;
+                        state.append(&next)?;
+                        updates.push(update);
+                    }
+                }
+                if !terminal(record.status)
+                    || late_match
+                    || record.needs_match_recovery(state.session_id)
+                {
                     unresolved_remote_fill = true;
                     self.unresolved_orders
                         .entry(hash.to_ascii_lowercase())
@@ -1861,6 +1888,7 @@ fn validate_retired_matches(
 struct RecoveredMatchFill {
     settlement_id: String,
     gross_shares: U256,
+    executed_at_ns: Option<i64>,
     fee: FillFee,
     fact: Option<super::settlement::Fact>,
 }
@@ -1941,6 +1969,11 @@ fn recover_match_fills(
         let fill = RecoveredMatchFill {
             settlement_id,
             gross_shares,
+            executed_at_ns: row["executedAt"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .and_then(|t| t.timestamp_nanos_opt())
+                .filter(|t| *t > 0),
             fee: FillFee {
                 amount: fee_amount,
                 asset: fee_asset,
