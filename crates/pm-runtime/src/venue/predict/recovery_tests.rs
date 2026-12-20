@@ -892,6 +892,8 @@ async fn external_orders_reserve_partial_remainders_survive_restart_and_are_not_
             )
             .unwrap();
         assert_eq!(s.pending_yes_qty, pending);
+        assert_eq!(session.inflight_counts("123"), [1, 0]);
+        assert_eq!(session.inflight_counts("124"), [0, 0]);
         assert!((s.free_collateral - cash).abs() < 1e-10);
         assert!(s.opening_allowed);
         let mut restored = Account::default();

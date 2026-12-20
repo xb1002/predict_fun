@@ -2920,3 +2920,43 @@ async fn ladder_rechecks_a_lower_slot_limit_in_submission_order() {
     prices.sort_by(f64::total_cmp);
     assert_eq!(prices, [0.36, 0.37]);
 }
+
+#[tokio::test]
+async fn two_replacements_exhaust_the_slot_limit_until_a_terminal_or_timeout() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    *server.state.removal.lock().unwrap() = "removed".into();
+    s.enable_ladder();
+    for wave in 1..=2 {
+        let (mut maker, _) = five_quotes(&mut s).await;
+        s.dispatch_ladder(|_| Some((i64::MAX, 10))).unwrap();
+        let mut updates = s.poll().await.unwrap();
+        updates.extend(until(&mut s, |s| s.requests.is_empty()).await);
+        for update in updates {
+            maker.apply_order_update(&update).unwrap();
+            s.observe_quote_id(&mut maker, &update);
+        }
+        s.sync_quotes(&mut maker, true).unwrap();
+        let ended = until(&mut s, |s| s.requests.is_empty()).await;
+        assert_eq!(ended.len(), 5);
+        assert_eq!(s.inflight_counts("456"), [5 * wave, 0]);
+    }
+    let (_, market) = five_quotes(&mut s).await;
+    s.dispatch_ladder(|_| Some((i64::MAX, 10))).unwrap();
+    let denied = s.poll().await.unwrap();
+    assert_eq!(
+        denied
+            .iter()
+            .filter(|u| u.reason == "maker_inflight_limit")
+            .count(),
+        5
+    );
+    assert_eq!(
+        s.snapshot(&market, pm_market_data::time::now_ns())
+            .unwrap()
+            .pending_yes_qty,
+        0.
+    );
+    assert_eq!(server.state.batches.load(Ordering::SeqCst), 2);
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 2);
+}

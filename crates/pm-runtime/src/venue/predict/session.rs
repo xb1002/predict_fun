@@ -2157,6 +2157,24 @@ impl Session {
                 add(d.intent.outcome);
             }
         }
+        // 与净仓快照一致，账户上同市场的其他买单占笔数，但本会话不撤外部订单。
+        for (hash, order) in &self.account.orders {
+            if order.status != "OPEN"
+                || order.side() != 0
+                || order.market_id.to_string() != market
+                || self.assembly.state.by_hash.contains(hash)
+            {
+                continue;
+            }
+            for outcome in [Outcome::Yes, Outcome::No] {
+                if Self::token_id(&self.markets, &self.assembly.state, market, outcome).as_deref()
+                    == Some(order.token_id())
+                {
+                    add(outcome);
+                    break;
+                }
+            }
+        }
         for (m, side, outcome, _) in self.preparing_quotes.values() {
             if m == market && *side == OrderSide::Buy {
                 add(*outcome);
@@ -3060,6 +3078,20 @@ impl Session {
         Ok(())
     }
 
+    fn token_id(
+        markets: &BTreeMap<String, ExecutionMarket>,
+        state: &super::execution_state::PredictExecutionState,
+        market_id: &str,
+        outcome: Outcome,
+    ) -> Option<String> {
+        markets
+            .get(market_id)
+            .map(|m| m.token(outcome).to_string())
+            .or_else(|| {
+                state.market_tokens.get(market_id)?[usize::from(outcome == Outcome::No)].clone()
+            })
+    }
+
     fn sync_balances(&mut self, changed_market: Option<&str>) -> Result<()> {
         for (market_id, ledger) in &mut self.ledgers {
             if changed_market.is_some_and(|id| id != market_id) {
@@ -3067,15 +3099,7 @@ impl Session {
                 continue;
             }
             let position = |outcome| -> Result<f64> {
-                let token = self
-                    .markets
-                    .get(market_id)
-                    .map(|m| m.token(outcome).to_string())
-                    .or_else(|| {
-                        self.assembly.state.market_tokens.get(market_id)?
-                            [usize::from(outcome == Outcome::No)]
-                        .clone()
-                    });
+                let token = Self::token_id(&self.markets, &self.assembly.state, market_id, outcome);
                 super::account::units(
                     token
                         .as_ref()
