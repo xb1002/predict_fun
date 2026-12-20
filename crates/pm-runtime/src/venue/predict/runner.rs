@@ -448,6 +448,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     }
                 }
                 let account_time = session.account.updated_at_ns;
+                let was_ready = session.ready(now);
                 let updates=session.poll().await?;
                 for id in session.take_released_slots() {
                     if let Some(child) = markets.get_mut(&id)
@@ -457,7 +458,8 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     }
                 }
                 // 账户快照已包含这批成交，先同步所有订单再复核，避免重复计算部分成交。
-                if !updates.is_empty() || session.account.updated_at_ns != account_time || session.has_prepared_quotes() {
+                if !updates.is_empty() || session.account.updated_at_ns != account_time || session.has_prepared_quotes()
+                    || (was_ready && !session.ready(pm_market_data::time::now_ns())) {
                     for update in &updates {
                         if let Some(child) = markets.get_mut(&update.market_id) {
                             let intent = session.assembly.state.records().get(&update.client_order_id)

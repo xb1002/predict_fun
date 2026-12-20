@@ -6,7 +6,10 @@ use pm_contracts::{OrderEventStatus, OrderSide};
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::{
+    sync::mpsc,
+    time::{Instant, timeout, timeout_at},
+};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
@@ -334,7 +337,8 @@ impl AccountStream {
     }
     pub fn spawn(url: String, api_key: Option<String>, jwt: String) -> Self {
         let (sender, receiver) = mpsc::channel(256);
-        tokio::spawn(run(url, api_key, jwt, sender));
+        // 交易所每 15 秒发送一次心跳。
+        tokio::spawn(run(url, api_key, jwt, sender, Duration::from_secs(30)));
         Self {
             receiver,
             pending: None,
@@ -365,7 +369,9 @@ async fn run(
     api_key: Option<String>,
     jwt: String,
     sender: mpsc::Sender<AccountStreamMessage>,
+    heartbeat_timeout: Duration,
 ) {
+    const HANDSHAKE: Duration = Duration::from_secs(10);
     let topic = format!("{TOPIC_PREFIX}{jwt}");
     let mut backoff = Duration::from_millis(250);
     loop {
@@ -379,8 +385,8 @@ async fn run(
             };
             request.headers_mut().insert("x-api-key", value);
         }
-        let connected = connect_async(request).await;
-        let Ok((mut socket, _)) = connected else {
+        let connected = timeout(HANDSHAKE, connect_async(request)).await;
+        let Ok(Ok((mut socket, _))) = connected else {
             if sender
                 .send(AccountStreamMessage::Disconnected)
                 .await
@@ -392,30 +398,37 @@ async fn run(
             backoff = (backoff * 2).min(Duration::from_secs(10));
             continue;
         };
-        backoff = Duration::from_millis(250);
         let frame = SubscribeFrame {
             method: "subscribe",
             request_id: 1,
             params: [topic.clone()],
         };
-        if socket
-            .send(Message::Text(
-                serde_json::to_string(&frame)
-                    .expect("subscription frame is serializable")
-                    .into(),
-            ))
-            .await
-            .is_err()
-        {
+        let mut deadline = Instant::now() + HANDSHAKE;
+        let subscribe = Message::Text(
+            serde_json::to_string(&frame)
+                .expect("subscription frame is serializable")
+                .into(),
+        );
+        if !matches!(
+            timeout_at(deadline, socket.send(subscribe)).await,
+            Ok(Ok(()))
+        ) {
             let _ = sender.send(AccountStreamMessage::Disconnected).await;
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(10));
             continue;
         }
         let mut acknowledged = false;
-        while let Some(message) = socket.next().await {
+        // 普通业务回报和 Ping 不能延长订阅或心跳截止时间。
+        while Instant::now() < deadline {
+            let message = tokio::select! {
+                _=sender.closed()=>return,
+                message=timeout_at(deadline,socket.next())=>message,
+            };
+            let Ok(Some(Ok(message))) = message else {
+                break;
+            };
             let received = crate::telemetry::Stamp::now();
-            let Ok(message) = message else { break };
             match message {
                 Message::Text(text) => {
                     if pm_market_data::sources::predict::reconnect_notice(&text) {
@@ -423,13 +436,18 @@ async fn run(
                     }
                     let Ok(value) = serde_json::from_str::<Value>(&text) else {
                         let _ = sender.send(AccountStreamMessage::InvalidPayload).await;
-                        continue;
+                        break;
                     };
                     if value.get("type").and_then(Value::as_str) == Some("R") {
                         if value.get("requestId").and_then(Value::as_u64) == Some(1)
                             && value.get("success").and_then(Value::as_bool) == Some(true)
                         {
+                            if acknowledged {
+                                continue;
+                            }
                             acknowledged = true;
+                            backoff = Duration::from_millis(250);
+                            deadline = Instant::now() + heartbeat_timeout;
                             if sender.send(AccountStreamMessage::Connected).await.is_err() {
                                 return;
                             }
@@ -445,9 +463,22 @@ async fn run(
                             "method": "heartbeat",
                             "data": value["data"]
                         });
-                        let _ = socket
-                            .send(Message::Text(heartbeat.to_string().into()))
-                            .await;
+                        let next = Instant::now() + heartbeat_timeout;
+                        if value["data"].is_null()
+                            || !matches!(
+                                timeout_at(
+                                    deadline,
+                                    socket.send(Message::Text(heartbeat.to_string().into()))
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            )
+                        {
+                            break;
+                        }
+                        if acknowledged {
+                            deadline = next;
+                        }
                         continue;
                     }
                     if value.get("type").and_then(Value::as_str) != Some("M")
@@ -474,21 +505,21 @@ async fn run(
                             {
                                 return;
                             }
+                            break;
                         }
                     }
                 }
                 Message::Ping(payload) => {
-                    let _ = socket.send(Message::Pong(payload)).await;
+                    if !matches!(
+                        timeout_at(deadline, socket.send(Message::Pong(payload))).await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
                 }
                 Message::Close(_) => break,
                 _ => {}
             }
-        }
-        if !acknowledged {
-            let _ = sender.send(AccountStreamMessage::Disconnected).await;
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(10));
-            continue;
         }
         if sender
             .send(AccountStreamMessage::Disconnected)
@@ -496,6 +527,10 @@ async fn run(
             .is_err()
         {
             return;
+        }
+        if !acknowledged {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(10));
         }
     }
 }
@@ -573,6 +608,52 @@ mod tests {
             event.kind,
             WalletEventKind::OrderTransactionUnknown
         ));
+    }
+
+    #[tokio::test]
+    async fn missing_heartbeat_forces_disconnect_and_fresh_subscription() {
+        let app = Router::new().route(
+            "/ws",
+            get(|upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(|mut socket| async move {
+                    socket.recv().await.unwrap().unwrap();
+                    socket
+                        .send(AxumMessage::Text(
+                            r#"{"type":"R","requestId":1,"success":true}"#.into(),
+                        ))
+                        .await
+                        .unwrap();
+                    // 仍有其他消息到达，但服务端没有发心跳也没有关闭连接。
+                    while socket
+                        .send(AxumMessage::Text(r#"{"type":"M","topic":"other"}"#.into()))
+                        .await
+                        .is_ok()
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (tx, mut rx) = mpsc::channel(8);
+        let client = tokio::spawn(run(
+            url,
+            None,
+            "fixture".into(),
+            tx,
+            Duration::from_millis(100),
+        ));
+        use AccountStreamMessage::{Connected, Disconnected};
+        for expected in [Connected, Disconnected, Connected] {
+            assert_eq!(
+                timeout(Duration::from_secs(2), rx.recv()).await.unwrap(),
+                Some(expected)
+            );
+        }
+        client.abort();
+        server.abort();
     }
 
     #[tokio::test]

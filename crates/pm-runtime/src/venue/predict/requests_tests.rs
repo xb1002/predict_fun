@@ -3103,3 +3103,29 @@ async fn timed_out_removal_keeps_exposure_and_retries_the_batch() {
     assert_eq!(server.state.cancels.load(Ordering::SeqCst), 2);
     assert_eq!(s.submit_block_reason(true, "456"), None);
 }
+
+#[tokio::test]
+async fn wallet_reconnect_without_reconciliation_still_blocks_new_quotes() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    *server.state.removal.lock().unwrap() = "removed".into();
+    let (mut maker, ctx) = five_quotes(&mut s).await;
+    s.account.stream_required = true;
+    s.account.stream_connected = true;
+    s.account_stream = Some(AccountStream::mock(vec![
+        AccountStreamMessage::Disconnected,
+        AccountStreamMessage::Connected,
+    ]));
+    assert!(s.poll().await.unwrap().is_empty());
+    assert!(!s.ready(pm_market_data::time::now_ns()));
+    let (mut q, _) = intent(&s, "456", 5.);
+    q.post_only = true;
+    assert_eq!(
+        s.start_submit(&q, &ctx).unwrap().1.unwrap().reason,
+        "account_not_ready"
+    );
+    s.sync_quotes(&mut maker, true).unwrap();
+    assert_eq!(until(&mut s, |s| s.requests.is_empty()).await.len(), 5);
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+    assert!(!s.ready(pm_market_data::time::now_ns()));
+}
