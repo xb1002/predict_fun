@@ -3001,3 +3001,27 @@ async fn shutdown_removes_a_full_batch_even_with_previous_observations_not_drain
     assert_eq!(session.drain_commands().len(), 2 * COMMAND_CAPACITY);
     assert_eq!(session.assembly.state.active_records().count(), 0);
 }
+
+#[tokio::test]
+async fn frozen_after_last_reservation_rejects_unsent_ladder() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    s.enable_ladder();
+    let _ = five_quotes(&mut s).await;
+    // 旧单 1.2506 + 五档 9.5，少 1 wei 时浮点的前置检查仍通过。
+    s.account.collateral = integer("10750599999999999999").unwrap();
+    s.account.recompute_available(&s.assembly.state).unwrap();
+    s.dispatch_ladder(|_| Some((i64::MAX, 10))).unwrap();
+    assert!(!s.account.ready);
+    let rejected = until(&mut s, |s| s.requests.is_empty()).await;
+    assert_eq!(
+        rejected
+            .iter()
+            .filter(|u| u.reason == "account_not_ready")
+            .count(),
+        5
+    );
+    assert_eq!(server.state.batches.load(Ordering::SeqCst), 0);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+    assert_eq!(s.inflight_counts("456"), [0, 0]);
+}

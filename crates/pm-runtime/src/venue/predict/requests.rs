@@ -411,13 +411,20 @@ impl Session {
         if batch.is_empty() {
             return;
         }
+        // 逐笔整数预留可能冻结账户，整批未发送的订单也必须沿正常拒单路径释放。
+        let ready = self.ready(pm_market_data::time::now_ns());
         let rest = self.rest.clone();
         self.requests.spawn(async move {
             let results = super::super::rest::with_input(received, async {
-                if deadline.is_some_and(|t| pm_market_data::time::now_ns() >= t) {
+                if !ready || deadline.is_some_and(|t| pm_market_data::time::now_ns() >= t) {
+                    let reason = if ready {
+                        "quote_retired_before_dispatch"
+                    } else {
+                        "account_not_ready"
+                    };
                     vec![
                         Submission::Rejected {
-                            reason: "quote_retired_before_dispatch".into()
+                            reason: reason.into()
                         };
                         batch.len()
                     ]

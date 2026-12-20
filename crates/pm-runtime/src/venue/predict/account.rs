@@ -664,7 +664,6 @@ impl Account {
         }
         let mut orders = BTreeMap::new();
         let mut external = 0;
-        let mut reserved = U256::ZERO;
         for order in open {
             remaining(&order)?;
             ensure!(
@@ -679,24 +678,6 @@ impl Account {
             );
             if state.record_by_hash(order.hash()).is_none() {
                 external += 1;
-            }
-            if order.side() == 0 {
-                let amount = integer(&order.amount)?;
-                let filled = integer(&order.amount_filled)?;
-                ensure!(
-                    amount > U256::ZERO && filled <= amount,
-                    "Predict open fill exceeds size"
-                );
-                let remaining = amount - filled;
-                let full = integer(order.maker_amount())?;
-                let value = full
-                    .checked_mul(remaining)
-                    .and_then(|v| v.checked_add(amount - U256::from(1)))
-                    .map(|v| v / amount)
-                    .ok_or_else(|| anyhow::anyhow!("Predict reserved balance overflow"))?;
-                reserved = reserved
-                    .checked_add(value)
-                    .ok_or_else(|| anyhow::anyhow!("Predict reserved collateral overflow"))?;
             }
         }
         // 空撤单可能被迟到的 REST 成交重新命中。只复制要更新的记录，保持日志顺序。
@@ -1129,10 +1110,6 @@ impl Account {
                     .values()
                     .any(|e| e.phase == super::settlement::Phase::Provisional)
             });
-        let staged = state
-            .account_records()
-            .filter_map(|r| r.details.as_ref())
-            .any(|d| !d.settlements.is_empty());
         let remote_for_adjustment = authoritative_positions.clone();
         self.reconcile_positions(
             authoritative_positions,
@@ -1201,15 +1178,8 @@ impl Account {
                 self.reconciliation_frozen = true;
             }
         }
-        if staged {
-            self.recompute_available(state)?;
-        } else {
-            self.free_collateral = units(
-                self.collateral
-                    .checked_sub(reserved)
-                    .context("Predict reserved collateral exceeds balance")?,
-            )?;
-        }
+        // REST 暂时查不到的本地订单仍可能成交，和日常派发共用同一套资金预留。
+        self.recompute_available(state)?;
         self.external_orders = external;
         if !pending {
             self.external_signals.retain(|_, ids| !ids.is_empty());

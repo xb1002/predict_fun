@@ -1702,3 +1702,64 @@ async fn canceled_maker_without_wallet_fills_recovers_once_from_timestamped_matc
     assert_eq!(restored.positions["123"], net);
     assert_eq!(restored.collateral, cash);
 }
+
+#[tokio::test]
+async fn missing_post_keeps_collateral_before_any_settlement() {
+    let (mut s, _dir, submitted, _) = tests::capture_fixture();
+    let h = harness(&mut s, submitted, None).await;
+    let mut r = s.assembly.state.records()["c-1"].clone();
+    r.status = RecoveryStatus::Unknown;
+    let d = r.details.as_mut().unwrap();
+    d.intent.post_only = true;
+    d.order_id = None;
+    d.order_status = pm_contracts::OrderEventStatus::Submitted;
+    d.pending_cancel = true;
+    d.execution_evidence = Default::default();
+    d.intent.quantity = 5.;
+    d.intent.limit_price = Some(0.5);
+    d.taker_amount = "5000000000000000000".into();
+    d.maker_amount = "2500000000000000000".into();
+    let mut next = d.intent.clone();
+    next.limit_price = Some(0.52);
+    s.assembly.state.append(&r).unwrap();
+    {
+        let mut remote = h.remote.lock().unwrap();
+        remote.absent = true;
+        remote.rest_position = U256::ZERO;
+        remote.chain_position = U256::ZERO;
+        remote.matches = Some(vec![]);
+        remote.collateral = s.account.collateral;
+    }
+    s.account.recompute_available(&s.assembly.state).unwrap();
+    let initial = s.account.free_collateral;
+    s.refresh().await.unwrap();
+    let snap = s
+        .account
+        .snapshot(
+            &context(),
+            [U256::from(123), U256::from(456)],
+            &s.assembly.state,
+            pm_market_data::time::now_ns(),
+        )
+        .unwrap();
+    assert_eq!(initial, 2.50);
+    assert_eq!((snap.pending_yes_qty, snap.free_collateral), (5., initial));
+    assert_eq!(s.account.unresolved_orders.len(), 1);
+    let mut ctx = context();
+    ctx.expiry_ns = pm_market_data::time::now_ns() + 200_000_000_000;
+    s.enable_ladder();
+    let (id, denied) = s.start_submit(&next, &ctx).unwrap();
+    assert!(denied.is_none());
+    s.wait_for_activity().await;
+    let prepared = s.poll_requests().unwrap();
+    assert!(s.has_prepared_quotes(), "{prepared:?}");
+    s.dispatch_ladder(|_| Some((i64::MAX, 10))).unwrap();
+    assert!(s.requests.is_empty());
+    let updates = s.poll().await.unwrap();
+    assert!(
+        updates
+            .iter()
+            .any(|u| u.client_order_id == id && u.reason == "insufficient_free_collateral")
+    );
+    assert_eq!(s.account.free_collateral, initial);
+}
