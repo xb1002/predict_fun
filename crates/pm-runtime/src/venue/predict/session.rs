@@ -2900,7 +2900,7 @@ impl Session {
                 if let Some(old) = prior.and_then(|e| e.fact.as_ref()) {
                     ensure!(
                         (gross, price, value) == (old.gross, old.price, old.value),
-                        "Predict terminal fill facts conflict"
+                        super::settlement::TERMINAL_FACT_CONFLICT
                     );
                 }
                 if let Some(market) = event.data["marketId"].as_u64() {
@@ -2915,6 +2915,14 @@ impl Session {
                 Ok(())
             })();
             if let Err(error) = verified {
+                if fill.phase == super::settlement::Phase::Confirmed {
+                    return self.quarantine_terminal(
+                        &record,
+                        event,
+                        &error.to_string(),
+                        Some(fill.phase),
+                    );
+                }
                 return self.quarantine_event(&record, event, &error.to_string());
             }
             // 只有来自私有账户流且逐笔关联、事实校验成功的终态获得此来源。

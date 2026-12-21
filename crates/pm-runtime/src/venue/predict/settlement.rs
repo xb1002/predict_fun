@@ -11,6 +11,8 @@ use pm_contracts::{
 };
 use serde::{Deserialize, Serialize};
 
+pub(super) const TERMINAL_FACT_CONFLICT: &str = "Predict terminal fill facts conflict";
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Phase {
     Provisional,

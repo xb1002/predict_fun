@@ -806,6 +806,79 @@ fn external_order(wallet: alloy_primitives::Address, filled: &str) -> Value {
 }
 
 #[tokio::test]
+async fn disputed_removed_fill_requires_a_closed_resolved_market_and_no_matches() {
+    use super::super::settlement::Phase;
+    for confirmed in [false, true] {
+        let (mut session, _dir, mut submitted, mut success) = tests::capture_fixture();
+        let mut record = session.assembly.state.records()["c-1"].clone();
+        record.details.as_mut().unwrap().intent.post_only = true;
+        session.assembly.state.append(&record).unwrap();
+        let h = cancel_harness(&mut session, &submitted, "CANCELLED").await;
+        submitted["isMaker"] = true.into();
+        session
+            .apply_execution_event(&WalletEvent::parse(submitted.clone()).unwrap())
+            .unwrap();
+        let quantity = session.account.positions["123"];
+        assert!(quantity > U256::ZERO);
+        if !confirmed {
+            success = submitted;
+            success["type"] = "orderTransactionFailed".into();
+        }
+        success["fill"]["executedValueWei"] = "1".into();
+        session
+            .apply_execution_event(&WalletEvent::parse(success).unwrap())
+            .unwrap();
+        // 仅有 REST 零成交，或链上尚未结算，均不能冲销。
+        for payout in [None, Some((0, 0))] {
+            h.remote.lock().unwrap().payout = payout;
+            session.refresh().await.unwrap();
+            assert_eq!(session.account.positions["123"], quantity);
+        }
+        h.remote.lock().unwrap().payout = Some((1, 0));
+        h.remote.lock().unwrap().matches = None;
+        let snapshot = ReadRequest::new(&session.account, &session.assembly.state)
+            .unwrap()
+            .read(
+                session.rest.clone(),
+                session.rpc.clone(),
+                session.wallet.trading_account(),
+            )
+            .await
+            .unwrap();
+        assert!(snapshot.failed.is_empty());
+        h.remote.lock().unwrap().matches = Some(vec![]);
+        let updates = session.refresh().await.unwrap();
+        let record = &session.assembly.state.records()["c-1"];
+        let entry = record
+            .details
+            .as_ref()
+            .unwrap()
+            .settlements
+            .values()
+            .next()
+            .unwrap();
+        if confirmed {
+            assert_eq!(entry.phase, Phase::Provisional);
+            assert_eq!(session.account.positions["123"], quantity);
+            assert!(record.needs_match_recovery(session.assembly.state.session_id));
+        } else {
+            assert_eq!(record.status, RecoveryStatus::Canceled);
+            assert_eq!(entry.evidence.verified, Some(Phase::Failed));
+            assert_eq!(session.account.positions["123"], U256::ZERO);
+            assert_eq!(
+                updates
+                    .iter()
+                    .filter(|u| u.fill_correction.is_some())
+                    .count(),
+                1
+            );
+            assert!(session.refresh().await.unwrap().is_empty());
+            assert!(session.account.unresolved_orders.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn chain_failure_and_cancel_do_not_authorize_unverified_fill_reversal() {
     let (mut session, _dir, submitted, _) = tests::capture_fixture();
     session

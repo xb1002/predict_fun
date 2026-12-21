@@ -139,6 +139,17 @@ impl PredictRpc {
         self.uint_at(contract, data, block).await
     }
 
+    pub(crate) async fn resolved_at(
+        &self,
+        contract: Address,
+        condition: B256,
+        block: &ConfirmedBlock,
+    ) -> Result<bool> {
+        let mut data = alloy_primitives::keccak256("payoutDenominator(bytes32)")[..4].to_vec();
+        data.extend_from_slice(condition.as_slice());
+        Ok(!self.uint_at(contract, data, block).await?.is_zero())
+    }
+
     pub(crate) async fn zero_payout_at(
         &self,
         contract: Address,
@@ -146,19 +157,13 @@ impl PredictRpc {
         index: u8,
         block: &ConfirmedBlock,
     ) -> Result<bool> {
-        let call = |signature: &str| {
-            let mut data = alloy_primitives::keccak256(signature.as_bytes())[..4].to_vec();
-            data.extend_from_slice(condition.as_slice());
-            data
-        };
         // 未结算时分子也是零，必须在同一已确认区块校验分母。
-        let denominator = self
-            .uint_at(contract, call("payoutDenominator(bytes32)"), block)
-            .await?;
-        if denominator.is_zero() {
+        if !self.resolved_at(contract, condition, block).await? {
             return Ok(false);
         }
-        let mut data = call("payoutNumerators(bytes32,uint256)");
+        let mut data =
+            alloy_primitives::keccak256("payoutNumerators(bytes32,uint256)")[..4].to_vec();
+        data.extend_from_slice(condition.as_slice());
         data.extend_from_slice(&U256::from(index).to_be_bytes::<32>());
         Ok(self.uint_at(contract, data, block).await?.is_zero())
     }

@@ -81,9 +81,10 @@ impl Backoff {
 
 use super::{
     account::{Account, integer, parse_positions, terminal},
-    execution_state::{ChainRecord, PredictExecutionState, TransactionStatus},
+    execution_state::{ChainRecord, PredictExecutionState, RecoveryStatus, TransactionStatus},
     rest::{Lookup, PredictRest, RemoteOrder},
     rpc::PredictRpc,
+    settlement::{Phase, TERMINAL_FACT_CONFLICT},
 };
 use alloy_primitives::{Address, U256};
 use anyhow::{Context, Result, ensure};
@@ -94,6 +95,7 @@ pub(crate) struct ReadRequest {
     after_ms: Option<i64>,
     baseline_collateral: Option<U256>,
     hashes: HashSet<String>,
+    disputed: HashMap<String, String>,
 
     transactions: Vec<ChainRecord>,
     inventory: super::inventory::InventoryRequest,
@@ -115,6 +117,7 @@ pub(crate) struct ReadSnapshot {
 impl ReadRequest {
     pub fn new(account: &Account, state: &PredictExecutionState) -> Result<Self> {
         let mut hashes = HashSet::new();
+        let mut disputed = HashMap::new();
         let mut after_ms = account.matches_after_ms(state);
         let since = after_ms.unwrap_or_default().saturating_mul(1_000_000);
         if account.stream_fill_recovery_required {
@@ -167,6 +170,20 @@ impl ReadRequest {
                 {
                     *after = (*after).min((d.created_at_ns / 1_000_000 - 60_000).max(0));
                 }
+                if r.status == RecoveryStatus::Canceled
+                    && let Some(d) = &r.details
+                    && d.intent.post_only
+                    && d.verification_required.as_deref() == Some(TERMINAL_FACT_CONFLICT)
+                    && d.applied_settlement_ids.is_empty()
+                    && d.settlements.len() == 1
+                    && let Some((id, entry)) = d.settlements.iter().next()
+                    && entry.phase == Phase::Provisional
+                    && entry.evidence.verified.is_none()
+                    && entry.evidence.reported_terminal != Some(Phase::Confirmed)
+                    && entry.evidence.quarantine.as_deref() == Some(TERMINAL_FACT_CONFLICT)
+                {
+                    disputed.insert(hash.clone(), id.clone());
+                }
                 hashes.insert(hash);
             }
         }
@@ -182,6 +199,7 @@ impl ReadRequest {
             after_ms,
             baseline_collateral: account.baseline_verified.then_some(account.collateral),
             hashes,
+            disputed,
             transactions: state
                 .transactions()
                 .values()
@@ -226,14 +244,14 @@ impl ReadRequest {
             {
                 if let Some(hash) = party["hash"].as_str() {
                     let hash = hash.to_ascii_lowercase();
+                    self.disputed.remove(&hash);
                     if self.inventory.known.contains(&hash) {
                         self.hashes.insert(hash);
                     }
                 }
             }
         }
-        // matches 本身是交易所已结算证据；回执不裁定逐笔经济终态。
-        let failed = Vec::new();
+        let mut failed = Vec::new();
         let mut remote = BTreeMap::new();
         for hash in self.hashes {
             let found =
@@ -250,6 +268,16 @@ impl ReadRequest {
                         Lookup::Absent => None,
                     }
                 };
+            // 撤单回执和成交索引都可能早于最终结算。仅已封盘且链上兑付已确定后才更正。
+            if let Some(id) = self.disputed.remove(&hash)
+                && let Some(order) = &found
+                && order.status == "CANCELLED"
+                && integer(&order.amount_filled)?.is_zero()
+                && !matches.iter().any(|row| row["settlementId"] == id)
+                && resolved_market(&rest, &rpc, order).await?
+            {
+                failed.push((hash.clone(), id));
+            }
             remote.insert(hash, found);
         }
         for order in open
@@ -365,6 +393,40 @@ impl ReadRequest {
         }
         Ok(snapshot)
     }
+}
+
+async fn resolved_market(
+    rest: &PredictRest,
+    rpc: &PredictRpc,
+    order: &RemoteOrder,
+) -> Result<bool> {
+    let Some(market) = rest.inventory_market(order.market_id).await? else {
+        return Ok(false);
+    };
+    if market["id"].as_u64() != Some(order.market_id)
+        || market["status"] != "RESOLVED"
+        || market["tradingStatus"] != "CLOSED"
+        || !market["outcomes"].as_array().is_some_and(|v| {
+            v.len() == 2
+                && v.iter()
+                    .filter(|o| o["onChainId"] == order.token_id())
+                    .count()
+                    == 1
+        })
+    {
+        return Ok(false);
+    }
+    let (Some(neg), Some(yield_bearing), Some(condition)) = (
+        market["isNegRisk"].as_bool(),
+        market["isYieldBearing"].as_bool(),
+        market["conditionId"].as_str().and_then(|s| s.parse().ok()),
+    ) else {
+        return Ok(false);
+    };
+    let contract =
+        pm_nautilus::venue::predict::chain::conditional_tokens(rpc.chain_id(), neg, yield_bearing)?;
+    let block = rpc.confirmed_block().await?;
+    Ok(rpc.resolved_at(contract, condition, &block).await? && rpc.canonical(&block).await?)
 }
 
 #[cfg(test)]
