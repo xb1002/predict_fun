@@ -14,6 +14,7 @@ fn book(fair: f64, bid: f64, ask: f64) -> DecisionContext {
     ctx.market.yes_ask = ask;
     ctx.market.no_bid = 1. - ask;
     ctx.market.no_ask = 1. - bid;
+    ctx.market.min_order_quantity = Some(0.01);
     ctx
 }
 
@@ -74,7 +75,7 @@ fn fixed_edge_is_clipped_by_both_depth_and_post_only() {
 }
 
 #[test]
-fn full_lots_only_and_budget_is_shared_across_both_sides() {
+fn final_level_can_be_smaller_and_budget_is_shared_across_both_sides() {
     let mut strategy = maker(5);
     let mut ctx = book(0.30, 0.21, 0.22);
     assert_eq!(
@@ -84,7 +85,14 @@ fn full_lots_only_and_budget_is_shared_across_both_sides() {
     ctx.execution.yes_position_qty = 40.1;
     assert_eq!(prices(&strategy.decide(&ctx).unwrap(), Outcome::Yes), [21]);
     ctx.execution.yes_position_qty = 45.1;
-    assert!(strategy.decide(&ctx).unwrap().is_empty());
+    let tail = strategy.decide(&ctx).unwrap();
+    assert_eq!(prices(&tail, Outcome::Yes), [21]);
+    assert_eq!(tail[0].quantity, 4.9);
+    let mut ctx = book(0.6, 0.5, 0.51);
+    ctx.execution.yes_position_qty = 42.5;
+    let orders = strategy.decide(&ctx).unwrap();
+    assert_eq!(prices(&orders, Outcome::Yes), [50, 49]);
+    assert_eq!((orders[0].quantity, orders[1].quantity), (5., 2.5));
     let mut both = book(0.50, 0.49, 0.51);
     both.execution.free_collateral = 4.65;
     let orders = strategy.decide(&both).unwrap();
@@ -95,6 +103,102 @@ fn full_lots_only_and_budget_is_shared_across_both_sides() {
     let orders = strategy.decide(&both).unwrap();
     assert!(prices(&orders, Outcome::Yes).is_empty());
     assert_eq!(prices(&orders, Outcome::No), [47, 46, 45]);
+}
+
+#[test]
+fn partial_fill_keeps_its_queue_then_requotes_only_the_available_room() {
+    let mut maker = Maker::new(Config {
+        levels: 1,
+        net_cap: 5.,
+        max_inflight_per_side: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut ctx = book(0.5, 0.54, 0.55);
+    let order = maker.decide(&ctx).unwrap().remove(0);
+    assert_eq!((order.outcome, order.quantity), (Outcome::No, 5.));
+    maker.register_order("first", &order).unwrap();
+    let mut fill = common::update(Status::PartiallyFilled, "first", 100);
+    fill.filled_quantity = 1.8181818181818181;
+    maker.on_order_update(&fill).unwrap();
+    ctx.execution.no_position_qty = fill.filled_quantity;
+    ctx.execution.pending_no_qty = 5. - fill.filled_quantity;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert!(maker.cancel_orders().is_empty());
+
+    ctx.market = book(0.5, 0.55, 0.56).market;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert_eq!(maker.cancel_orders(), ["first"]);
+    let mut removed = common::update(Status::Canceled, "first", 110);
+    removed.filled_quantity = fill.filled_quantity;
+    maker.on_order_update(&removed).unwrap();
+    ctx.execution.pending_no_qty = 0.;
+    let replacement = maker.decide(&ctx).unwrap().remove(0);
+    assert_eq!(
+        (replacement.limit_price, replacement.quantity),
+        (Some(0.44), 3.18)
+    );
+    maker.register_order("new", &replacement).unwrap();
+    maker.observe_order_id("market", "new", false);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    ctx.execution.no_position_qty += 0.5;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert_eq!(maker.cancel_orders(), ["new"]);
+}
+
+#[test]
+fn residual_quote_respects_notional_precision_and_directional_reservations() {
+    let mut maker = Maker::new(Config {
+        levels: 1,
+        net_cap: 5.,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut ctx = book(0.40, 0.31, 0.32);
+    ctx.execution.yes_position_qty = 1.8181818181818181;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    ctx.market = book(0.40, 0.32, 0.33).market;
+    let order = maker.decide(&ctx).unwrap().remove(0);
+    assert_eq!(order.quantity, 3.18);
+    ctx.execution.pending_yes_qty = 0.1;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    let mut ctx = DecisionContext {
+        execution: ctx.execution,
+        ..book(0.60, 0.50, 0.51)
+    };
+    ctx.execution.rollback_yes_qty = 0.2;
+    assert_eq!(maker.decide(&ctx).unwrap()[0].quantity, 2.88);
+    ctx.market.min_order_quantity = Some(3.);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    ctx.market.min_order_quantity = Some(0.01);
+    ctx.market.quantity_increment = Some(0.1);
+    assert_eq!(maker.decide(&ctx).unwrap()[0].quantity, 2.8);
+    ctx.pricing = book(0.40, 0.50, 0.51).pricing;
+    let opposite = maker.decide(&ctx).unwrap().remove(0);
+    assert_eq!((opposite.outcome, opposite.quantity), (Outcome::No, 5.));
+    let mut oversized = opposite;
+    oversized.quantity = 5.01;
+    assert!(maker.register_order("bad", &oversized).is_err());
+    ctx.market.quantity_increment = Some(-0.1);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+}
+
+#[test]
+fn kept_partial_below_one_dollar_neither_blocks_the_next_price_nor_gets_topped_up() {
+    let mut strategy = maker(3);
+    let mut ctx = book(0.60, 0.50, 0.51);
+    ctx.execution.yes_position_qty = 40.;
+    let quotes = strategy.decide(&ctx).unwrap();
+    strategy.register_order("partial", &quotes[0]).unwrap();
+    let mut filled = common::update(Status::PartiallyFilled, "partial", 100);
+    filled.filled_quantity = 4.75;
+    strategy.on_order_update(&filled).unwrap();
+    ctx.execution.yes_position_qty += 4.75;
+    ctx.execution.pending_yes_qty = 0.25;
+    let remaining = strategy.decide(&ctx).unwrap();
+    assert_eq!(prices(&remaining, Outcome::Yes), [49]);
+    assert_eq!(remaining[0].quantity, 5.);
+    assert!(strategy.cancel_orders().is_empty());
 }
 
 #[test]
@@ -207,6 +311,10 @@ fn opposite_fill_in_same_batch_as_ack_can_restore_a_pending_price() {
     .unwrap();
     let mut ctx = book(0.735, 0.71, 0.74);
     ctx.execution.yes_position_qty = 35.65;
+    let full_ladder = strategy.decide(&ctx).unwrap();
+    assert_eq!(prices(&full_ladder, Outcome::Yes), [72, 71, 70]);
+    assert_eq!(full_ladder[2].quantity, 4.35);
+    ctx.execution.yes_position_qty = 40.;
     let orders = strategy.decide(&ctx).unwrap();
     assert_eq!(prices(&orders, Outcome::Yes), [72, 71]);
     strategy.register_order("b", &orders[1]).unwrap();

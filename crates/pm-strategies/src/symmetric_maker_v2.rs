@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Result, StrategyError,
     config::check,
+    kernel::floor_quantity,
     maker::{MakerOrder, OrderChange, Rejections, buy_quote, position_exposure, validate_orders},
 };
 
@@ -70,7 +71,15 @@ impl Validate for SymmetricMakerV2Config {
 
 impl SymmetricMakerV2Config {
     // 改善买一的一格也占一个目标。盘口有空档时仍逐 tick 计数。
-    fn targets(&self, fair: f64, bid: f64, ask: f64, tick: f64, position: f64) -> [f64; 5] {
+    fn targets(
+        &self,
+        fair: f64,
+        bid: f64,
+        ask: f64,
+        tick: f64,
+        position: f64,
+        orders: &[MakerOrder],
+    ) -> [f64; 5] {
         let mut prices = [0.; 5];
         if !(0.0..=1.0).contains(&fair) || !(bid > 0. && bid < ask && ask < 1.) {
             return prices;
@@ -80,6 +89,7 @@ impl SymmetricMakerV2Config {
             .floor()
             .min(bid_tick + 1.)
             .min((ask / tick).round() - 1.);
+        let mut room = self.net_cap - position;
         for (i, slot) in prices[..self.levels].iter_mut().enumerate() {
             let level = top - i as f64;
             let price = (level * tick * 1e12).round() / 1e12;
@@ -87,12 +97,16 @@ impl SymmetricMakerV2Config {
                 || level + self.levels as f64 <= bid_tick
                 || price >= ask
                 || fair - price + 1e-10 < self.start_edge
-                || price * self.order_quantity < 1. - 1e-12
-                || position + (i + 1) as f64 * self.order_quantity > self.net_cap + EPS
+                || room <= EPS
             {
                 break;
             }
             *slot = price;
+            // 已排队的价格只占未成交余量，最小金额仅在发新单时检查。
+            room -= orders
+                .iter()
+                .find(|o| (o.price - price).abs() < 1e-12)
+                .map_or(self.order_quantity, MakerOrder::remaining);
         }
         prices
     }
@@ -139,9 +153,12 @@ impl SymmetricMakerV2Strategy {
 
     pub fn register_order(&mut self, id: &str, intent: &TradeIntent) -> Result<()> {
         check(
-            (intent.quantity - self.config.order_quantity).abs() <= EPS,
+            intent.quantity <= self.config.order_quantity + EPS
+                && intent
+                    .limit_price
+                    .is_some_and(|p| p * intent.quantity >= 1. - 1e-12),
             "maker_intent",
-            "新单必须使用每档固定数量",
+            "新单不得超过单笔上限且金额须至少为 1 USDT",
         )?;
         self.track_order(id, intent)
     }
@@ -284,7 +301,11 @@ impl Strategy for SymmetricMakerV2Strategy {
         let orders = self.state.ladder_markets.get_mut(&m.market_id).unwrap();
         self.rejected.refresh(m);
         let cfg = &self.config;
-        let qty = cfg.order_quantity;
+        let limits = m.order_constraints();
+        let valid_size = limits.quantity_increment.is_finite()
+            && limits.quantity_increment > 0.
+            && limits.min_quantity.is_finite()
+            && limits.min_quantity > 0.;
         let mut collateral = e.free_collateral;
         let mut intents = Vec::new();
         let mut suppressed = false;
@@ -305,8 +326,11 @@ impl Strategy for SymmetricMakerV2Strategy {
         .into_iter()
         .enumerate()
         {
-            let goals = if e.opening_allowed && m.timestamp_ns.max(e.timestamp_ns) < m.expiry_ns {
-                cfg.targets(fair, bid, ask, tick, position[s])
+            let goals = if valid_size
+                && e.opening_allowed
+                && m.timestamp_ns.max(e.timestamp_ns) < m.expiry_ns
+            {
+                cfg.targets(fair, bid, ask, tick, position[s], &orders[s])
             } else {
                 [0.; 5]
             };
@@ -317,7 +341,7 @@ impl Strategy for SymmetricMakerV2Strategy {
                     // 仅在还不能发撤单时允许目标价回归。已发撤单必须等终态。
                     if !order.acknowledged
                         && used[s] <= cfg.net_cap + EPS
-                        && order.remaining() <= qty + EPS
+                        && order.remaining() <= cfg.order_quantity + EPS
                     {
                         order.retiring = false;
                     }
@@ -327,13 +351,26 @@ impl Strategy for SymmetricMakerV2Strategy {
             }
             let mut count = orders[s].len();
             for (price, present) in goals.into_iter().zip(matched) {
-                if price == 0.
-                    || count >= cfg.max_inflight_per_side
-                    || used[s] + qty > cfg.net_cap + EPS
+                if price == 0. || count >= cfg.max_inflight_per_side {
+                    break;
+                }
+                if present {
+                    continue;
+                }
+                let room = cfg.net_cap - used[s];
+                if !room.is_finite() || room <= EPS {
+                    break;
+                }
+                // 去掉步长乘法的浮点尾差，避免签名时被识别为超精度数量。
+                let qty = (floor_quantity(room.min(cfg.order_quantity), limits.quantity_increment)
+                    * 1e12)
+                    .round()
+                    / 1e12;
+                if !qty.is_finite() || qty < limits.min_quantity - 1e-12 || price * qty < 1. - 1e-12
                 {
                     break;
                 }
-                if present || price * qty > collateral + 1e-9 {
+                if price * qty > collateral + 1e-9 {
                     continue;
                 }
                 if self.rejected.contains(&m.market_id, outcome, price, qty) {
