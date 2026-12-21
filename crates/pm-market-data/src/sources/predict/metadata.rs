@@ -94,6 +94,22 @@ fn token(outcome: &Value) -> Result<String> {
     )?;
     Ok(token)
 }
+fn verified_settlement_rule(rule: &str) -> bool {
+    let btc_source = rule.split_whitespace().any(|word| {
+        matches!(
+            word.trim_end_matches('.'),
+            "btc-usdt-topofbook-datalink"
+                | "https://data.chain.link/streams/btc-usdt-topofbook-datalink"
+                | "https://data.chain.link/streams/btc-usdt-topofbook-streams"
+        )
+    });
+    btc_source
+        && rule.contains("exactly equal")
+        && rule.contains("50-50")
+        && rule.contains("greater than")
+        && rule.contains("lower than")
+}
+
 /// 仅转换官方 category 响应；startPrice/endPrice 不进入发现结果。
 pub fn parse_category_response(response: &Value, slug: &str) -> Result<PredictMarket> {
     ensure(
@@ -111,11 +127,7 @@ pub fn parse_category_response(response: &Value, slug: &str) -> Result<PredictMa
     )?;
     let rule = string(category, "description")?;
     ensure(
-        rule.contains("btc-usdt-topofbook-datalink")
-            && rule.contains("exactly equal")
-            && rule.contains("50-50")
-            && rule.contains("greater than")
-            && rule.contains("lower than"),
+        verified_settlement_rule(&rule),
         "unverified Predict settlement rule",
     )?;
     validate_feed(category)?;
@@ -277,5 +289,23 @@ impl Discovery {
             markets.push(market);
         }
         Ok(markets)
+    }
+}
+
+#[test]
+fn verifies_chainlink_btc_settlement_links_and_payout() {
+    let rule = "greater than lower than exactly equal 50-50\r\n\
+                https://data.chain.link/streams/btc-usdt-topofbook-streams.";
+    assert!(verified_settlement_rule(rule));
+    assert!(verified_settlement_rule(
+        &rule.replace("-streams", "-datalink")
+    ));
+    for changed in [
+        rule.replace("data.chain.link", "example.org"),
+        rule.replace("btc-usdt", "eth-usdt"),
+        rule.replace("-streams", "-streams-other"),
+        rule.replace("50-50", "100-0"),
+    ] {
+        assert!(!verified_settlement_rule(&changed));
     }
 }
