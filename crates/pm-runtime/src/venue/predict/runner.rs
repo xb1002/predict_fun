@@ -383,6 +383,16 @@ impl MakerEvents {
     }
 }
 
+// 定价日志会合并同一采样窗口内的 tick。随订单保留实际决策输入，避免事后用相邻行情代替。
+fn tail_entry_inputs(context: &DecisionContext) -> serde_json::Value {
+    let m = &context.market;
+    serde_json::json!({
+        "market_ns": m.timestamp_ns, "priced_ns": context.pricing.timestamp_ns,
+        "spot": m.spot, "strike": m.strike,
+        "spot_age_ns": m.spot_age_ns, "book_age_ns": m.book_age_ns,
+    })
+}
+
 fn recheck_quotes(
     session: &mut super::session::Session,
     markets: &mut BTreeMap<String, Market>,
@@ -712,7 +722,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                             child.maker.order_changed |= session.observe_quote_id(&mut child.strategy, update);
                         }
                     }
-                    recheck_quotes(session, &mut markets, settings.order_submission_enabled, &report_withdrawal)?;
+                    recheck_quotes(session, &mut markets, settings.order_submission_enabled, report_withdrawal)?;
                 }
                 record_commands(session)?;
                 if let Some(r)=&recorder {economics.record(r,&config,&run_id,&mut session.account,&mut session.assembly.state,now)?;}
@@ -742,7 +752,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     crate::control::Command::Update(update,reply)=>{
                         let result=apply_control(&mut config,&mut settings,&mut markets,&update,now,&recorder,&run_id,execution.as_ref().is_some_and(|s| !s.dry_run()));
                         if result.is_ok() && let Some(session) = &mut execution {
-                            recheck_quotes(session, &mut markets, settings.order_submission_enabled, &report_withdrawal)?;
+                            recheck_quotes(session, &mut markets, settings.order_submission_enabled, report_withdrawal)?;
                         }
                         let _=reply.send(pm_control::Reply {applied:result.is_ok(),error:result.err().map(|e|e.to_string()),state:control_snapshot(&settings,&run_id,now,execution.as_ref())});
                     }
@@ -955,6 +965,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                             match super::rest::with_input(received_mono_ns,async {session.start_submit(intent,&child.snapshots.instruments.context)}).await {
                                 Ok((client_id,update))=>{
                                     let mut row=serde_json::json!({"schema_version":1,"kind":"order_ticket","run_id":run_id,"decision_id":format!("{run_id}:{decisions}"),"market_id":id,"timestamp_ns":pm_market_data::time::now_ns(),"trigger_received_ns":received_ns,"input_received_ns":received_ns,"submission_enabled":settings.order_submission_enabled,"parameter_revision":settings.revision,"client_order_id":client_id,"intent":intent,"execution_semantics_version":2,"stage":"local_ticket","queued":update.is_none(),"dispatched":false});
+                                    if tail && recorder.is_some() {row["tail_entry_inputs"]=tail_entry_inputs(&context);}
                                     if let Some(denied)=&update {row["kind"]=serde_json::json!("order_dispatch");row["reason"]=serde_json::json!(denied.reason);}
                                     else if recorder.is_some() {dispatch_contexts.insert(client_id.clone(),row.clone());}
                                     if let Some(r)=&recorder {r.record_critical(row)?;}
@@ -1348,6 +1359,15 @@ mod tests {
             assert_eq!(quote.rest_until, t + 1_000_000_001);
             let (orders, _) = observation::decide_for_mode(&mut strategy, &c, true, true).unwrap();
             assert_eq!(orders.len(), count);
+            if !orders.is_empty() {
+                let inputs = tail_entry_inputs(&c);
+                assert_eq!(inputs["market_ns"], t);
+                assert_eq!(inputs["priced_ns"], t);
+                assert_eq!(inputs["spot"], 100_050.);
+                assert_eq!(inputs["strike"], 100_000.);
+                assert_eq!(inputs["spot_age_ns"], c.market.spot_age_ns);
+                assert_eq!(inputs["book_age_ns"], c.market.book_age_ns);
+            }
         }
     }
 
