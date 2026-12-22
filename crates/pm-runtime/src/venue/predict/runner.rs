@@ -387,6 +387,7 @@ fn recheck_quotes(
     session: &mut super::session::Session,
     markets: &mut BTreeMap<String, Market>,
     enabled: bool,
+    report: impl Fn(&str, &mut SelectedStrategy, &str) -> Result<()>,
 ) -> Result<()> {
     let now = pm_market_data::time::now_ns();
     for (id, child) in markets {
@@ -413,6 +414,7 @@ fn recheck_quotes(
             }
         }
         session.sync_quotes(&mut child.strategy, retire)?;
+        report(id, &mut child.strategy, "execution_paused")?;
     }
     Ok(())
 }
@@ -567,6 +569,18 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
             .filter(|_| tail).map(|p| p.join("tail-v2-sides.json"));
         let mut sides = TailSides::load(side_file.as_deref())?;
         let mut markets=BTreeMap::<String,Market>::new();let mut statuses=HashMap::<String,String>::new();
+        let report_withdrawal = |market: &str, strategy: &mut SelectedStrategy, fallback: &str| -> Result<()> {
+            if let SelectedStrategy::TailV2(s) = strategy && let Some(event) = s.take_withdrawal()
+                && let Some(r) = &recorder {
+                let reason = if event.reason=="withdraw" {fallback} else {event.reason};
+                r.record_critical(serde_json::json!({
+                    "kind": "tail_maker_withdrawal", "run_id":run_id, "market_id":market,
+                    "timestamp_ns":pm_market_data::time::now_ns(),"client_order_id":event.client_order_id,
+                    "reason":reason,"fair":event.fair
+                }))?;
+            }
+            Ok(())
+        };
         let record_commands = |session: &mut super::session::Session| -> Result<()> {
             for command in session.drain_commands() { if let Some(r)=&recorder { r.record_critical(serde_json::json!({"kind":"execution_command_update","run_id":run_id,"update":command}))?; } }
             Ok(())
@@ -657,15 +671,18 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     child.advance(now, assembly.snapshot_config())?;
                     let paused = repairing || !settings.order_submission_enabled || !session.ready(now) || !session.market_ready(id);
                     child.maker.resume_pending |= paused;
-                    if paused
-                        || child.maker.ladder_quote.as_ref().is_some_and(|q| now >= q.rest_until)
-                        || child.snapshots.market_data_unavailable_reason(now).is_some()
-                        || !pricing.rv_runtime.can_predict(now)
-                        || predictions.as_ref().is_some_and(|p| p.unavailable_reason(now).is_some())
-                        || baseline.conflicted(child.snapshots.instruments.context.start_ns)
-                        || !discovered.iter().any(|m| m.market_id == *id && m.active_at(now))
-                    {
+                    let reason = if now >= child.snapshots.instruments.context.expiry_ns {Some("market_expired")}
+                        else if paused {Some("execution_paused")}
+                        else if let Some(cause) = child.snapshots.market_data_unavailable_reason(now) {Some(cause)}
+                        else if child.maker.ladder_quote.as_ref().is_some_and(|q| now >= q.rest_until) {Some("quote_deadline")}
+                        else if !pricing.rv_runtime.can_predict(now) {Some("rv_stale")}
+                        else if let Some(cause) = predictions.as_ref().and_then(|p| p.unavailable_reason(now)) {Some(cause)}
+                        else if baseline.conflicted(child.snapshots.instruments.context.start_ns) {Some("baseline_conflict")}
+                        else if !discovered.iter().any(|m| m.market_id == *id && m.active_at(now)) {Some("market_inactive")}
+                        else {None};
+                    if let Some(reason) = reason {
                         child.withdraw_quotes(session)?;
+                        report_withdrawal(id, &mut child.strategy, reason)?;
                     } else if let SelectedStrategy::TailV2(s) = &mut child.strategy
                         && s.entry_confirmed && child.maker.ladder_quote.as_ref().is_some_and(|q| q.entry_until.is_none_or(|t| now >= t))
                     {
@@ -695,7 +712,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                             child.maker.order_changed |= session.observe_quote_id(&mut child.strategy, update);
                         }
                     }
-                    recheck_quotes(session, &mut markets, settings.order_submission_enabled)?;
+                    recheck_quotes(session, &mut markets, settings.order_submission_enabled, &report_withdrawal)?;
                 }
                 record_commands(session)?;
                 if let Some(r)=&recorder {economics.record(r,&config,&run_id,&mut session.account,&mut session.assembly.state,now)?;}
@@ -725,7 +742,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     crate::control::Command::Update(update,reply)=>{
                         let result=apply_control(&mut config,&mut settings,&mut markets,&update,now,&recorder,&run_id,execution.as_ref().is_some_and(|s| !s.dry_run()));
                         if result.is_ok() && let Some(session) = &mut execution {
-                            recheck_quotes(session, &mut markets, settings.order_submission_enabled)?;
+                            recheck_quotes(session, &mut markets, settings.order_submission_enabled, &report_withdrawal)?;
                         }
                         let _=reply.send(pm_control::Reply {applied:result.is_ok(),error:result.err().map(|e|e.to_string()),state:control_snapshot(&settings,&run_id,now,execution.as_ref())});
                     }
@@ -824,6 +841,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                         child.maker.ladder_quote = None;
                     }
                     let reason=child.snapshots.last_unavailable_reason.unwrap_or("snapshot_unavailable");
+                    report_withdrawal(id, &mut child.strategy, reason)?;
                     metrics.increment(reason);
                     record_status(&recorder,&run_id,id,reason,now,&mut statuses)?;
                     continue;
@@ -851,6 +869,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     SnapshotPrice::Unavailable(reason) => {
                         if let Some(session) = &mut execution {
                             child.withdraw_quotes(session)?;
+                            report_withdrawal(id, &mut child.strategy, reason)?;
                         }
                         metrics.increment(reason);
                         record_status(&recorder, &run_id, id, reason, now, &mut statuses)?;
@@ -952,6 +971,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     // 仅同步失效委托，未终结的订单继续占用本场额度。
                     if tail {
                         session.sync_quotes(&mut child.strategy, !settings.order_submission_enabled)?;
+                        report_withdrawal(id, &mut child.strategy, "execution_paused")?;
                     }
                 }
             }

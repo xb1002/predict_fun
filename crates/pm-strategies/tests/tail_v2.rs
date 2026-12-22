@@ -421,6 +421,15 @@ fn model_recheck_can_retire_but_never_open_or_select_a_direction() {
         assert!(!s.entry_confirmed);
         assert_eq!(s.has_resting_maker("market"), keep);
         assert_eq!(s.retiring_orders().count(), usize::from(!keep));
+        let detail = s.take_withdrawal();
+        if p == 0.989 {
+            let detail = detail.unwrap();
+            assert_eq!(detail.client_order_id, "a");
+            assert_eq!(detail.reason, "fair_below_threshold");
+            assert_eq!(detail.fair, Some(p));
+        } else {
+            assert!(detail.is_none());
+        }
     }
 }
 

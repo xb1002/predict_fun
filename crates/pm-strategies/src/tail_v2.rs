@@ -209,7 +209,32 @@ impl Validate for TailV2State {
     }
 }
 
+/// 一个市场最多有一笔尚未撤回的挂单。仅在首次发起撤回时生成诊断。
+#[derive(Debug)]
+pub struct MakerWithdrawal {
+    pub client_order_id: String,
+    pub reason: &'static str,
+    pub fair: Option<f64>,
+}
+
+fn retire(
+    order: &mut MakerOrder,
+    message: &mut Option<MakerWithdrawal>,
+    reason: &'static str,
+    fair: Option<f64>,
+) {
+    if !order.retiring {
+        order.retiring = true;
+        *message = Some(MakerWithdrawal {
+            client_order_id: order.client_order_id.clone(),
+            reason,
+            fair,
+        });
+    }
+}
+
 pub struct TailV2Strategy {
+    withdrawal: Option<MakerWithdrawal>,
     config: TailV2Config,
     entry_book_age_ns: i64,
     resting_spot_age_ns: i64,
@@ -224,6 +249,7 @@ impl TailV2Strategy {
     pub fn new(config: TailV2Config) -> Result<Self> {
         config.validate()?;
         Ok(Self {
+            withdrawal: None,
             config,
             entry_book_age_ns: ENTRY_BOOK_AGE_NS,
             resting_spot_age_ns: ENTRY_SPOT_AGE_NS,
@@ -420,9 +446,18 @@ impl TailV2Strategy {
                 || used > self.config.hard_cap() + EPS
                 || (late_fill && held + order.remaining() > m.maker_target + EPS)
             {
-                order.retiring = true;
+                retire(
+                    order,
+                    &mut self.withdrawal,
+                    "position_or_account_risk",
+                    None,
+                );
             }
         }
+    }
+
+    pub fn take_withdrawal(&mut self) -> Option<MakerWithdrawal> {
+        self.withdrawal.take()
     }
 
     pub fn retiring_orders(&self) -> impl Iterator<Item = &MakerOrder> {
@@ -437,7 +472,7 @@ impl TailV2Strategy {
         self.entry_confirmed = false;
         for m in self.state.tail_v2_markets.values_mut() {
             for o in &mut m.makers {
-                o.retiring = true;
+                retire(o, &mut self.withdrawal, "withdraw", None);
             }
         }
     }
@@ -535,8 +570,10 @@ impl TailV2Strategy {
             && limits.min_quantity.is_finite();
         if let Some(market) = self.state.tail_v2_markets.get_mut(&m.market_id) {
             for o in &mut market.makers {
-                if !valid || fair < cfg.cancel_probability_threshold {
-                    o.retiring = true;
+                if !valid {
+                    retire(o, &mut self.withdrawal, "invalid_input", None);
+                } else if fair < cfg.cancel_probability_threshold {
+                    retire(o, &mut self.withdrawal, "fair_below_threshold", Some(fair));
                 }
             }
         }
@@ -658,6 +695,7 @@ impl ManagedStrategy for TailV2Strategy {
     fn restore_state(&mut self, state: Self::State) -> Result<()> {
         state.validate()?;
         self.entry_confirmed = false;
+        self.withdrawal = None;
         self.state = state;
         Ok(())
     }
