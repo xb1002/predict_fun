@@ -129,6 +129,8 @@ impl TailV2Config {
 struct TailMarket {
     side: Outcome,
     makers: Vec<MakerOrder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    canceled_makers: Vec<(Outcome, MakerOrder)>,
     maker_target: f64,
     late_fill: bool,
     ioc: BTreeSet<String>,
@@ -139,10 +141,30 @@ impl TailMarket {
         Self {
             side,
             makers: Vec::new(),
+            canceled_makers: Vec::new(),
             maker_target: 0.,
             late_fill: false,
             ioc: BTreeSet::new(),
         }
+    }
+
+    fn all_makers(&self) -> impl Iterator<Item = &MakerOrder> {
+        self.makers
+            .iter()
+            .chain(self.canceled_makers.iter().map(|(_, o)| o))
+    }
+
+    // 空仓换向后旧单仍可能补报成交。只有旧方向确实还有仓位时才阻止反向加仓。
+    fn opposite_fill(&self, e: &ExecutionSnapshot) -> bool {
+        let opposite = match self.side {
+            Outcome::Yes => e.no_position_qty + e.rollback_no_qty,
+            Outcome::No => e.yes_position_qty + e.rollback_yes_qty,
+        };
+        opposite > 0.
+            && self
+                .canceled_makers
+                .iter()
+                .any(|(side, o)| *side != self.side && o.filled > 0.)
     }
 
     fn can_reselect(&self, e: &ExecutionSnapshot) -> bool {
@@ -194,8 +216,7 @@ impl Validate for TailV2State {
                     && market.ioc.len() <= 5
                     && !market.ioc.contains("")
                     && market
-                        .makers
-                        .iter()
+                        .all_makers()
                         .all(|o| !market.ioc.contains(&o.client_order_id)),
                 "tail_v2_markets",
                 "订单或挂单额度无效",
@@ -204,7 +225,7 @@ impl Validate for TailV2State {
         validate_orders(
             self.tail_v2_markets
                 .iter()
-                .map(|(id, m)| (id, m.makers.iter())),
+                .map(|(id, m)| (id, m.all_makers())),
         )
     }
 }
@@ -360,7 +381,7 @@ impl TailV2Strategy {
             .get_mut(&intent.market_id)
             .unwrap();
         check(
-            !market.ioc.contains(id) && !market.makers.iter().any(|o| o.client_order_id == id),
+            !market.ioc.contains(id) && !market.all_makers().any(|o| o.client_order_id == id),
             "client_order_id",
             "不能重复",
         )?;
@@ -405,20 +426,30 @@ impl TailV2Strategy {
             .iter()
             .position(|o| o.client_order_id == u.client_order_id)
         else {
-            // HTTP 撤单已释放旧单时，迟到的成交仍须复核替换单。
-            m.late_fill |= u.filled_quantity > 0.
-                && u.fill_correction.is_none()
-                && matches!(
-                    u.status,
-                    OrderEventStatus::Filled | OrderEventStatus::PartiallyFilled
-                );
+            // Predict 补报成交时仍可保留 Canceled。只认已撤挂单的新增成交，忽略 IOC 二次确认。
+            if let Some((_, old)) = m
+                .canceled_makers
+                .iter_mut()
+                .find(|(_, o)| o.client_order_id == u.client_order_id)
+            {
+                let previous = old.filled;
+                old.apply(u)?;
+                m.late_fill |= old.filled > previous + EPS;
+                return Ok((old.filled - previous).abs() > EPS);
+            }
             return Ok(false);
         };
         m.late_fill |= m.makers[i].retiring && u.filled_quantity > m.makers[i].filled + EPS;
         match m.makers[i].apply(u)? {
             OrderChange::Keep(changed) => Ok(changed),
             OrderChange::Remove(changed) => {
-                m.makers.swap_remove(i);
+                let order = m.makers.swap_remove(i);
+                if matches!(
+                    u.status,
+                    OrderEventStatus::Canceled | OrderEventStatus::Expired
+                ) {
+                    m.canceled_makers.push((m.side, order));
+                }
                 Ok(changed)
             }
         }
@@ -430,7 +461,9 @@ impl TailV2Strategy {
                 .state
                 .tail_v2_markets
                 .get(&e.market_id)
-                .is_none_or(|m| m.exposure(e).1 <= self.config.hard_cap() + EPS)
+                .is_none_or(|m| {
+                    !m.opposite_fill(e) && m.exposure(e).1 <= self.config.hard_cap() + EPS
+                })
     }
 
     pub fn recheck_limits(&mut self, e: &ExecutionSnapshot) {
@@ -438,11 +471,13 @@ impl TailV2Strategy {
             return;
         };
         let (held, used) = m.exposure(e);
+        let opposite_fill = m.opposite_fill(e);
         // 后续 IOC 可按更高概率加仓，只有旧挂单的迟到成交才触发原目标复核。
         let late_fill = std::mem::take(&mut m.late_fill);
         for order in &mut m.makers {
             if !e.opening_allowed
                 || self.config.execution_mode == ExecutionMode::Taker
+                || opposite_fill
                 || used > self.config.hard_cap() + EPS
                 || (late_fill && held + order.remaining() > m.maker_target + EPS)
             {
@@ -537,7 +572,7 @@ impl TailV2Strategy {
         let now = e.timestamp_ns.max(m.timestamp_ns);
         let (entry_until, rest_until) = self.quote_deadlines_ns(m, p.timestamp_ns);
         let limits = m.order_constraints();
-        let valid = e.opening_allowed
+        let valid = self.within_cap(e)
             && [
                 e.free_collateral,
                 e.yes_position_qty,
@@ -606,9 +641,7 @@ impl TailV2Strategy {
             .tail_v2_markets
             .entry(m.market_id.clone())
             .or_insert_with(|| TailMarket::new(side));
-        if market.side != side {
-            *market = TailMarket::new(side);
-        }
+        market.side = side;
         if !market.ioc.is_empty() {
             self.entry_confirmed = can_take;
             self.last_no_trade_reason = Some("tail_ioc_pending");

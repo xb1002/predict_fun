@@ -469,6 +469,93 @@ fn replacement_counts_canceling_orders_and_late_fills() {
 }
 
 #[test]
+fn canceled_maker_late_fill_rechecks_the_replacement_below_the_hard_cap() {
+    let mut s = strategy(Maker);
+    let mut c = signal(0.995, 0.99, 0.);
+    let old = s.decide(&c).unwrap().remove(0);
+    s.register_order("old", &old).unwrap();
+    s.retire_all();
+    s.on_order_update(&update(Canceled, "old", 1)).unwrap();
+    let new = s.decide(&c).unwrap().remove(0);
+    s.register_order("new", &new).unwrap();
+    c.execution.pending_yes_qty = new.quantity;
+    c.execution.yes_position_qty = 1.;
+    let mut late = update(Canceled, "old", 2);
+    late.filled_quantity = 1.;
+    let state = serde_json::to_vec(&s.snapshot_state()).unwrap();
+    s.restore_state(serde_json::from_slice(&state).unwrap())
+        .unwrap();
+    assert!(s.apply_order_update(&late).unwrap());
+    s.recheck_limits(&c.execution);
+    assert_eq!(s.retiring_orders().next().unwrap().client_order_id, "new");
+    assert!(!s.apply_order_update(&late).unwrap());
+}
+
+#[test]
+fn canceled_maker_replays_do_not_retire_a_correctly_sized_quote() {
+    let mut s = TailV2Strategy::new(TailV2Config {
+        execution_mode: Maker,
+        base_quantity: 5.,
+        max_probability_multiplier: 1.,
+        max_price_multiplier: 2.,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut c = signal(0.995, 0.99, 0.);
+    let order = s.decide(&c).unwrap().remove(0);
+    s.register_order("a", &order).unwrap();
+    let mut partial = update(PartiallyFilled, "a", 1);
+    partial.filled_quantity = 1.;
+    s.on_order_update(&partial).unwrap();
+    s.retire_all();
+    partial.status = Canceled;
+    s.on_order_update(&partial).unwrap();
+    c.execution.yes_position_qty = 1.;
+    let next = s.decide(&c).unwrap().remove(0);
+    assert_eq!(next.quantity, 4.);
+    s.register_order("b", &next).unwrap();
+    c.execution.pending_yes_qty = next.quantity;
+    assert!(!s.apply_order_update(&partial).unwrap());
+    s.recheck_limits(&c.execution);
+    assert_eq!(s.retiring_orders().count(), 0);
+    partial.filled_quantity = 1.2;
+    c.execution.yes_position_qty = 1.2;
+    assert!(s.apply_order_update(&partial).unwrap());
+    s.recheck_limits(&c.execution);
+    assert_eq!(s.retiring_orders().count(), 1);
+    assert_eq!(
+        s.take_withdrawal().unwrap().reason,
+        "position_or_account_risk"
+    );
+}
+
+#[test]
+fn fill_after_a_flat_direction_switch_blocks_the_opposite_quote() {
+    let mut s = strategy(Maker);
+    let old = s.decide(&signal(0.995, 0.99, 0.)).unwrap().remove(0);
+    s.register_order("yes", &old).unwrap();
+    s.retire_all();
+    s.on_order_update(&update(Canceled, "yes", 1)).unwrap();
+    let mut down = signal(0.004, 0., 0.01);
+    let replacement = s.decide(&down).unwrap().remove(0);
+    assert_eq!(replacement.outcome, Outcome::No);
+    s.register_order("no", &replacement).unwrap();
+    down.execution.pending_no_qty = replacement.quantity;
+    down.execution.yes_position_qty = 1.;
+    let mut late = update(Canceled, "yes", 2);
+    late.filled_quantity = 1.;
+    s.on_order_update(&late).unwrap();
+    s.recheck_limits(&down.execution);
+    assert_eq!(s.retiring_orders().count(), 1);
+    assert!(!s.within_cap(&down.execution));
+    s.on_order_update(&update(Canceled, "no", 3)).unwrap();
+    down.execution.pending_no_qty = 0.;
+    assert!(s.decide(&down).unwrap().is_empty());
+    down.execution.yes_position_qty = 0.;
+    assert_eq!(s.decide(&down).unwrap()[0].outcome, Outcome::No);
+}
+
+#[test]
 fn maker_size_and_ioc_overlap_share_the_same_target() {
     let mut s = strategy(Mixed);
     let mut c = signal(0.995, 0.98, 0.);
@@ -486,6 +573,7 @@ fn maker_size_and_ioc_overlap_share_the_same_target() {
     fill.filled_quantity = ioc.quantity;
     s.on_order_update(&fill).unwrap();
     c.execution.yes_position_qty = ioc.quantity;
+    s.on_order_update(&fill).unwrap();
     assert!(s.decide(&c).unwrap().is_empty());
     assert_eq!(s.retiring_orders().count(), 0);
 }
