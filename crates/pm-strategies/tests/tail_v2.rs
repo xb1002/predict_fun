@@ -491,18 +491,24 @@ fn maker_size_and_ioc_overlap_share_the_same_target() {
 }
 
 #[test]
-fn bid_can_return_while_both_previous_prices_are_retiring() {
+fn same_price_maker_waits_for_cancel_confirmation_even_with_spare_capacity() {
     let mut s = strategy(Maker);
     let mut c = signal(0.995, 0.98, 0.);
-    for (id, bid) in [("a", 0.98), ("b", 0.99), ("c", 0.98)] {
+    for (id, bid) in [("a", 0.98), ("b", 0.99)] {
         c.market.yes_bid = bid;
         s.retire_all();
         let order = s.decide(&c).unwrap().remove(0);
         s.register_order(id, &order).unwrap();
         c.execution.pending_yes_qty += order.quantity;
     }
+    s.retire_all();
     assert_eq!(s.retiring_orders().count(), 2);
-    assert!(c.execution.pending_yes_qty <= 60.);
+    assert!(s.decide(&c).unwrap().is_empty());
+    c.market.yes_bid = 0.98;
+    assert!(s.decide(&c).unwrap().is_empty());
+    s.on_order_update(&update(Canceled, "a", 1)).unwrap();
+    c.execution.pending_yes_qty = 10.;
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.98, 12.22)]);
 }
 
 #[test]

@@ -672,6 +672,8 @@ impl TailV2Strategy {
         if intents.is_empty()
             && can_make
             && same.is_none()
+            // 撤单确认前旧单仍可能成交，同一价位不能再占一份目标。
+            && !market.makers.iter().any(|o| (o.price - bid).abs() < EPS)
             && let Some(order) = plan(bid, false)
         {
             intents.push(order);
