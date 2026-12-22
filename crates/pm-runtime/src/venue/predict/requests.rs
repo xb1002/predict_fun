@@ -9,6 +9,10 @@ use pm_contracts::{ExecutionCommandUpdate, OrderEventStatus, Validate};
 use pm_nautilus::venue::predict::orders::{MarketBook, PreparedOrder, SignedOrder};
 use std::sync::Arc;
 
+fn managed_quote(intent: &TradeIntent) -> bool {
+    intent.post_only || (intent.order_kind == OrderKind::Market && intent.limit_price.is_some())
+}
+
 const MAX_REQUESTS: usize = 32;
 const COMMAND_CAPACITY: usize = 2 * MAX_REMOVALS;
 const INVALID_ORDER: &str = "preparation_expired_or_invalid";
@@ -181,7 +185,7 @@ impl Session {
         } else if self.closing {
             Some("session_closing")
         } else if let Some(reason) = self.submit_block_reason(
-            intent.post_only && intent.side == OrderSide::Buy,
+            managed_quote(intent) && intent.side == OrderSide::Buy,
             &intent.market_id,
         ) {
             Some(reason)
@@ -217,7 +221,7 @@ impl Session {
         let sequence = self.sequence;
         let input_received = super::super::rest::input_received();
         telemetry::diagnostic("predict_submit", &id, "validated");
-        if intent.post_only {
+        if managed_quote(&intent) {
             self.preparing_quotes.insert(
                 id.clone(),
                 (
@@ -260,12 +264,13 @@ impl Session {
                     }
                 };
                 telemetry::diagnostic("predict_submit", &response_id, "metadata_ready");
-                let book: Option<MarketBook> = if intent.order_kind == OrderKind::Market {
-                    telemetry::diagnostic("predict_submit", &response_id, "book_start");
-                    Some(rest.book(market_id, chain_id, intent.outcome).await?)
-                } else {
-                    None
-                };
+                let book: Option<MarketBook> =
+                    if intent.order_kind == OrderKind::Market && intent.limit_price.is_none() {
+                        telemetry::diagnostic("predict_submit", &response_id, "book_start");
+                        Some(rest.book(market_id, chain_id, intent.outcome).await?)
+                    } else {
+                        None
+                    };
                 telemetry::diagnostic("predict_submit", &response_id, "book_ready");
                 let order = metadata
                     .build_order(
@@ -317,6 +322,11 @@ impl Session {
 
     pub(crate) fn enable_ladder(&mut self) {
         self.ladder = Some(Default::default());
+    }
+
+    // 只撤回未入账的 ticket。已派发的 MARKET IOC 仍需等待真实终态。
+    pub(crate) fn expire_preparing(&mut self, market: &str) {
+        self.preparing_quotes.retain(|_, (id, ..)| id != market);
     }
 
     pub(crate) fn has_prepared_quotes(&self) -> bool {
@@ -451,7 +461,7 @@ impl Session {
         let now = pm_market_data::time::now_ns();
         telemetry::diagnostic("predict_submit", id, "owner_start");
         if let Some(reason) = self.submit_block_reason(
-            intent.post_only && intent.side == OrderSide::Buy,
+            managed_quote(intent) && intent.side == OrderSide::Buy,
             &intent.market_id,
         ) {
             return Ok(Some(self.deny(id, intent, reason)?));
@@ -1207,8 +1217,7 @@ impl Session {
                     context,
                     result,
                 } => {
-                    if intent.post_only
-                        && self.preparing_quotes.contains_key(&id)
+                    if self.preparing_quotes.contains_key(&id)
                         && let Some(queue) = &mut self.ladder
                         && let Ok(prepared) = result
                     {
@@ -1222,7 +1231,7 @@ impl Session {
                         );
                         continue;
                     }
-                    if intent.post_only && self.preparing_quotes.remove(&id).is_none() {
+                    if managed_quote(&intent) && self.preparing_quotes.remove(&id).is_none() {
                         updates.push(self.deny(&id, &intent, "quote_retired_before_dispatch")?);
                         continue;
                     }
@@ -1275,6 +1284,7 @@ impl Session {
                             .context("Predict submission details missing")?;
                         if matches!(result, Submission::Unknown)
                             && self.ladder.is_some()
+                            && details.intent.post_only
                             && awaiting_submission
                             && details.order_id.is_none()
                         {
@@ -1285,7 +1295,7 @@ impl Session {
                         if details.verification_required.is_some() {
                             self.last_refresh = Instant::now() - Duration::from_secs(61);
                         } else if awaiting_submission
-                            && details.intent.post_only
+                            && managed_quote(&details.intent)
                             && details.intent.side == OrderSide::Buy
                             && details.rejection_reason.as_deref() == Some(INSUFFICIENT_COLLATERAL)
                         {

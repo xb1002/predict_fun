@@ -148,7 +148,10 @@ impl Rejections {
             price,
             quantity: (!by_price).then_some(intent.quantity),
             book: if until_book_moves {
-                intent.bid.zip(intent.ask)
+                Some((
+                    intent.bid.unwrap_or_default(),
+                    intent.ask.unwrap_or_default(),
+                ))
             } else {
                 None
             },

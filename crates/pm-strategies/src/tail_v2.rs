@@ -1,0 +1,539 @@
+//! 双重确认后按市场锁定方向。执行快照是仓位和在途数量的唯一账本。
+use std::collections::{BTreeMap, BTreeSet};
+
+use pm_contracts::{
+    DecisionContext, ExecutionSnapshot, ManagedStrategy, OrderEventStatus, OrderKind, OrderSide,
+    OrderUpdate, Outcome, QuantityUnit, Strategy, TimeInForce, TradeIntent, Validate,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Result, StrategyError,
+    config::check,
+    kernel::floor_quantity,
+    maker::{MakerOrder, OrderChange, Rejections, buy_quote, validate_orders},
+};
+
+pub const TAIL_V2: &str = "tail_v2";
+const EPS: f64 = 1e-9;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    Taker,
+    Maker,
+    Mixed,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TailV2Config {
+    pub execution_mode: ExecutionMode,
+    pub probability_threshold: f64,
+    pub cancel_probability_threshold: f64,
+    pub min_distance_bps: f64,
+    pub base_quantity: f64,
+    pub max_probability_multiplier: f64,
+    pub max_price_multiplier: f64,
+    pub max_multiplier_price: f64,
+    pub max_orders_per_batch: usize,
+}
+
+impl Default for TailV2Config {
+    fn default() -> Self {
+        Self {
+            execution_mode: ExecutionMode::Mixed,
+            probability_threshold: 0.995,
+            cancel_probability_threshold: 0.99,
+            min_distance_bps: 5.,
+            base_quantity: 10.,
+            max_probability_multiplier: 2.,
+            max_price_multiplier: 3.,
+            max_multiplier_price: 0.90,
+            max_orders_per_batch: 5,
+        }
+    }
+}
+
+impl Validate for TailV2Config {
+    fn validate(&self) -> pm_contracts::Result<()> {
+        check(
+            self.probability_threshold > 0.5 && self.probability_threshold < 1.,
+            "probability_threshold",
+            "必须大于 0.5 且小于 1",
+        )?;
+        check(
+            (0.5..=self.probability_threshold).contains(&self.cancel_probability_threshold),
+            "cancel_probability_threshold",
+            "须介于 0.5 和开仓概率之间",
+        )?;
+        check(
+            self.min_distance_bps.is_finite() && self.min_distance_bps >= 0.,
+            "min_distance_bps",
+            "必须为非负有限数",
+        )?;
+        check(
+            self.base_quantity > 0. && (self.hard_cap() * 100.).is_finite(),
+            "base_quantity",
+            "基准份数和总额度须为正有限数",
+        )?;
+        check(
+            self.max_probability_multiplier >= 1. && self.max_price_multiplier >= 1.,
+            "max_multiplier",
+            "两个倍率上限均须至少为 1",
+        )?;
+        check(
+            (0.01..0.99).contains(&self.max_multiplier_price)
+                && (self.max_multiplier_price * 100. - (self.max_multiplier_price * 100.).round())
+                    .abs()
+                    < EPS,
+            "max_multiplier_price",
+            "须为 1 到 98 分之间的整分价格",
+        )?;
+        check(
+            (1..=5).contains(&self.max_orders_per_batch),
+            "max_orders_per_batch",
+            "每批只支持 1 至 5 单",
+        )
+    }
+}
+
+// 与回测相同，累计目标及逐档扣减后都按 0.01 份向下取整。
+fn shares(qty: f64) -> f64 {
+    (qty * 100. + 1e-8).floor() / 100.
+}
+
+impl TailV2Config {
+    fn hard_cap(&self) -> f64 {
+        self.base_quantity * self.max_probability_multiplier * self.max_price_multiplier
+    }
+
+    fn target(&self, fair: f64, price: f64) -> f64 {
+        let p =
+            ((fair - self.probability_threshold) / (1. - self.probability_threshold)).clamp(0., 1.);
+        let discount = ((0.99 - price) / (0.99 - self.max_multiplier_price)).clamp(0., 1.);
+        let qty = self.base_quantity
+            * (1. + (self.max_probability_multiplier - 1.) * p)
+            * (1. + (self.max_price_multiplier - 1.) * discount);
+        shares(qty)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TailMarket {
+    side: Outcome,
+    makers: Vec<MakerOrder>,
+    maker_target: f64,
+    late_fill: bool,
+    ioc: BTreeSet<String>,
+}
+
+impl TailMarket {
+    fn new(side: Outcome) -> Self {
+        Self {
+            side,
+            makers: Vec::new(),
+            maker_target: 0.,
+            late_fill: false,
+            ioc: BTreeSet::new(),
+        }
+    }
+
+    // 换价时旧单只占硬上限。外部挂单没有可靠价位，按已买入计入每档目标。
+    fn exposure(&self, e: &ExecutionSnapshot) -> (f64, f64) {
+        let (position, pending) = match self.side {
+            Outcome::Yes => (e.yes_position_qty + e.rollback_yes_qty, e.pending_yes_qty),
+            Outcome::No => (e.no_position_qty + e.rollback_no_qty, e.pending_no_qty),
+        };
+        let local: f64 = self.makers.iter().map(MakerOrder::remaining).sum();
+        (
+            position + (pending - local).max(0.),
+            position + pending.max(local),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TailV2State {
+    tail_v2_markets: BTreeMap<String, TailMarket>,
+}
+
+impl Validate for TailV2State {
+    fn validate(&self) -> pm_contracts::Result<()> {
+        for market in self.tail_v2_markets.values() {
+            check(
+                market.maker_target.is_finite()
+                    && market.maker_target >= 0.
+                    && market.makers.iter().filter(|o| !o.retiring).count() <= 1
+                    && market.ioc.len() <= 5
+                    && !market.ioc.contains("")
+                    && market
+                        .makers
+                        .iter()
+                        .all(|o| !market.ioc.contains(&o.client_order_id)),
+                "tail_v2_markets",
+                "订单或挂单额度无效",
+            )?;
+        }
+        validate_orders(
+            self.tail_v2_markets
+                .iter()
+                .map(|(id, m)| (id, m.makers.iter())),
+        )
+    }
+}
+
+pub struct TailV2Strategy {
+    config: TailV2Config,
+    state: TailV2State,
+    rejected: Rejections,
+    // 准备中的新单仍须双重确认，已派发挂单按撤单阈值处理。
+    pub entry_confirmed: bool,
+    pub last_no_trade_reason: Option<&'static str>,
+}
+
+impl TailV2Strategy {
+    pub fn new(config: TailV2Config) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            state: Default::default(),
+            rejected: Default::default(),
+            entry_confirmed: false,
+            last_no_trade_reason: None,
+        })
+    }
+
+    pub fn locked_side(&self, market: &str) -> Option<Outcome> {
+        self.state.tail_v2_markets.get(market).map(|m| m.side)
+    }
+
+    pub fn lock_side(&mut self, market: &str, side: Outcome) -> Result<()> {
+        let m = self
+            .state
+            .tail_v2_markets
+            .entry(market.into())
+            .or_insert_with(|| TailMarket::new(side));
+        check(m.side == side, "outcome", "同一市场不能反向")?;
+        Ok(())
+    }
+
+    pub fn register_order(&mut self, id: &str, intent: &TradeIntent) -> Result<()> {
+        intent.validate()?;
+        check(
+            !id.is_empty()
+                && intent.reason == TAIL_V2
+                && intent.side == OrderSide::Buy
+                && intent.quantity_unit == QuantityUnit::Base
+                && intent
+                    .limit_price
+                    .is_some_and(|p| p > 0. && p < 1. && p * intent.quantity >= 1. - EPS),
+            "tail_v2_intent",
+            "只接受本策略生成的买单",
+        )?;
+        let maker = match (intent.order_kind, intent.time_in_force, intent.post_only) {
+            (OrderKind::Market, TimeInForce::Ioc, false) => None,
+            (OrderKind::Limit, TimeInForce::Gtc, true) => Some(MakerOrder::new(id, intent)?),
+            _ => return Err(StrategyError::ConflictingOrder),
+        };
+        self.lock_side(&intent.market_id, intent.outcome)?;
+        let market = self
+            .state
+            .tail_v2_markets
+            .get_mut(&intent.market_id)
+            .unwrap();
+        check(
+            !market.ioc.contains(id) && !market.makers.iter().any(|o| o.client_order_id == id),
+            "client_order_id",
+            "不能重复",
+        )?;
+        if let Some(order) = maker {
+            for old in &mut market.makers {
+                old.retiring = true;
+            }
+            market.maker_target = self
+                .config
+                .target(intent.fair.unwrap_or_default(), order.price);
+            market.makers.push(order);
+        } else {
+            check(market.ioc.len() < 5, "ioc", "同一批最多 5 单")?;
+            market.ioc.insert(id.into());
+        }
+        Ok(())
+    }
+
+    pub fn apply_order_update(&mut self, u: &OrderUpdate) -> Result<bool> {
+        let Some(m) = self.state.tail_v2_markets.get_mut(&u.market_id) else {
+            return Ok(false);
+        };
+        if m.ioc.contains(&u.client_order_id) {
+            if matches!(
+                u.status,
+                OrderEventStatus::Submitted
+                    | OrderEventStatus::Accepted
+                    | OrderEventStatus::PartiallyFilled
+            ) {
+                return Ok(false);
+            }
+            m.ioc.remove(&u.client_order_id);
+            return Ok(m.ioc.is_empty()
+                && (u.reason == "noMarketMatch"
+                    || !matches!(
+                        u.status,
+                        OrderEventStatus::Denied | OrderEventStatus::Rejected
+                    )));
+        }
+        let Some(i) = m
+            .makers
+            .iter()
+            .position(|o| o.client_order_id == u.client_order_id)
+        else {
+            // HTTP 撤单已释放旧单时，迟到的成交仍须复核替换单。
+            m.late_fill |= u.filled_quantity > 0.
+                && u.fill_correction.is_none()
+                && matches!(
+                    u.status,
+                    OrderEventStatus::Filled | OrderEventStatus::PartiallyFilled
+                );
+            return Ok(false);
+        };
+        m.late_fill |= m.makers[i].retiring && u.filled_quantity > m.makers[i].filled + EPS;
+        match m.makers[i].apply(u)? {
+            OrderChange::Keep(changed) => Ok(changed),
+            OrderChange::Remove(changed) => {
+                m.makers.swap_remove(i);
+                Ok(changed)
+            }
+        }
+    }
+
+    pub fn within_cap(&self, e: &ExecutionSnapshot) -> bool {
+        e.opening_allowed
+            && self
+                .state
+                .tail_v2_markets
+                .get(&e.market_id)
+                .is_none_or(|m| m.exposure(e).1 <= self.config.hard_cap() + EPS)
+    }
+
+    pub fn recheck_limits(&mut self, e: &ExecutionSnapshot) {
+        let Some(m) = self.state.tail_v2_markets.get_mut(&e.market_id) else {
+            return;
+        };
+        let (held, used) = m.exposure(e);
+        // 后续 IOC 可按更高概率加仓，只有旧挂单的迟到成交才触发原目标复核。
+        let late_fill = std::mem::take(&mut m.late_fill);
+        for order in &mut m.makers {
+            if !e.opening_allowed
+                || self.config.execution_mode == ExecutionMode::Taker
+                || used > self.config.hard_cap() + EPS
+                || (late_fill && held + order.remaining() > m.maker_target + EPS)
+            {
+                order.retiring = true;
+            }
+        }
+    }
+
+    pub fn retiring_orders(&self) -> impl Iterator<Item = &MakerOrder> {
+        self.state
+            .tail_v2_markets
+            .values()
+            .flat_map(|m| &m.makers)
+            .filter(|o| o.retiring)
+    }
+
+    pub fn retire_all(&mut self) {
+        self.entry_confirmed = false;
+        for m in self.state.tail_v2_markets.values_mut() {
+            for o in &mut m.makers {
+                o.retiring = true;
+            }
+        }
+    }
+
+    pub fn suppress_rejected_quote(&mut self, intent: &TradeIntent, until_book_moves: bool) {
+        self.rejected
+            .suppress(intent, until_book_moves, until_book_moves);
+    }
+}
+
+impl Strategy for TailV2Strategy {
+    type Error = StrategyError;
+
+    fn decide(&mut self, ctx: &DecisionContext) -> Result<Vec<TradeIntent>> {
+        let (m, p, e) = (&ctx.market, &ctx.pricing, &ctx.execution);
+        check(
+            e.market_id == m.market_id && p.market_id == m.market_id,
+            "market_id",
+            "快照须属于同一市场",
+        )?;
+        self.last_no_trade_reason = None;
+        self.recheck_limits(e);
+        self.rejected.refresh(m);
+        let cfg = &self.config;
+        let side =
+            self.locked_side(&m.market_id)
+                .unwrap_or(if p.up_probability >= p.down_probability {
+                    Outcome::Yes
+                } else {
+                    Outcome::No
+                });
+        let (fair, bid, ask, sign) = match side {
+            Outcome::Yes => (p.up_probability, m.yes_bid, m.yes_ask, 1.),
+            Outcome::No => (p.down_probability, m.no_bid, m.no_ask, -1.),
+        };
+        let now = e.timestamp_ns.max(m.timestamp_ns);
+        let limits = m.order_constraints();
+        let valid = e.opening_allowed
+            && [
+                e.free_collateral,
+                e.yes_position_qty,
+                e.no_position_qty,
+                e.pending_yes_qty,
+                e.pending_no_qty,
+                e.rollback_yes_qty,
+                e.rollback_no_qty,
+            ]
+            .into_iter()
+            .all(|n| n.is_finite() && n >= 0.)
+            && now < m.expiry_ns
+            && p.timestamp_ns <= now
+            && now.saturating_sub(p.timestamp_ns) < crate::QUOTE_TTL_NS
+            && (0.0..=1.0).contains(&fair)
+            && m.spot.is_finite()
+            && m.spot > 0.
+            && m.strike.is_finite()
+            && m.strike > 0.
+            && (0.0..1.0).contains(&bid)
+            && (0.0..1.0).contains(&ask)
+            && (bid > 0. || ask > 0.)
+            && (ask == 0. || bid < ask)
+            && limits.tick_size > 0.
+            && limits.tick_size <= 0.01
+            && limits.quantity_increment > 0.
+            && limits.quantity_increment.is_finite()
+            && limits.min_quantity > 0.
+            && limits.min_quantity.is_finite();
+        if let Some(market) = self.state.tail_v2_markets.get_mut(&m.market_id) {
+            for o in &mut market.makers {
+                if !valid || fair < cfg.cancel_probability_threshold || o.price != bid {
+                    o.retiring = true;
+                }
+            }
+        }
+        let can_take = cfg.execution_mode != ExecutionMode::Maker && ask > 0. && ask <= 0.99;
+        let can_make = cfg.execution_mode != ExecutionMode::Taker && bid > 0.;
+        let distance = sign * (m.spot - m.strike) / m.strike * 10_000.;
+        let reason = if !valid {
+            Some("tail_input_unavailable")
+        } else if fair < cfg.probability_threshold {
+            Some("tail_probability")
+        } else if !distance.is_finite() || distance < cfg.min_distance_bps {
+            Some("tail_distance")
+        } else if !can_take && !can_make {
+            Some("tail_book_side_missing")
+        } else {
+            None
+        };
+        self.entry_confirmed = reason.is_none();
+        if reason.is_some() {
+            self.last_no_trade_reason = reason;
+            return Ok(vec![]);
+        }
+        let market = self
+            .state
+            .tail_v2_markets
+            .entry(m.market_id.clone())
+            .or_insert_with(|| TailMarket::new(side));
+        if !market.ioc.is_empty() {
+            self.entry_confirmed = can_take;
+            self.last_no_trade_reason = Some("tail_ioc_pending");
+            return Ok(vec![]);
+        }
+
+        let (mut held, used) = market.exposure(e);
+        let mut room = cfg.hard_cap() - used;
+        let same = market.makers.iter().find(|o| !o.retiring);
+        if let Some(order) = same {
+            held += order.remaining();
+        }
+        let mut collateral = e.free_collateral;
+        let mut intents = Vec::new();
+        let mut plan = |price: f64, taker: bool| {
+            let available = shares(
+                (cfg.target(fair, price) - held)
+                    .min(room)
+                    .min(collateral / price),
+            );
+            if available <= 0. || !available.is_finite() {
+                return None;
+            }
+            // 大额数量也须能按 Predict SDK 的五位有效数字原样签名。
+            let step = limits
+                .quantity_increment
+                .max(0.01)
+                .max(10_f64.powf(available.log10().floor() - 4.));
+            let qty = (floor_quantity(available, step) * 100.).round() / 100.;
+            if !qty.is_finite()
+                || qty < limits.min_quantity
+                || price * qty < 1. - EPS
+                || self.rejected.contains(&m.market_id, side, price, qty)
+            {
+                return None;
+            }
+            let mut intent = buy_quote(ctx, side, price, qty, cfg.probability_threshold, TAIL_V2);
+            intent.bid = (bid > 0.).then_some(bid);
+            intent.ask = (ask > 0.).then_some(ask);
+            if taker {
+                intent.order_kind = OrderKind::Market;
+                intent.time_in_force = TimeInForce::Ioc;
+                intent.post_only = false;
+            }
+            held += qty;
+            room -= qty;
+            collateral -= qty * price;
+            Some(intent)
+        };
+        if can_take {
+            for cent in ((cfg.max_multiplier_price * 100.).round() as u32..=99).rev() {
+                let price = f64::from(cent) / 100.;
+                if price < ask || intents.len() == cfg.max_orders_per_batch {
+                    break;
+                }
+                if let Some(order) = plan(price, true) {
+                    intents.push(order);
+                }
+            }
+        }
+        if intents.is_empty()
+            && can_make
+            && same.is_none()
+            && let Some(order) = plan(bid, false)
+        {
+            intents.push(order);
+        }
+        if intents.is_empty() {
+            self.last_no_trade_reason = Some("tail_no_room_or_quote_unchanged");
+        }
+        Ok(intents)
+    }
+}
+
+impl ManagedStrategy for TailV2Strategy {
+    type State = TailV2State;
+
+    fn on_order_update(&mut self, update: &OrderUpdate) -> Result<()> {
+        self.apply_order_update(update).map(|_| ())
+    }
+    fn snapshot_state(&self) -> Self::State {
+        self.state.clone()
+    }
+    fn restore_state(&mut self, state: Self::State) -> Result<()> {
+        state.validate()?;
+        self.entry_confirmed = false;
+        self.state = state;
+        Ok(())
+    }
+}

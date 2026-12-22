@@ -334,6 +334,7 @@ pub struct TradeIntent {
     pub time_in_force: TimeInForce,
     pub quantity: f64,
     pub quantity_unit: QuantityUnit,
+    /// LIMIT 的委托价。Predict V1 的 MARKET IOC 买单可用此字段指定最高买价。
     #[serde(deserialize_with = "required_option")]
     pub limit_price: Option<f64>,
     pub post_only: bool,

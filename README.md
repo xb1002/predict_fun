@@ -6,6 +6,7 @@
 | --- | --- | --- | --- |
 | `configs/predict.json`（默认） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | `configs/predict-v1.json` | 原生 RV | HAR-FHS | `models/v1/` |
+| [`configs/predict-tail-v2.json`](configs/predict-tail-v2.json)（尾盘双重确认） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | `configs/predict-maker-v2.json`（多档挂单） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | `configs/predict-maker-v2-obi.json`（动态净仓和配平） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 
@@ -19,6 +20,7 @@ cargo build --locked --release -p pm-runtime --bin pm-live
 export PM_LIGHTGBM_LIBRARY=/opt/lightgbm/lib_lightgbm.so
 target/release/pm-live check
 target/release/pm-live check --config configs/predict-v1.json
+target/release/pm-live check --config configs/predict-tail-v2.json
 target/release/pm-live check --config configs/predict-maker-v2.json
 target/release/pm-live check --config configs/predict-maker-v2-obi.json
 PM_COUNT_MARK_RV_ARTIFACT="$PWD/models/v2/width" PM_ACTIVITY_FHS_ARTIFACT="$PWD/models/v2/shape" \
@@ -40,6 +42,30 @@ PM_COUNT_MARK_RV_ARTIFACT="$PWD/models/v2/width" PM_ACTIVITY_FHS_ARTIFACT="$PWD/
 ```
 
 地址可带或省略末尾的 `/v1`。登录、下单、撤单、查单和账户对账共用该地址。测试网仅允许 `https://api-testnet.predict.fun`。行情发现仍使用 `configs/data.json` 中的 `predictPublic.apiBaseUrl`，行情和钱包 WebSocket 保持原地址。
+
+## Tail V2 尾盘双重确认
+
+[`tail_v2` 的独立配置](configs/predict-tail-v2.json)使用 V2 周校准概率和 Predict V1 订单协议。默认只观察，按空仓计算候选单，不模拟成交。日志和状态目录分别为 `logs/tail-v2/` 和 `state/tail-v2/`。修改 `strategy.execution_mode` 选择执行方式，切换模式不会开启发单。
+
+| 模式 | 行为 |
+| --- | --- |
+| `taker` | 有卖一才吃单。按 99¢、98¢ 依次降至卖一，最低 90¢。每个价位只报新增额度，每批最多 5 笔。 |
+| `maker` | 有买一就按买一挂一笔 post-only GTC。允许只有买一的同步盘口。同价保留排队，换价时旧单待撤量继续占用总额度。 |
+| `mixed`（默认） | 优先吃单。整批 IOC 终结后，根据最新有效信号、盘口和实际仓位重算。还有可吃额度可继续吃，否则有余量才挂买一。只有买一时可直接挂。 |
+
+与 Maker V2 共用逐 tick 定价路径。每个有效的 Binance 现货 `bookTicker` 或 Predict 同步盘口更新都会重算概率，并检查开仓、加仓和撤单。单边簿也能触发，同一批 YES、NO 和派生报价只决策一次。没有固定决策周期。
+
+所选方向未经舍入的概率须达到 `probability_threshold = 0.995`，且同向距离须达到 `min_distance_bps = 5`。上涨距离为 `(Binance 现货中价 − PTB) / PTB × 10000`，下跌取相反数。全场都可触发。第一次满足条件且盘口可用于该模式时锁定方向，持有至结算。配置了状态目录时，方向在发单前写入 `tail-v2-sides.json`，同一实例重启和参数热更新均保留方向。
+
+原挂单仍在买一且同向概率不低于 `cancel_probability_threshold = 0.99` 时保留，距离回落不单独撤单。失去买一、概率跌破撤单阈值、信号中断、行情失效、到期或暂停时撤回报价。双重确认失效时撤回尚未派发的新单。订单回报只复用最新有效概率，不延长报价期限。自行情时间起满 100 ms 无新行情即撤回报价，定时唤醒不会用旧行情重新定价。示例要求现货和盘口分别不超过 1000 ms 和 500 ms。单边盘口只使用实际存在的报价，断流、空簿和交叉盘口都不可用。
+
+目标份额为 `base_quantity × 概率倍率 × 报价倍率`。概率从开仓阈值到 100% 时线性增加到 `max_probability_multiplier = 2` 倍，报价从 99¢ 降至 `max_multiplier_price = 0.90` 时线性增加到 `max_price_multiplier = 3` 倍，两个倍率均从 1 起算并封顶。默认基准 10 份，单场同向持仓和在途合计最多 60 份，包含准备中、待撤和可识别的外部买单。还受可用余额、最小 1 USDT、0.01 份步长和签名五位有效数字约束。未达到最小金额的档位不占后续档位额度。
+
+例如概率 99.5%、距离 5 bps、空仓、卖一 97¢、余额充足时，首批分别按 99¢ 买 10 份、98¢ 买 2.22 份、97¢ 买 2.22 份。批量请求可逐笔成功或失败，HTTP 接收回执不释放额度。V1 市价单可能部分成交后进入终态，按实际成交数量记仓。
+
+**历史订单核对**　取 9 月及 12 月两组按 100 ms 采样的回测中已触发的 5 bps 订单，覆盖三种模式和 10、100、500 份基准。将方向统一映射为 YES，在确认条件成立、余额充足的假设下，按记录的概率、盘口、已知成交和待撤订单重建 125,558 次报单决策。137,423 笔订单的类型、限价与可签名数量均匹配，其中 723 笔大单按五位有效数字向下取整。核对范围限于这些报单时点，未验证逐 tick 的信号覆盖率、实盘时序、成交率或收益。
+
+**执行边界**　每笔吃单使用 `MARKET IOC BUY`，将最高买价写入签名金额比和 `pricePerShare`，同时设 `isFillOrKill = false`、`isMinAmountOut = false`、`slippageBps = 0`。全局滑点不会放宽该价格。没有上限的市价单继续使用原有盘口计算。离线测试覆盖签名和本地模拟服务，真实 V1 服务端对自定义限价的接受及跨档撮合仍待验证。拒单时不会改发无保护市价单。
 
 ## Maker 挂单
 

@@ -210,8 +210,14 @@ impl SnapshotAssembler {
                 );
             }
             CanonicalEvent::OrderBookSnapshot(s) => {
-                self.market_quotes
-                    .receive_snapshot(&self.instruments, s, visible)?;
+                if self
+                    .market_quotes
+                    .receive_snapshot(&self.instruments, s, visible)?
+                {
+                    self.triggered = true;
+                    self.last_trigger_received_ns = Some(visible);
+                    self.last_trigger_received_mono_ns = received_mono_ns;
+                }
             }
             CanonicalEvent::OrderBookDelta(d) => {
                 self.market_quotes

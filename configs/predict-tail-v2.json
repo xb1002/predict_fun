@@ -1,0 +1,48 @@
+{
+  "venue": "predict",
+  "dataConfig": "data.json",
+  "symbol": "btc",
+  "pricingArtifact": "../models/v2/shape",
+  "modelKind": "activity_fhs",
+  "fhsCalibration": "weekly",
+  "factorModels": {
+    "rvMode": "factor",
+    "rvRun": "rv",
+    "runs": [
+      {
+        "id": "rv",
+        "group": "rv",
+        "artifact": "../models/v2/width",
+        "kind": "rv",
+        "maxInputAgeMs": 3000
+      }
+    ]
+  },
+  "strategyName": "tail_v2",
+  "strategy": {
+    "execution_mode": "mixed",
+    "probability_threshold": 0.995,
+    "cancel_probability_threshold": 0.99,
+    "min_distance_bps": 5.0,
+    "base_quantity": 10.0,
+    "max_probability_multiplier": 2.0,
+    "max_price_multiplier": 3.0,
+    "max_multiplier_price": 0.9,
+    "max_orders_per_batch": 5
+  },
+  "maxSpotAgeMs": 1000,
+  "maxBookAgeMs": 500,
+  "signalCollateral": 1000,
+  "traderId": "PREDICT-TAIL-V2",
+  "executionClientEnabled": false,
+  "orderSubmissionEnabled": false,
+  "predictExecution": {
+    "enabled": false,
+    "dryRun": true
+  },
+  "strategyRecording": {
+    "enabled": true
+  },
+  "logDir": "../logs/tail-v2",
+  "stateDir": "../state/tail-v2"
+}

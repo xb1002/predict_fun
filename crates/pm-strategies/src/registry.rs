@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Result, SYMMETRIC_MAKER_V1, SYMMETRIC_MAKER_V2, StrategyError, SymmetricMakerV1Config,
     SymmetricMakerV1State, SymmetricMakerV1Strategy, SymmetricMakerV2Config, SymmetricMakerV2State,
-    SymmetricMakerV2Strategy, TAIL_IOC_V1, TAKER_IOC_V1, TailIocV1Config, TailIocV1State,
-    TailIocV1Strategy, TakerIocV1Config, TakerIocV1State, TakerIocV1Strategy,
+    SymmetricMakerV2Strategy, TAIL_IOC_V1, TAIL_V2, TAKER_IOC_V1, TailIocV1Config, TailIocV1State,
+    TailIocV1Strategy, TailV2Config, TailV2State, TailV2Strategy, TakerIocV1Config,
+    TakerIocV1State, TakerIocV1Strategy,
     kernel::{MarketDecision, MarketInput, OrderTransition, market_step, order_update_step},
 };
 
@@ -30,6 +31,7 @@ pub fn available_strategies() -> &'static [&'static str] {
     &[
         TAKER_IOC_V1,
         TAIL_IOC_V1,
+        TAIL_V2,
         SYMMETRIC_MAKER_V1,
         SYMMETRIC_MAKER_V2,
     ]
@@ -37,6 +39,10 @@ pub fn available_strategies() -> &'static [&'static str] {
 
 pub fn is_maker_name(name: &str) -> bool {
     matches!(name, SYMMETRIC_MAKER_V1 | SYMMETRIC_MAKER_V2)
+}
+
+pub fn records_dispatch(name: &str) -> bool {
+    is_maker_name(name) || name == TAIL_V2
 }
 
 pub fn get_strategy_spec(name: &str) -> Result<StrategySpec> {
@@ -48,6 +54,11 @@ pub fn get_strategy_spec(name: &str) -> Result<StrategySpec> {
         }),
         TAIL_IOC_V1 => Ok(StrategySpec {
             name: TAIL_IOC_V1,
+            kind: StrategyKind::Tail,
+            has_numeric_kernel: false,
+        }),
+        TAIL_V2 => Ok(StrategySpec {
+            name: TAIL_V2,
             kind: StrategyKind::Tail,
             has_numeric_kernel: false,
         }),
@@ -94,6 +105,7 @@ pub fn get_numeric_kernel(name: &str) -> Result<NumericStrategyKernel> {
 pub enum StrategyConfig {
     Taker(TakerIocV1Config),
     Tail(TailIocV1Config),
+    TailV2(TailV2Config),
     Maker(SymmetricMakerV1Config),
     MakerV2(SymmetricMakerV2Config),
 }
@@ -104,6 +116,7 @@ pub enum StrategyConfig {
 pub enum StrategyState {
     Taker(TakerIocV1State),
     Tail(TailIocV1State),
+    TailV2(TailV2State),
     Maker(SymmetricMakerV1State),
     MakerV2(SymmetricMakerV2State),
 }
@@ -113,6 +126,7 @@ impl Validate for StrategyState {
         match self {
             Self::Taker(state) => state.validate(),
             Self::Tail(state) => state.validate(),
+            Self::TailV2(state) => state.validate(),
             Self::Maker(state) => state.validate(),
             Self::MakerV2(state) => state.validate(),
         }
@@ -122,6 +136,7 @@ impl Validate for StrategyState {
 pub enum SelectedStrategy {
     Taker(TakerIocV1Strategy),
     Tail(TailIocV1Strategy),
+    TailV2(TailV2Strategy),
     Maker(SymmetricMakerV1Strategy),
     MakerV2(SymmetricMakerV2Strategy),
 }
@@ -129,11 +144,15 @@ impl SelectedStrategy {
     pub fn is_maker(&self) -> bool {
         matches!(self, Self::Maker(_) | Self::MakerV2(_))
     }
+    pub fn manages_orders(&self) -> bool {
+        self.is_maker() || matches!(self, Self::TailV2(_))
+    }
     pub fn recheck_limits(&mut self, account: &pm_contracts::ExecutionSnapshot) {
         match self {
             Self::Maker(s) => {
                 s.recheck_limits(account);
             }
+            Self::TailV2(s) => s.recheck_limits(account),
             Self::MakerV2(s) => {
                 s.recheck_limits(account);
             }
@@ -141,10 +160,11 @@ impl SelectedStrategy {
         }
     }
     pub fn retiring_orders(&self) -> impl Iterator<Item = &crate::maker::MakerOrder> {
-        let (single, ladder) = match self {
-            Self::Maker(s) => (Some(s), None),
-            Self::MakerV2(s) => (None, Some(s)),
-            _ => (None, None),
+        let (single, ladder, tail) = match self {
+            Self::Maker(s) => (Some(s), None, None),
+            Self::MakerV2(s) => (None, Some(s), None),
+            Self::TailV2(s) => (None, None, Some(s)),
+            _ => (None, None, None),
         };
         single
             .into_iter()
@@ -154,11 +174,13 @@ impl SelectedStrategy {
                     .into_iter()
                     .flat_map(SymmetricMakerV2Strategy::retiring_orders),
             )
+            .chain(tail.into_iter().flat_map(TailV2Strategy::retiring_orders))
     }
     pub fn suppress_rejected_quote(&mut self, intent: &TradeIntent, until_book_moves: bool) {
         match self {
             Self::Maker(s) => s.suppress_rejected_quote(intent, until_book_moves),
             Self::MakerV2(s) => s.suppress_rejected_quote(intent, until_book_moves),
+            Self::TailV2(s) => s.suppress_rejected_quote(intent, until_book_moves),
             _ => {}
         }
     }
@@ -166,6 +188,7 @@ impl SelectedStrategy {
         match self {
             Self::Maker(s) => s.apply_order_update(update),
             Self::MakerV2(s) => s.apply_order_update(update),
+            Self::TailV2(s) => s.apply_order_update(update),
             _ => self.on_order_update(update).map(|_| false),
         }
     }
@@ -173,11 +196,12 @@ impl SelectedStrategy {
         match self {
             Self::Maker(s) => s.register_order(id, intent),
             Self::MakerV2(s) => s.register_order(id, intent),
+            Self::TailV2(s) => s.register_order(id, intent),
             _ => Ok(()),
         }
     }
     pub fn replay_order(&mut self, intent: &TradeIntent, update: &OrderUpdate) -> Result<()> {
-        if self.is_maker() {
+        if self.manages_orders() {
             update.validate()?;
             if update.market_id != intent.market_id
                 || update.instrument_id != intent.instrument_id
@@ -188,6 +212,7 @@ impl SelectedStrategy {
             match self {
                 Self::Maker(s) => s.track_order(&update.client_order_id, intent)?,
                 Self::MakerV2(s) => s.track_order(&update.client_order_id, intent)?,
+                Self::TailV2(s) => s.register_order(&update.client_order_id, intent)?,
                 _ => unreachable!(),
             }
         }
@@ -197,6 +222,11 @@ impl SelectedStrategy {
         match self {
             Self::Maker(s) => s.cancel_orders(),
             Self::MakerV2(s) => s.cancel_orders(),
+            Self::TailV2(s) => s
+                .retiring_orders()
+                .filter(|o| o.acknowledged)
+                .map(|o| o.client_order_id.clone())
+                .collect(),
             _ => vec![],
         }
     }
@@ -204,6 +234,7 @@ impl SelectedStrategy {
         match self {
             Self::Maker(s) => s.retire_all(),
             Self::MakerV2(s) => s.retire_all(),
+            Self::TailV2(s) => s.retire_all(),
             _ => {}
         }
     }
@@ -212,6 +243,7 @@ impl SelectedStrategy {
         match self {
             Self::Taker(s) => s.last_no_trade_reason,
             Self::Tail(s) => s.last_no_trade_reason,
+            Self::TailV2(s) => s.last_no_trade_reason,
             Self::Maker(s) => s.last_no_trade_reason,
             Self::MakerV2(s) => s.last_no_trade_reason,
         }
@@ -232,6 +264,12 @@ pub fn create_strategy(name: &str, config: Option<StrategyConfig>) -> Result<Sel
         )?)),
         (TAIL_IOC_V1, Some(StrategyConfig::Tail(config))) => {
             Ok(SelectedStrategy::Tail(TailIocV1Strategy::new(config)?))
+        }
+        (TAIL_V2, None) => Ok(SelectedStrategy::TailV2(TailV2Strategy::new(
+            TailV2Config::default(),
+        )?)),
+        (TAIL_V2, Some(StrategyConfig::TailV2(config))) => {
+            Ok(SelectedStrategy::TailV2(TailV2Strategy::new(config)?))
         }
         (SYMMETRIC_MAKER_V1, None) => Ok(SelectedStrategy::Maker(SymmetricMakerV1Strategy::new(
             SymmetricMakerV1Config::default(),
@@ -255,6 +293,7 @@ impl Strategy for SelectedStrategy {
         match self {
             Self::Taker(strategy) => strategy.decide(context),
             Self::Tail(strategy) => strategy.decide(context),
+            Self::TailV2(strategy) => strategy.decide(context),
             Self::Maker(strategy) => strategy.decide(context),
             Self::MakerV2(strategy) => strategy.decide(context),
         }
@@ -267,6 +306,7 @@ impl ManagedStrategy for SelectedStrategy {
         match self {
             Self::Taker(strategy) => strategy.on_order_update(update),
             Self::Tail(strategy) => strategy.on_order_update(update),
+            Self::TailV2(strategy) => strategy.on_order_update(update),
             Self::Maker(strategy) => strategy.on_order_update(update),
             Self::MakerV2(strategy) => strategy.on_order_update(update),
         }
@@ -275,6 +315,7 @@ impl ManagedStrategy for SelectedStrategy {
         match self {
             Self::Taker(strategy) => StrategyState::Taker(strategy.snapshot_state()),
             Self::Tail(strategy) => StrategyState::Tail(strategy.snapshot_state()),
+            Self::TailV2(strategy) => StrategyState::TailV2(strategy.snapshot_state()),
             Self::Maker(strategy) => StrategyState::Maker(strategy.snapshot_state()),
             Self::MakerV2(strategy) => StrategyState::MakerV2(strategy.snapshot_state()),
         }
@@ -283,6 +324,7 @@ impl ManagedStrategy for SelectedStrategy {
         match (self, state) {
             (Self::Taker(strategy), StrategyState::Taker(state)) => strategy.restore_state(state),
             (Self::Tail(strategy), StrategyState::Tail(state)) => strategy.restore_state(state),
+            (Self::TailV2(strategy), StrategyState::TailV2(state)) => strategy.restore_state(state),
             (Self::Maker(strategy), StrategyState::Maker(state)) => strategy.restore_state(state),
             (Self::MakerV2(strategy), StrategyState::MakerV2(state)) => {
                 strategy.restore_state(state)

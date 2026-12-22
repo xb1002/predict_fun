@@ -73,7 +73,7 @@ pub(super) fn record_run(
         "max_spot_age_ms":c.max_spot_age_ms,"max_book_age_ms":c.max_book_age_ms,
         "quote_sampling":{"interval_ms":c.strategy_recording.evaluation_quote_interval_ms,"clock":"local_visible_timestamp_ns","selection":"first_in_bucket","format":"evaluation_quote_v1"},
         "decision_sampling":{"interval_ms":c.strategy_recording.sample_interval_ms,"clock":"market.timestamp_ns","selection":"last_in_bucket"},
-        "signal_recording":if pm_strategies::registry::is_maker_name(&c.strategy_name) { "order_dispatch" } else { "order_signal" },"runtime_timing":c.runtime_timing,"model_runtime":c.model_runtime,
+        "signal_recording":if pm_strategies::registry::records_dispatch(&c.strategy_name) { "order_dispatch" } else { "order_signal" },"runtime_timing":c.runtime_timing,"model_runtime":c.model_runtime,
     });
     crate::models::record_models(&mut record, c, pricing)?;
     record.as_object_mut().unwrap().extend(
@@ -333,6 +333,92 @@ mod tests {
                 .unwrap();
             assert_eq!(row["context"]["market"]["timestamp_ns"], 1_020_000_000);
             assert_eq!(row["intents"], json!([]));
+        }
+    }
+
+    #[test]
+    fn only_tail_v2_can_trade_synced_one_sided_books_and_never_a_gap() {
+        use pm_market_data::sources::{order_book::OrderBooks, predict};
+        let m: PredictMarket = serde_json::from_value(json!({"slug":"sample","market_id":"123","category_id":"456","start_ns":1_000_000_000i64,"expiry_ns":301_000_000_000i64,"yes_id":"yes","no_id":"no","price_feed_id":1,"symbol":"btcusdt","decimal_precision":2,"trading_enabled":true})).unwrap();
+        for (bids, asks, expected) in [
+            (json!([[0.99, 2]]), json!([]), Some((0.99, 0., 0., 0.01))),
+            (json!([]), json!([[0.98, 2]]), Some((0., 0.98, 0.02, 0.))),
+            (json!([]), json!([]), None),
+        ] {
+            for name in [pm_strategies::TAIL_V2, pm_strategies::SYMMETRIC_MAKER_V2] {
+                let mut config: RuntimeConfig = serde_json::from_str(include_str!(
+                    "../../../../../configs/predict-tail-v2.json"
+                ))
+                .unwrap();
+                config.strategy_name = name.into();
+                let mut snapshots = crate::pricing_sources::PricingAssembly::for_runtime(&config)
+                    .assembler(
+                        super::super::instruments::instrument_map(&m, 100., m.start_ns).unwrap(),
+                    )
+                    .unwrap();
+                let t = 1_100_000_000;
+                let spot = pm_market_data::sources::binance::parse(
+                    r#"{"stream":"btcusdt@bookTicker","data":{"b":"100","a":"101","B":"1","A":"3"}}"#,
+                    "t", t,
+                ).unwrap().remove(0);
+                snapshots.receive(spot.event).unwrap();
+                assert!(snapshots.take_trigger());
+                let text = json!({"type":"M","topic":"predictOrderbook/123","data":{"marketId":123,"version":1,"updateTimestampMs":1100,"bids":bids,"asks":asks}}).to_string();
+                let predict::Message::Books(records) =
+                    predict::parse_message(&text, std::slice::from_ref(&m), "t", t).unwrap()
+                else {
+                    panic!()
+                };
+                let mut books = OrderBooks::default();
+                let mut clock = None;
+                for record in records {
+                    let update = books.process(&record.event).unwrap();
+                    assert!(update.quotes.is_empty());
+                    clock = clock.or(update.freshness);
+                    snapshots.ingest(record.event).unwrap();
+                }
+                let mut clock = clock.unwrap();
+                snapshots.ingest_book_freshness(clock.clone()).unwrap();
+                let tick = snapshots.snapshot(t).unwrap();
+                let tail = name == pm_strategies::TAIL_V2;
+                assert_eq!(snapshots.take_trigger(), tail);
+                // 迟到的整簿和互补 NO 不能再次触发定价。
+                let older = text.replace("1100", "1099");
+                let predict::Message::Books(late) =
+                    predict::parse_message(&older, std::slice::from_ref(&m), "t", t + 1).unwrap()
+                else {
+                    panic!()
+                };
+                for record in late {
+                    snapshots.receive(record.event).unwrap();
+                }
+                assert!(!snapshots.take_trigger());
+                assert_eq!(
+                    tick.as_ref()
+                        .map(|q| (q.yes_bid, q.yes_ask, q.no_bid, q.no_ask)),
+                    if tail { expected } else { None }
+                );
+                if let Some(market) = tick {
+                    let mut c = super::super::common::context(0.995, 0.995);
+                    c.market = market;
+                    c.pricing.market_id = m.market_id.clone();
+                    c.execution.market_id = m.market_id.clone();
+                    c.pricing.timestamp_ns = t;
+                    c.execution.timestamp_ns = t;
+                    let mut strategy = pm_strategies::create_strategy(name, None).unwrap();
+                    let (orders, _) = super::super::observation::decide(&mut strategy, &c).unwrap();
+                    assert_eq!(orders[0].post_only, c.market.yes_ask == 0.);
+                    assert!(!snapshots.evaluation_quote().unwrap().complete);
+                    assert!(snapshots.snapshot(t + 500_000_001).unwrap().is_none());
+                    clock.valid = false;
+                    clock.received_ns = t + 500_000_002;
+                    snapshots.receive_book_freshness(clock).unwrap();
+                    assert_eq!(
+                        snapshots.market_data_unavailable_reason(t + 500_000_002),
+                        Some("predict_book_unsynced")
+                    );
+                }
+            }
         }
     }
 

@@ -51,7 +51,7 @@ impl OrderBooks {
                 instrument_id: instrument.clone(),
                 received_ns: received,
                 source_ns: snapshot.envelope.ts_event_ns,
-                valid: bbo.is_some(),
+                valid: bbo.is_some() || (bid.is_some() != ask.is_some()),
             });
         if freshness.as_ref().is_some_and(|f| f.valid) {
             state.last_received = Some(received);

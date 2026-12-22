@@ -73,10 +73,12 @@ pub fn decide(
     if context.market.timestamp_ns >= context.market.expiry_ns {
         return Ok((vec![], Some("market_expired")));
     }
-    if context.market.yes_bid <= 0.
-        || context.market.yes_ask <= 0.
-        || context.market.no_bid <= 0.
-        || context.market.no_ask <= 0.
+    let tail = matches!(strategy, SelectedStrategy::TailV2(_));
+    if !tail
+        && (context.market.yes_bid <= 0.
+            || context.market.yes_ask <= 0.
+            || context.market.no_bid <= 0.
+            || context.market.no_ask <= 0.)
     {
         return Ok((vec![], Some("market_quote_missing")));
     }
@@ -92,6 +94,11 @@ pub fn decide(
             && context.execution.pending_no_qty == 0.,
         "observation assumes zero positions and no live orders"
     );
+    // Tail V2 在观察模式也锁定首个可交易方向，不登记虚拟订单。
+    if tail {
+        let intents = strategy.decide(context)?;
+        return Ok((intents, strategy.no_trade_reason()));
+    }
     let before = strategy.snapshot_state();
     let result = strategy.decide(context);
     let reason = strategy.no_trade_reason();

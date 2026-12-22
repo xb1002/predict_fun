@@ -41,6 +41,33 @@ fn profiles_select_independent_point_models_with_trading_disabled() {
 }
 
 #[test]
+fn tail_v2_uses_weekly_calibration_and_starts_in_observation_mode() {
+    let config = RuntimeConfig::load_readonly(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/predict-tail-v2.json"),
+    )
+    .unwrap();
+    assert_eq!(config.model_kind, ModelKind::ActivityFhs);
+    assert!(config.pricing_artifact.ends_with("models/v2/shape"));
+    assert!(
+        config.factor_models.runs[0]
+            .artifact
+            .ends_with("models/v2/width")
+    );
+    assert_eq!(
+        serde_json::to_value(config.fhs_calibration).unwrap(),
+        "weekly"
+    );
+    assert_eq!(config.strategy_name, pm_strategies::TAIL_V2);
+    let pm_strategies::StrategyConfig::TailV2(c) = config.strategy_config().unwrap() else {
+        panic!("expected Tail V2");
+    };
+    assert_eq!(c, pm_strategies::TailV2Config::default());
+    assert!(!config.execution_available() && !config.predict_execution.enabled);
+    assert!(!config.order_submission_enabled && config.predict_execution.dry_run);
+    assert!(config.state_dir.as_ref().unwrap().ends_with("tail-v2"));
+}
+
+#[test]
 fn maker_v2_profile_selects_the_ladder_without_enabling_orders() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../configs/predict-maker-v2.json");

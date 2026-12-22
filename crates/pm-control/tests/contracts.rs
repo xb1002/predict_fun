@@ -35,6 +35,33 @@ fn strategy_catalog_is_execution_neutral_and_uses_canonical_parameters() {
 }
 
 #[test]
+fn tail_v2_validates_mode_and_threshold_hot_updates() {
+    let initial = settings(pm_strategies::TAIL_V2);
+    assert_eq!(initial.strategy["execution_mode"], "mixed");
+    for mode in ["maker", "taker", "mixed", "unknown"] {
+        let update = serde_json::from_value(json!({"request_id":"mode","expected_revision":0,
+            "strategy_patch":{"execution_mode":mode,"base_quantity":100.}}))
+        .unwrap();
+        let candidate = initial.candidate(&update, 1, false);
+        if mode == "unknown" {
+            assert!(candidate.is_err());
+        } else {
+            let next = candidate.unwrap();
+            assert_eq!(next.strategy["execution_mode"], mode);
+            assert_eq!(next.strategy["base_quantity"], 100.);
+            assert_eq!(next.strategy["min_distance_bps"], 5.);
+        }
+    }
+    assert!(
+        canonical(
+            pm_strategies::TAIL_V2,
+            json!({"cancel_probability_threshold":1.})
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn maker_v2_updates_the_ladder_without_loading_v1_parameters() {
     let initial = settings(pm_strategies::SYMMETRIC_MAKER_V2);
     assert_eq!(

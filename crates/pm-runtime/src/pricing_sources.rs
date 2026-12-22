@@ -9,11 +9,17 @@ use pm_nautilus::{
 #[derive(Clone, Debug)]
 pub struct PricingAssembly {
     snapshot: SnapshotConfig,
+    policy: BookQuotePolicy,
 }
 impl PricingAssembly {
     pub fn for_runtime(config: &crate::config::RuntimeConfig) -> Self {
         Self {
             snapshot: config.snapshot_config(),
+            policy: if config.strategy_name == pm_strategies::TAIL_V2 {
+                BookQuotePolicy::PredictOneSided
+            } else {
+                BookQuotePolicy::default()
+            },
         }
     }
     pub fn snapshot_config(&self) -> &SnapshotConfig {
@@ -23,11 +29,7 @@ impl PricingAssembly {
         1
     }
     pub fn assembler(&self, market: InstrumentMap) -> Result<SnapshotAssembler> {
-        SnapshotAssembler::with_book_policy(
-            market,
-            self.snapshot.clone(),
-            BookQuotePolicy::ComplementFromSource("predict_public_bbo"),
-        )
+        SnapshotAssembler::with_book_policy(market, self.snapshot.clone(), self.policy)
     }
     pub fn validate_requirements(
         &self,

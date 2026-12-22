@@ -21,7 +21,11 @@ pub mod state;
 pub mod symmetric_maker_v1;
 pub mod symmetric_maker_v2;
 pub mod tail_ioc_v1;
+pub mod tail_v2;
 pub mod taker_ioc_v1;
+
+/// Predict 的 V2 策略从最新有效行情起算的报价有效期。
+pub const QUOTE_TTL_NS: i64 = 100_000_000;
 
 pub use config::{
     BASE_QUANTITY, InflightOrderMode, LimitPriceCap, NetCapMode, OrderQuantityMode, TAIL_IOC_V1,
@@ -40,4 +44,5 @@ pub use symmetric_maker_v2::{
     SYMMETRIC_MAKER_V2, SymmetricMakerV2Config, SymmetricMakerV2State, SymmetricMakerV2Strategy,
 };
 pub use tail_ioc_v1::TailIocV1Strategy;
+pub use tail_v2::{TAIL_V2, TailV2Config, TailV2State, TailV2Strategy};
 pub use taker_ioc_v1::TakerIocV1Strategy;

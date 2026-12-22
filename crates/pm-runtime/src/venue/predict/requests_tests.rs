@@ -120,8 +120,16 @@ async fn server(session: &mut Session) -> Server {
             let mut rows=Vec::new();
             let mut previous=0;
             for (i,order) in body["data"].as_array().unwrap().iter().enumerate(){
-                assert_eq!(order["isPostOnly"],true);
-                assert_eq!(order["strategy"],"LIMIT");
+                if order["strategy"] == "MARKET" {
+                    assert_eq!(order["isFillOrKill"],false);
+                    assert_eq!(order["isMinAmountOut"],false);
+                    assert_eq!(order["slippageBps"],"0");
+                    assert!(order.get("isPostOnly").is_none());
+                    s.payloads.lock().unwrap().push(order.clone());
+                } else {
+                    assert_eq!(order["isPostOnly"],true);
+                    assert_eq!(order["strategy"],"LIMIT");
+                }
                 let hash=order["order"]["hash"].as_str().unwrap().to_string();
                 let id=order["order"]["salt"].as_str().unwrap().to_string();
                 assert!(id.parse::<u64>().unwrap()>previous);
@@ -2357,18 +2365,95 @@ async fn order_options_reach_http_and_keep_venue_rejection_and_ack_boundaries() 
 }
 
 #[tokio::test]
+async fn tail_v2_prepares_one_price_capped_batch_and_never_sends_an_expired_ticket() {
+    use pm_contracts::Strategy;
+
+    for expire in [false, true] {
+        let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+        let server = server(&mut s).await;
+        s.enable_ladder();
+        s.manual_cancels = true;
+        s.config.slippage_bps = 100;
+        s.account.collateral = integer("50000000000000000000").unwrap();
+        s.account.recompute_available(&s.assembly.state).unwrap();
+        let (_, market) = intent(&s, "456", 10.);
+        let mut c = common::context(0.995, 0.995);
+        c.market.market_id = market.market_id.clone();
+        c.market.yes_instrument_id = market.yes_instrument_id.clone();
+        c.pricing.market_id = market.market_id.clone();
+        c.execution.market_id = market.market_id.clone();
+        c.market.spot = 100_050.;
+        c.market.yes_bid = 0.96;
+        c.market.yes_ask = 0.97;
+        c.market.min_order_quantity = Some(0.01);
+        let mut strategy = pm_strategies::create_strategy(pm_strategies::TAIL_V2, None).unwrap();
+        let orders = strategy.decide(&c).unwrap();
+        assert_eq!(orders.len(), 3);
+        for order in &orders {
+            let (id, denial) = s.start_submit(order, &market).unwrap();
+            assert!(denial.is_none());
+            strategy.register_order(&id, order).unwrap();
+        }
+        assert_eq!(s.inflight_counts("456"), [3, 0]);
+        if expire {
+            s.expire_preparing("456");
+        }
+        let replies = until(&mut s, |s| s.requests.is_empty()).await;
+        assert_eq!(server.state.books.load(Ordering::SeqCst), 0);
+        if expire {
+            assert_eq!(replies.len(), 3);
+            assert!(
+                replies
+                    .iter()
+                    .all(|u| u.reason == "quote_retired_before_dispatch")
+            );
+            assert_eq!(s.inflight_counts("456"), [0, 0]);
+        } else {
+            assert!(replies.is_empty());
+            assert_eq!(s.ladder.as_ref().unwrap().ready.len(), 3);
+        }
+        s.dispatch_ladder(|_| Some((i64::MAX, usize::MAX))).unwrap();
+        until(&mut s, |s| s.requests.is_empty()).await;
+        assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            server.state.batches.load(Ordering::SeqCst),
+            usize::from(!expire)
+        );
+        if !expire {
+            let data = server.state.payloads.lock().unwrap();
+            assert_eq!(data.len(), 3);
+            for (i, order) in data.iter().enumerate() {
+                assert_eq!(
+                    order["pricePerShare"],
+                    format!("{}0000000000000000", 99 - i)
+                );
+            }
+            assert_eq!(data[1]["order"]["makerAmount"], "2175600000000000000");
+            assert_eq!(data[1]["order"]["takerAmount"], "2220000000000000000");
+            let snapshot = s.snapshot(&market, pm_market_data::time::now_ns()).unwrap();
+            common::approx(snapshot.pending_yes_qty, 14.44);
+            assert!(strategy.decide(&c).unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn market_ioc_partial_cancel_and_fok_fill_keep_quantity_and_recovery() {
     use super::super::super::{account, execution_state::PredictExecutionState, rest::Lookup};
     use pm_contracts::TimeInForce;
     for account_mode in [false, true] {
-        for tif in [TimeInForce::Ioc, TimeInForce::Fok] {
+        for (tif, cap) in [
+            (TimeInForce::Ioc, None),
+            (TimeInForce::Ioc, Some(0.41)),
+            (TimeInForce::Fok, None),
+        ] {
             let (mut session, dir, mut fill, _) =
                 super::super::tests::capture_fixture_mode(account_mode);
             let server = server(&mut session).await;
             let (mut order, context) = intent(&session, "456", 2.6);
             order.order_kind = OrderKind::Market;
             order.time_in_force = tif;
-            order.limit_price = None;
+            order.limit_price = cap;
             let (id, _) = session.start_submit(&order, &context).unwrap();
             until(&mut session, |s| s.requests.is_empty()).await;
             assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);

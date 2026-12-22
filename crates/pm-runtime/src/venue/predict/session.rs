@@ -2082,7 +2082,7 @@ impl Session {
                 &config.strategy_name,
                 Some(config.strategy_config()?),
             )?
-            .is_maker(),
+            .manages_orders(),
             account_stream: None,
             refresh_deferred: false,
             recovery_task: None,

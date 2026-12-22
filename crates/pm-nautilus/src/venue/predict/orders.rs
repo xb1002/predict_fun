@@ -167,7 +167,7 @@ impl ExecutionMarket {
         slippage_bps: u16,
     ) -> Result<PreparedOrder> {
         intent.validate()?;
-        let policy = OrderPolicy::for_intent(intent, slippage_bps)?;
+        let mut policy = OrderPolicy::for_intent(intent, slippage_bps)?;
         self.validate(&intent.market_id, self.chain_id, now_ns)?;
         ensure!(
             self.market.trading_status == "OPEN" || intent.post_only,
@@ -194,14 +194,17 @@ impl ExecutionMarket {
             quantity == retain_significant(quantity, 5),
             "Predict quantity exceeds SDK precision"
         );
-        let amounts = match intent.order_kind {
-            OrderKind::Limit => {
-                let price = Decimal::from_str(
-                    &intent
-                        .limit_price
-                        .expect("validated limit price")
-                        .to_string(),
-                )?;
+        let amounts = match intent.limit_price {
+            Some(price) => {
+                if intent.order_kind == OrderKind::Market {
+                    ensure!(
+                        intent.side == OrderSide::Buy && intent.time_in_force == TimeInForce::Ioc,
+                        "Predict price protection requires MARKET IOC BUY"
+                    );
+                    // V1 由签名金额比限制买价，不能再用盘口最差价或全局滑点放宽上限。
+                    policy.slippage_bps = 0;
+                }
+                let price = Decimal::from_str(&price.to_string())?;
                 ensure!(
                     price.scale() <= u32::from(self.market.decimal_precision),
                     "Predict price exceeds market precision"
@@ -213,7 +216,7 @@ impl ExecutionMarket {
                 );
                 limit_amounts(intent.side, price, quantity)?
             }
-            OrderKind::Market => {
+            None => {
                 ensure!(
                     !intent.post_only,
                     "Predict market order cannot be post-only"
@@ -1187,6 +1190,46 @@ mod tests {
             m.build_order(&i, wallet, U256::from(123), U256::ZERO, NOW, None, 0)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn capped_market_buy_signs_quantity_at_ceiling_without_extra_slippage() {
+        let signer = EoaSigner::new(&format!("{:064x}", 1), ADDRESS).unwrap();
+        let mut i = intent();
+        i.order_kind = OrderKind::Market;
+        i.time_in_force = TimeInForce::Ioc;
+        i.limit_price = Some(0.98);
+        let build = |i: &TradeIntent| {
+            market().build_order(
+                i,
+                signer.address(),
+                U256::from(1),
+                U256::ZERO,
+                NOW,
+                None,
+                250,
+            )
+        };
+        let order = build(&i).unwrap();
+        assert_eq!(order.order.makerAmount, wei("9.8").unwrap());
+        assert_eq!(order.order.takerAmount, wei("10").unwrap());
+        let data = signer.sign(&order).unwrap().payload()["data"].clone();
+        assert_eq!(data["strategy"], "MARKET");
+        assert_eq!(data["pricePerShare"], wei("0.98").unwrap().to_string());
+        assert_eq!(data["slippageBps"], "0");
+        assert_eq!(data["isFillOrKill"], false);
+        assert_eq!(data["isMinAmountOut"], false);
+        i.limit_price = Some(0.9815);
+        assert!(build(&i).is_err());
+        i.limit_price = Some(0.98);
+        i.quantity = 1.;
+        assert!(build(&i).is_err());
+        i.quantity = 10.;
+        i.time_in_force = TimeInForce::Fok;
+        assert!(build(&i).is_err());
+        i.time_in_force = TimeInForce::Ioc;
+        i.side = OrderSide::Sell;
+        assert!(build(&i).is_err());
     }
 
     #[test]

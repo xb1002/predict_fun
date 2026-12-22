@@ -15,6 +15,7 @@ use pm_contracts::{
 };
 use pm_models::data::Bar;
 use pm_nautilus::{pricing_input::PricingPriceStream, snapshot::SnapshotAssembler};
+use pm_strategies::{QUOTE_TTL_NS, SelectedStrategy};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
@@ -63,6 +64,43 @@ pub(super) async fn backfill_bars(
     Ok((bars, events))
 }
 
+// 方向可能在首笔成交前就锁定，不能只从活跃订单恢复。
+#[derive(Default)]
+struct TailSides(BTreeMap<String, (i64, pm_contracts::Outcome)>);
+
+impl TailSides {
+    fn load(path: Option<&std::path::Path>) -> Result<Self> {
+        if let Some(path) = path
+            && path.try_exists()?
+        {
+            return Ok(Self(serde_json::from_slice(&std::fs::read(path)?)?));
+        }
+        Ok(Self::default())
+    }
+
+    fn remember(
+        &mut self,
+        path: Option<&std::path::Path>,
+        market: &pm_contracts::MarketSnapshot,
+        side: pm_contracts::Outcome,
+    ) -> Result<()> {
+        if let Some(previous) = self.0.get(&market.market_id) {
+            ensure!(
+                *previous == (market.expiry_ns, side),
+                "Tail V2 market identity or direction changed"
+            );
+            return Ok(());
+        }
+        self.0.retain(|_, (end, _)| *end > market.timestamp_ns);
+        self.0
+            .insert(market.market_id.clone(), (market.expiry_ns, side));
+        if let Some(path) = path {
+            pm_archive::files::atomic_write(path, &serde_json::to_vec(&self.0)?, true)?;
+        }
+        Ok(())
+    }
+}
+
 struct Market {
     snapshots: SnapshotAssembler,
     strategy: pm_strategies::SelectedStrategy,
@@ -70,6 +108,16 @@ struct Market {
     decisions: u64,
     candidates: u64,
     initial_recorded: bool,
+}
+
+impl Market {
+    fn withdraw_quotes(&mut self, session: &mut super::session::Session) -> Result<()> {
+        self.maker.ladder_quote = None;
+        if matches!(self.strategy, SelectedStrategy::TailV2(_)) {
+            session.expire_preparing(&self.snapshots.instruments.context.market_id);
+        }
+        session.sync_quotes(&mut self.strategy, true)
+    }
 }
 
 #[derive(Default)]
@@ -82,7 +130,7 @@ struct MakerEvents {
 }
 
 impl MakerEvents {
-    // 回放只在有效行情上更新 Fair。订单事件沿用该次定价，不能延长报价寿命。
+    // 每个有效行情 tick 都重新定价，执行事件只能复用尚未过期的 Fair。
     fn ladder_price(
         &mut self,
         market_tick_ns: Option<i64>,
@@ -92,7 +140,7 @@ impl MakerEvents {
     ) -> Result<SnapshotPrice> {
         if let Some(t) = market_tick_ns {
             self.ladder_quote = None;
-            let until = t.saturating_add(100_000_000).min(expiry_ns);
+            let until = t.saturating_add(QUOTE_TTL_NS).min(expiry_ns);
             if now < until {
                 let result = price()?;
                 if let SnapshotPrice::Ready(fair) = &result {
@@ -146,7 +194,7 @@ impl MakerEvents {
         intent: Option<&TradeIntent>,
     ) -> Result<()> {
         self.order_changed |= strategy.apply_order_update(update)?;
-        if !strategy.is_maker() {
+        if !strategy.manages_orders() {
             return Ok(());
         }
         if !matches!(
@@ -204,17 +252,23 @@ fn recheck_quotes(
     let now = pm_market_data::time::now_ns();
     for (id, child) in markets {
         child.maker.checked_account = None;
-        if !child.strategy.is_maker() {
+        if !child.strategy.manages_orders() {
             continue;
         }
         let retire = !enabled || !session.ready(now) || !session.market_ready(id);
         if retire {
+            if matches!(child.strategy, SelectedStrategy::TailV2(_)) {
+                session.expire_preparing(id);
+            }
             child.maker.resume_pending = true;
         } else {
-            child.maker.recheck_account(
-                &mut child.strategy,
-                session.snapshot(&child.snapshots.instruments.context, now)?,
-            );
+            let account = session.snapshot(&child.snapshots.instruments.context, now)?;
+            if let SelectedStrategy::TailV2(s) = &child.strategy
+                && (!s.entry_confirmed || !s.within_cap(&account))
+            {
+                session.expire_preparing(id);
+            }
+            child.maker.recheck_account(&mut child.strategy, account);
             if child.maker.checked_account.is_some() {
                 continue;
             }
@@ -336,9 +390,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
             return Err(error);
         }
     };
-    if config.strategy_name == pm_strategies::SYMMETRIC_MAKER_V2
-        && let Some(session) = &mut execution
-    {
+    let tail = config.strategy_name == pm_strategies::TAIL_V2;
+    let ladder = tail || config.strategy_name == pm_strategies::SYMMETRIC_MAKER_V2;
+    if ladder && let Some(session) = &mut execution {
         session.enable_ladder();
     }
     let mut completed_run = None;
@@ -370,6 +424,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         let mut public_recording=super::auxiliary::PublicRecording::default();
         let baseline=PredictPriceToBeatSource::default();let mut manager=PriceToBeatManager::default();
         let mut history=PricingPriceStream::new("btc".into(),"BTCUSDT.BINANCE".into(),assembly.snapshot_config().clone())?;
+        let side_file = config.state_dir.as_ref().or(config.predict_execution.state_dir.as_ref())
+            .filter(|_| tail).map(|p| p.join("tail-v2-sides.json"));
+        let mut sides = TailSides::load(side_file.as_deref())?;
         let mut markets=BTreeMap::<String,Market>::new();let mut statuses=HashMap::<String,String>::new();
         let record_commands = |session: &mut super::session::Session| -> Result<()> {
             for command in session.drain_commands() { if let Some(r)=&recorder { r.record_critical(serde_json::json!({"kind":"execution_command_update","run_id":run_id,"update":command}))?; } }
@@ -377,7 +434,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         };
         let mut economics=super::economic_recording::EconomicRecording::default();
         if let Some(s)=&mut execution {s.assembly.state.enable_audit();s.account.inventory_events=Some(Vec::new());}
-        let started=Instant::now();let mut tick=tokio::time::interval(Duration::from_millis(100));
+        let started=Instant::now();let mut maintenance=tokio::time::interval(Duration::from_millis(100));
         let mut last_model_tick=Instant::now()-Duration::from_secs(1);let mut decisions=0_u64;let mut candidates=0_u64;
         let mut metrics=pm_nautilus::metrics::Metrics::new(config.observability.enabled);
         let mut health_window_start=pm_market_data::time::now_ns();
@@ -394,7 +451,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 result=&mut controlling=>{result?;anyhow::bail!("Predict control service stopped");},
                 Some(command)=control_rx.recv()=>{control=Some(command);},
                 result=&mut stop_request=>{result?;break;},
-                _=tick.tick()=>{},
+                _=maintenance.tick()=>{},
                 _=async {
                     if let Some(deadline) = quote_deadline {
                         let remaining = deadline.saturating_sub(pm_market_data::time::now_ns());
@@ -458,7 +515,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 }
                 // 定时唤醒和盘口失同步不一定有报价触发。先撤回失效报价，再处理异步发单结果。
                 for (id, child) in &mut markets {
-                    if !child.strategy.is_maker() { continue; }
+                    if !child.strategy.manages_orders() { continue; }
                     child.snapshots.advance(now)?;
                     let paused = repairing || !settings.order_submission_enabled || !session.ready(now) || !session.market_ready(id);
                     child.maker.resume_pending |= paused;
@@ -470,8 +527,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                         || baseline.conflicted(child.snapshots.instruments.context.start_ns)
                         || !discovered.iter().any(|m| m.market_id == *id && m.active_at(now))
                     {
-                        child.maker.ladder_quote = None;
-                        session.sync_quotes(&mut child.strategy, true)?;
+                        child.withdraw_quotes(session)?;
                     }
                 }
                 let account_time = session.account.updated_at_ns;
@@ -570,6 +626,12 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     if let Some(r)=&recorder {r.record_critical(serde_json::json!({"schema_version":1,"kind":"evaluation_market","run_id":run_id,"venue":"predict","context":snapshots.instruments.context,"definition":super::auxiliary::market_definition(&config,m)?,"price_to_beat_confirmation":{"value":value,"confirmed_ns":now}}))?;}
                     if let Some(r)=&recorder{r.record_critical(serde_json::json!({"kind":"predict_market","run_id":run_id,"venue":"predict","metadata":m,"price_to_beat":{"price":value.price,"source":value.source,"observed_ns":value.observed_ns,"received_ns":value.received_ns},"price_to_beat_confirmation":{"value":value,"confirmed_ns":now},"pricing_source":"binance_spot_bbo_direct"}))?;}
                     let mut strategy=pm_strategies::create_strategy(&config.strategy_name,Some(config.strategy_config()?))?;
+                    if let SelectedStrategy::TailV2(s) = &mut strategy
+                        && let Some((expiry, side)) = sides.0.get(&m.market_id)
+                    {
+                        ensure!(*expiry == m.expiry_ns, "Tail V2 market expiry mismatch");
+                        s.lock_side(&m.market_id, *side)?;
+                    }
                     if let Some(session)=&mut execution {
                         session.start_prepare_market(m)?;
                         for (intent,update) in session.replay(&m.market_id)? {
@@ -588,7 +650,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 let checked = child.maker.checked_account.take();
                 let now=pm_market_data::time::now_ns();
                 let market_ready = execution.as_ref().is_none_or(|s| s.market_ready(id));
-                let resume_trigger = execution.as_ref().filter(|_| child.strategy.is_maker()).is_some_and(|s| {
+                let resume_trigger = execution.as_ref().filter(|_| child.strategy.manages_orders()).is_some_and(|s| {
                     let ready = !repairing && market_ready && settings.order_submission_enabled && !s.dry_run() && s.ready(now)
                         && (!child.maker.resume_pending || !s.assembly.state.market_needs_verification(id));
                     child.maker.take_resume(ready && s.submit_block_reason(true, id).is_none())
@@ -596,7 +658,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 if !market_ready {continue;}
                 child.snapshots.advance(now)?;child.snapshots.drain_model_events();
                 if let Some(r)=&recorder {public_recording.quote(r,&config,&run_id,&child.snapshots,now)?;}
-                if repairing {continue;}
+                if repairing {child.maker.ladder_quote = None;continue;}
                 let market_trigger = child.snapshots.take_trigger();
                 let order_trigger = std::mem::take(&mut child.maker.order_changed);
                 let execution_trigger = order_trigger || resume_trigger;
@@ -608,11 +670,11 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 } else { (None, None) };
                 metrics.increment("decision_attempts");
                 let decision_started=metrics.start();
-                let ladder = matches!(child.strategy, pm_strategies::SelectedStrategy::MakerV2(_));
                 let Some(snapshot)=child.snapshots.snapshot_for_decision(now, execution_trigger && !(ladder && market_trigger))? else {
-                    child.maker.ladder_quote = None;
                     if let Some(session) = &mut execution {
-                        session.sync_quotes(&mut child.strategy, true)?;
+                        child.withdraw_quotes(session)?;
+                    } else {
+                        child.maker.ladder_quote = None;
                     }
                     let reason=child.snapshots.last_unavailable_reason.unwrap_or("snapshot_unavailable");
                     metrics.increment(reason);
@@ -632,20 +694,20 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     SnapshotPrice::Ready(fair) => fair,
                     SnapshotPrice::Unavailable(reason) => {
                         if let Some(session) = &mut execution {
-                            session.sync_quotes(&mut child.strategy, true)?;
+                            child.withdraw_quotes(session)?;
                         }
                         metrics.increment(reason);
                         record_status(&recorder, &run_id, id, reason, now, &mut statuses)?;
                         continue;
                     }
                 };
-                let account_time = if child.strategy.is_maker() && execution.is_some() {now} else {snapshot.timestamp_ns};
+                let account_time = if child.strategy.manages_orders() && execution.is_some() {now} else {snapshot.timestamp_ns};
                 let account = if let Some(mut account) = checked.filter(|_| execution.as_ref().is_some_and(|s| s.ready(now))) {
                     account.timestamp_ns = account_time;
                     account
                 } else {
                     let account=super::auxiliary::snapshot(&config,execution.as_ref(),&child.snapshots.instruments.context,account_time)?;
-                    if child.strategy.is_maker() && execution.is_some() {
+                    if child.strategy.manages_orders() && execution.is_some() {
                         child.maker.observe_account(&account);
                     }
                     account
@@ -660,6 +722,14 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 }
                 let context=DecisionContext{market:snapshot,pricing:fair,execution:account};
                 let (mut intents,mut reason)=observation::decide_for_mode(&mut child.strategy,&context,execution.is_some(),settings.order_submission_enabled)?;
+                if let SelectedStrategy::TailV2(s) = &child.strategy {
+                    if !s.entry_confirmed && let Some(session) = &mut execution {
+                        session.expire_preparing(id);
+                    }
+                    if let Some(side) = s.locked_side(id) {
+                        sides.remember(side_file.as_deref(), &context.market, side)?;
+                    }
+                }
                 if !intents.is_empty()
                     && let (Some(session), pm_strategies::SelectedStrategy::MakerV2(maker)) = (&execution, &child.strategy)
                 {
@@ -674,9 +744,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 }
                 // 限频或待核实余额时继续管理旧报价，恢复后按最新行情决策。
                 if !intents.is_empty()
-                    && let Some(block) = execution.as_ref().and_then(|s| s.submit_block_reason(child.strategy.is_maker(), id))
+                    && let Some(block) = execution.as_ref().and_then(|s| s.submit_block_reason(child.strategy.manages_orders(), id))
                 {
-                    child.maker.resume_pending |= child.strategy.is_maker();
+                    child.maker.resume_pending |= child.strategy.manages_orders();
                     intents.clear();
                     reason = Some(block);
                 }
@@ -693,7 +763,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     if let Some(r)=&recorder {r.record_critical(serde_json::json!({"schema_version":1,"kind":"signal_gate","run_id":run_id,"market_id":id,"decision_id":format!("{run_id}:{decisions}"),"timestamp_ns":now,"intent_count":intents.len(),"reason":if !settings.order_submission_enabled {"submission_disabled"} else {"execution_not_ready"}}))?;}
                 }
                 if let Some(session)=&mut execution {
-                    session.sync_quotes(&mut child.strategy, !settings.order_submission_enabled)?;
+                    if !tail {
+                        session.sync_quotes(&mut child.strategy, !settings.order_submission_enabled)?;
+                    }
                     if settings.order_submission_enabled && !session.dry_run() {
                         for intent in &intents {
                             match super::rest::with_input(received_mono_ns,async {session.start_submit(intent,&child.snapshots.instruments.context)}).await {
@@ -712,6 +784,10 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                             }
                         }
                     }
+                    // 换价先登记新单，再撤旧单。两笔都计入本场上限。
+                    if tail {
+                        session.sync_quotes(&mut child.strategy, !settings.order_submission_enabled)?;
+                    }
                 }
             }
             if let Some(session)=&mut execution {
@@ -725,8 +801,12 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 session.dispatch_ladder(|id| {
                     if repairing || !settings.order_submission_enabled {return None;}
                     let child=markets.get(id)?;
-                    let pm_strategies::SelectedStrategy::MakerV2(maker)=&child.strategy else {return None};
-                    Some((child.maker.ladder_quote.as_ref()?.0,maker.max_inflight_per_side()))
+                    let cap = match &child.strategy {
+                        SelectedStrategy::MakerV2(maker) => maker.max_inflight_per_side(),
+                        SelectedStrategy::TailV2(_) => usize::MAX,
+                        _ => return None,
+                    };
+                    Some((child.maker.ladder_quote.as_ref()?.0,cap))
                 })?;
                 session.flush_idle_controls()?;
             }
@@ -942,8 +1022,10 @@ fn apply_control(
     pm_control::save(&directory.join("control"), &next)?;
     for (id, strategy) in domains {
         let child = markets.get_mut(&id).unwrap();
-        child.maker.order_changed |=
-            matches!(strategy, pm_strategies::SelectedStrategy::MakerV2(_));
+        child.maker.order_changed |= matches!(
+            strategy,
+            SelectedStrategy::MakerV2(_) | SelectedStrategy::TailV2(_)
+        );
         child.strategy = strategy;
     }
     config.strategy = next.strategy.clone();
@@ -1005,6 +1087,83 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), stop).await??;
         }
         Ok(())
+    }
+
+    #[test]
+    fn tail_direction_survives_restart_without_any_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tail-v2-sides.json");
+        let mut ctx = common::context(0.995, 0.995);
+        ctx.market.spot = 100_050.;
+        ctx.execution.free_collateral = 0.;
+        let mut strategy = pm_strategies::create_strategy(pm_strategies::TAIL_V2, None).unwrap();
+        assert!(
+            observation::decide(&mut strategy, &ctx)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        let SelectedStrategy::TailV2(s) = strategy else {
+            unreachable!()
+        };
+        let side = s.locked_side("market").unwrap();
+        let mut sides = TailSides::load(Some(&file)).unwrap();
+        sides.remember(Some(&file), &ctx.market, side).unwrap();
+        let mut restored = TailSides::load(Some(&file)).unwrap();
+        assert_eq!(restored.0["market"], (ctx.market.expiry_ns, Outcome::Yes));
+        assert!(
+            restored
+                .remember(Some(&file), &ctx.market, Outcome::No)
+                .is_err()
+        );
+        ctx.market.market_id = "next".into();
+        ctx.market.timestamp_ns = ctx.market.expiry_ns;
+        ctx.market.expiry_ns += 300_000_000_000;
+        restored
+            .remember(Some(&file), &ctx.market, Outcome::No)
+            .unwrap();
+        assert!(!restored.0.contains_key("market"));
+    }
+
+    #[test]
+    fn tail_reprices_spot_and_ask_ticks_inside_one_quote_lifetime() {
+        let mut events = MakerEvents::default();
+        let mut strategy = pm_strategies::create_strategy(pm_strategies::TAIL_V2, None).unwrap();
+        let start = common::context(0.995, 0.995).market.timestamp_ns;
+        for (ms, spot, ask, fair, count) in [
+            (0, 100_049., 0.99, 0.995, 0),
+            (1, 100_050., 0.99, 0.995, 1),
+            (2, 100_050., 0.98, 0.995, 2),
+            (3, 100_051., 0.98, 0.994, 0),
+        ] {
+            let t = start + ms * 1_000_000;
+            let mut c = common::context(fair, fair);
+            c.market.timestamp_ns = t;
+            c.market.spot = spot;
+            c.market.min_order_quantity = Some(0.01);
+            c.market.yes_bid = 0.97;
+            c.market.yes_ask = ask;
+            c.market.no_bid = 1. - ask;
+            c.market.no_ask = 0.03;
+            c.pricing.timestamp_ns = t;
+            c.execution.timestamp_ns = t + 10_000;
+            let SnapshotPrice::Ready(price) = events
+                .ladder_price(
+                    Some(c.market.timestamp_ns),
+                    c.market.expiry_ns,
+                    c.execution.timestamp_ns,
+                    || Ok(SnapshotPrice::Ready(c.pricing.clone())),
+                )
+                .unwrap()
+            else {
+                panic!("fresh tick")
+            };
+            c.pricing = price;
+            assert_eq!(c.pricing.timestamp_ns, t);
+            assert_eq!(events.ladder_quote.as_ref().unwrap().0, t + QUOTE_TTL_NS);
+            let (orders, _) = observation::decide_for_mode(&mut strategy, &c, true, true).unwrap();
+            assert_eq!(orders.len(), count);
+        }
     }
 
     #[test]

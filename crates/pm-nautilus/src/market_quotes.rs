@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug)]
 pub enum BookQuotePolicy {
     ComplementFromSource(&'static str),
+    PredictOneSided,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -27,6 +28,17 @@ impl Book {
         let bid = *self.bids.last_key_value()?.0 as f64 / 10000.0;
         let ask = *self.asks.first_key_value()?.0 as f64 / 10000.0;
         (bid <= ask).then_some((bid, ask))
+    }
+    fn decision_top(&self, policy: BookQuotePolicy) -> Option<(f64, f64)> {
+        // MarketSnapshot 使用 0 表示缺失侧，不能把补集边界 1 当成真实卖价。
+        if matches!(policy, BookQuotePolicy::PredictOneSided) && self.initialized {
+            match (self.bids.last_key_value(), self.asks.first_key_value()) {
+                (Some((&bid, _)), None) => return Some((bid as f64 / 10000., 0.)),
+                (None, Some((&ask, _))) => return Some((0., ask as f64 / 10000.)),
+                _ => {}
+            }
+        }
+        self.top()
     }
     fn update(&mut self, side: OrderSide, price: f64, qty: f64) {
         let levels = match side {
@@ -116,12 +128,12 @@ impl BookState {
             .ok()?
             .0;
         let book = self.books.get(&id)?;
-        let top = book.top();
+        let top = book.decision_top(self.policy);
         Some(EvaluationQuote {
             timestamp_ns: book.visible?,
-            bid: top.map(|v| v.0),
-            ask: top.map(|v| v.1),
-            complete: book.initialized && top.is_some(),
+            bid: top.map(|v| v.0).filter(|v| *v > 0.),
+            ask: top.map(|v| v.1).filter(|v| *v > 0.),
+            complete: book.initialized && book.top().is_some(),
         })
     }
     pub(crate) fn yes_clock(&self) -> Option<&BookFreshness> {
@@ -145,7 +157,11 @@ impl BookState {
         visible: i64,
     ) -> Result<bool> {
         let id = instruments.resolve(&q.instrument_id)?.0;
-        let derived = matches!(self.policy, BookQuotePolicy::ComplementFromSource(source) if q.envelope.source == source);
+        let derived = q.envelope.source
+            == match self.policy {
+                BookQuotePolicy::ComplementFromSource(source) => source,
+                BookQuotePolicy::PredictOneSided => "predict_public_bbo",
+            };
         // NO补集已随YES直接报价同步；它不是第二条独立输入，不能重复决策。
         if derived && id == instruments.no.id() {
             return Ok(false);
@@ -198,12 +214,12 @@ impl BookState {
         instruments: &InstrumentMap,
         s: OrderBookSnapshotEvent,
         visible: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let id = instruments.resolve(&s.instrument_id)?.0;
         instruments.outcome(id)?;
         let b = self.books.entry(id).or_default();
         if b.visible.is_some_and(|t| visible < t) || s.envelope.ts_event_ns < b.source {
-            return Ok(());
+            return Ok(false);
         }
         b.bids.clear();
         b.asks.clear();
@@ -219,7 +235,7 @@ impl BookState {
         b.initialized = true;
         b.sizes_known = true;
         self.last_book = Some(id);
-        Ok(())
+        Ok(matches!(self.policy, BookQuotePolicy::PredictOneSided) && id == instruments.yes.id())
     }
     pub(crate) fn receive_delta(
         &mut self,
@@ -253,7 +269,7 @@ impl BookState {
         let Some(yes) = self.books.get(&instruments.yes.id()) else {
             return Some("yes_book_missing");
         };
-        if yes.top().is_none() {
+        if yes.decision_top(self.policy).is_none() {
             return Some("yes_book_invalid");
         }
         if let Some(clock) = &self.yes_clock {
@@ -288,12 +304,19 @@ impl BookState {
         let Some(no) = self.books.get(&instruments.no.id()) else {
             return Err("no_book_missing");
         };
-        let Some((yes_bid, yes_ask)) = yes.top() else {
+        let Some((yes_bid, yes_ask)) = yes.decision_top(self.policy) else {
             return Err("yes_book_invalid");
         };
-        let Some((no_bid, no_ask)) = no.top() else {
+        let Some((no_bid, no_ask)) = no.decision_top(self.policy) else {
             return Err("no_book_invalid");
         };
+        if matches!(self.policy, BookQuotePolicy::PredictOneSided)
+            && (yes.source != no.source
+                || (yes_bid == 0.) != (no_ask == 0.)
+                || (yes_ask == 0.) != (no_bid == 0.))
+        {
+            return Err("predict_book_unsynced");
+        }
         let book_time = self
             .yes_clock
             .as_ref()

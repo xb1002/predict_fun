@@ -1,0 +1,291 @@
+mod common;
+
+use common::{context, update};
+use pm_contracts::{
+    DecisionContext, ManagedStrategy, OrderEventStatus::*, OrderKind, Outcome, Strategy,
+    TimeInForce, TradeIntent, Validate,
+};
+use pm_strategies::{TAIL_V2, TailV2Config, TailV2Strategy, tail_v2::ExecutionMode::*};
+
+fn signal(up: f64, bid: f64, ask: f64) -> DecisionContext {
+    let mut ctx = context(up, 0.5);
+    let m = &mut ctx.market;
+    m.spot = if up > 0.5 { 100_050. } else { 99_950. };
+    m.min_order_quantity = Some(0.01);
+    m.yes_bid = bid;
+    m.yes_ask = ask;
+    m.no_bid = if ask == 0. { 0. } else { 1. - ask };
+    m.no_ask = if bid == 0. { 0. } else { 1. - bid };
+    ctx
+}
+
+fn strategy(mode: pm_strategies::tail_v2::ExecutionMode) -> TailV2Strategy {
+    TailV2Strategy::new(TailV2Config {
+        execution_mode: mode,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn amounts(orders: &[TradeIntent]) -> Vec<(f64, f64)> {
+    orders
+        .iter()
+        .map(|o| (o.limit_price.unwrap(), o.quantity))
+        .collect()
+}
+
+#[test]
+fn requires_both_unrounded_confirmations_and_locks_the_first_usable_side() {
+    let mut s = strategy(Taker);
+    let mut c = signal(0.99499999, 0.97, 0.98);
+    assert!(s.decide(&c).unwrap().is_empty());
+    c.pricing.up_probability = 0.995;
+    for spot in [100_049.999, 99_900.] {
+        c.market.spot = spot;
+        assert!(s.decide(&c).unwrap().is_empty());
+    }
+    assert!(s.decide(&signal(1., 0.99, 0.)).unwrap().is_empty());
+    assert_eq!(s.locked_side("market"), None);
+    let mut down = signal(0.005, 0.01, 0.);
+    down.market.expiry_ns += 200 * common::SECOND;
+    let orders = s.decide(&down).unwrap();
+    assert_eq!(amounts(&orders), [(0.99, 10.)]);
+    assert_eq!(orders[0].outcome, Outcome::No);
+    assert_eq!(orders[0].bid, None);
+    assert_eq!(orders[0].instrument_id, "no.PREDICT");
+    let mut restored = strategy(Mixed);
+    let bytes = serde_json::to_vec(&s.snapshot_state()).unwrap();
+    restored
+        .restore_state(serde_json::from_slice(&bytes).unwrap())
+        .unwrap();
+    assert!(restored.decide(&signal(1., 0.95, 0.96)).unwrap().is_empty());
+    assert_eq!(restored.locked_side("market"), Some(Outcome::No));
+    assert!(restored.lock_side("market", Outcome::Yes).is_err());
+}
+
+#[test]
+fn taker_ladder_uses_incremental_targets_and_does_not_spend_skipped_dust() {
+    let mut s = strategy(Taker);
+    let mut c = signal(0.995, 0., 0.89);
+    let orders = s.decide(&c).unwrap();
+    assert_eq!(
+        amounts(&orders),
+        [
+            (0.99, 10.),
+            (0.98, 2.22),
+            (0.97, 2.22),
+            (0.96, 2.22),
+            (0.95, 2.22)
+        ]
+    );
+    assert!(orders.iter().all(|o| o.order_kind == OrderKind::Market
+        && !o.post_only
+        && o.time_in_force == TimeInForce::Ioc
+        && o.reason == TAIL_V2));
+    c.execution.yes_position_qty = 9.5;
+    c.market.yes_ask = 0.97;
+    assert_eq!(
+        amounts(&s.decide(&c).unwrap()),
+        [(0.98, 2.72), (0.97, 2.22)]
+    );
+    c.execution.free_collateral = 1.47;
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.98, 1.5)]);
+    c.execution.free_collateral = 0.99;
+    assert!(s.decide(&c).unwrap().is_empty());
+    c.execution.free_collateral = 100.;
+    c.execution.pending_yes_qty = 5.;
+    assert!(s.decide(&c).unwrap().is_empty());
+}
+
+#[test]
+fn fifth_increment_matches_september_market_2190306() {
+    let orders = strategy(Taker)
+        .decide(&signal(0.996166901263, 0.94, 0.95))
+        .unwrap();
+    assert_eq!(
+        amounts(&orders),
+        [
+            (0.99, 12.33),
+            (0.98, 2.74),
+            (0.97, 2.74),
+            (0.96, 2.74),
+            (0.95, 2.74)
+        ]
+    );
+}
+
+#[test]
+fn mixed_waits_for_whole_batch_then_sizes_from_actual_partial_fill() {
+    let mut s = strategy(Mixed);
+    let mut c = signal(0.995, 0.97, 0.98);
+    let orders = s.decide(&c).unwrap();
+    assert_eq!(amounts(&orders), [(0.99, 10.), (0.98, 2.22)]);
+    for (id, order) in ["a", "b"].into_iter().zip(&orders) {
+        s.register_order(id, order).unwrap();
+    }
+    assert!(s.decide(&c).unwrap().is_empty());
+    assert!(s.entry_confirmed);
+    c.market.spot = 100_049.;
+    assert!(s.decide(&c).unwrap().is_empty());
+    assert!(!s.entry_confirmed);
+    c.market.spot = 100_050.;
+    c.market.yes_ask = 0.;
+    let mut fill = update(PartiallyFilled, "a", 1);
+    fill.filled_quantity = 4.;
+    s.on_order_update(&fill).unwrap();
+    s.on_order_update(&update(Accepted, "b", 2)).unwrap();
+    c.execution.yes_position_qty = 4.;
+    assert!(s.decide(&c).unwrap().is_empty());
+    assert!(!s.entry_confirmed);
+    fill.status = Filled;
+    s.on_order_update(&fill).unwrap();
+    assert!(s.decide(&c).unwrap().is_empty());
+    s.on_order_update(&update(Canceled, "b", 3)).unwrap();
+    let next = s.decide(&c).unwrap();
+    assert_eq!(amounts(&next), [(0.97, 10.44)]);
+    assert!(next[0].post_only && next[0].time_in_force == TimeInForce::Gtc);
+    assert_eq!(next[0].ask, None);
+    c.market.yes_ask = 0.98;
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.99, 6.), (0.98, 2.22)]);
+}
+
+#[test]
+fn maker_keeps_queue_until_cancel_threshold_but_requires_confirmation_to_reprice() {
+    let mut s = strategy(Maker);
+    assert!(s.decide(&signal(0.995, 0., 0.99)).unwrap().is_empty());
+    let mut c = signal(0.995, 0.99, 0.);
+    let order = s.decide(&c).unwrap().remove(0);
+    assert!(order.post_only && order.order_kind == OrderKind::Limit);
+    s.register_order("a", &order).unwrap();
+    s.on_order_update(&update(Accepted, "a", 1)).unwrap();
+    c.execution.pending_yes_qty = 10.;
+    c.market.spot = 100_000.;
+    c.pricing.up_probability = 0.99;
+    assert!(s.decide(&c).unwrap().is_empty());
+    assert!(!s.entry_confirmed);
+    assert_eq!(s.retiring_orders().count(), 0);
+    for i in 0..5 {
+        let mut changed = c.clone();
+        let mut copy = strategy(Maker);
+        copy.restore_state(s.snapshot_state()).unwrap();
+        match i {
+            0 => changed.pricing.up_probability = 0.989999,
+            1 => changed.market.yes_bid = 0.98,
+            2 => changed.execution.timestamp_ns += 100_000_000,
+            3 => changed.market.expiry_ns = c.market.timestamp_ns,
+            _ => changed.market.yes_bid = 0.,
+        }
+        assert!(copy.decide(&changed).unwrap().is_empty());
+        assert_eq!(copy.retiring_orders().count(), 1);
+    }
+}
+
+#[test]
+fn replacement_counts_canceling_orders_and_late_fills() {
+    let mut s = strategy(Maker);
+    let mut c = signal(0.995, 0.99, 0.);
+    let first = s.decide(&c).unwrap().remove(0);
+    s.register_order("a", &first).unwrap();
+    c.market.yes_bid = 0.98;
+    c.execution.pending_yes_qty = 10.;
+    let second = s.decide(&c).unwrap().remove(0);
+    assert_eq!(second.quantity, 12.22);
+    s.register_order("b", &second).unwrap();
+    assert_eq!(s.retiring_orders().count(), 1);
+    c.execution.yes_position_qty = 1.;
+    c.execution.pending_yes_qty = 21.22;
+    let mut late = update(PartiallyFilled, "a", 2);
+    late.filled_quantity = 1.;
+    s.on_order_update(&late).unwrap();
+    s.recheck_limits(&c.execution);
+    assert_eq!(s.retiring_orders().count(), 2);
+
+    let mut s = strategy(Maker);
+    let mut c = signal(1., 0.99, 0.);
+    let order = s.decide(&c).unwrap().remove(0);
+    assert_eq!(order.quantity, 20.);
+    s.register_order("old", &order).unwrap();
+    c.market.yes_bid = 0.89;
+    c.execution.pending_yes_qty = 25.;
+    c.execution.yes_position_qty = 2.;
+    c.execution.rollback_yes_qty = 1.;
+    c.execution.no_position_qty = 100.;
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.89, 32.)]);
+}
+
+#[test]
+fn maker_size_and_ioc_overlap_share_the_same_target() {
+    let mut s = strategy(Mixed);
+    let mut c = signal(0.995, 0.98, 0.);
+    let maker = s.decide(&c).unwrap().remove(0);
+    s.register_order("maker", &maker).unwrap();
+    c.execution.pending_yes_qty = maker.quantity;
+    c.market.yes_ask = 0.99;
+    assert!(s.decide(&c).unwrap().is_empty());
+    c.pricing.up_probability = 1.;
+    let ioc = s.decide(&c).unwrap().remove(0);
+    assert_eq!(ioc.quantity, 7.78);
+    assert_eq!(s.retiring_orders().count(), 0);
+    s.register_order("ioc", &ioc).unwrap();
+    let mut fill = update(Filled, "ioc", 1);
+    fill.filled_quantity = ioc.quantity;
+    s.on_order_update(&fill).unwrap();
+    c.execution.yes_position_qty = ioc.quantity;
+    assert!(s.decide(&c).unwrap().is_empty());
+    assert_eq!(s.retiring_orders().count(), 0);
+}
+
+#[test]
+fn bid_can_return_while_both_previous_prices_are_retiring() {
+    let mut s = strategy(Maker);
+    let mut c = signal(0.995, 0.98, 0.);
+    for (id, bid) in [("a", 0.98), ("b", 0.99), ("c", 0.98)] {
+        c.market.yes_bid = bid;
+        let order = s.decide(&c).unwrap().remove(0);
+        s.register_order(id, &order).unwrap();
+        c.execution.pending_yes_qty += order.quantity;
+    }
+    assert_eq!(s.retiring_orders().count(), 2);
+    assert!(c.execution.pending_yes_qty <= 60.);
+}
+
+#[test]
+fn no_match_rechecks_mixed_mode_without_resending_the_same_ioc() {
+    let mut s = strategy(Mixed);
+    let c = signal(0.995, 0.98, 0.99);
+    let ioc = s.decide(&c).unwrap().remove(0);
+    s.register_order("a", &ioc).unwrap();
+    let mut rejected = update(Rejected, "a", 1);
+    rejected.reason = "noMarketMatch".into();
+    assert!(s.apply_order_update(&rejected).unwrap());
+    s.suppress_rejected_quote(&ioc, true);
+    let maker = s.decide(&c).unwrap();
+    assert_eq!(maker.len(), 1);
+    assert!(maker[0].post_only);
+}
+
+#[test]
+fn validates_configuration_and_floors_large_orders_to_signable_precision() {
+    for patch in [
+        serde_json::json!({"max_orders_per_batch":6}),
+        serde_json::json!({"execution_mode":"both"}),
+        serde_json::json!({"base_quantity":0}),
+        serde_json::json!({"probability_threshold":1.}),
+        serde_json::json!({"cancel_probability_threshold":0.999}),
+        serde_json::json!({"min_distance_bps":-1.}),
+        serde_json::json!({"max_price_multiplier":0.9}),
+        serde_json::json!({"max_multiplier_price":0.955}),
+        serde_json::json!({"unknown":true}),
+    ] {
+        assert!(!serde_json::from_value::<TailV2Config>(patch).is_ok_and(|c| c.validate().is_ok()));
+    }
+    let mut s = TailV2Strategy::new(TailV2Config {
+        base_quantity: 500.,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut c = signal(1., 0.90, 0.);
+    c.execution.free_collateral = 3000.;
+    c.execution.yes_position_qty = 0.01;
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.90, 2999.9)]);
+}
