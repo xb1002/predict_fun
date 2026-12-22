@@ -261,6 +261,39 @@ fn compaction_publishes_one_generation_and_preserves_redeemable_inventory_twice(
     assert_eq!(state.retired.len(), 1);
 }
 #[test]
+fn stop_receipt_allows_new_strategy_choices_only_for_the_same_instance() {
+    use super::super::maintenance::{StopReceipt, stop_receipt};
+    use pm_contracts::monitoring::Feature;
+
+    let (_t, mut c, _) = fixture(false);
+    receipt(&c);
+    let path = c
+        .state_dir
+        .as_ref()
+        .unwrap()
+        .join("predict-normal-stop.json");
+    let mut old: StopReceipt = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let features = &mut old.instance.monitoring.features;
+    let control = features.get_mut(&Feature::RuntimeControl).unwrap();
+    control.strategies.retain(|s| s != pm_strategies::TAIL_V2);
+    std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    stop_receipt(&c, "r").unwrap();
+    assert!(stop_receipt(&c, "other-run").is_err());
+    c.trader_id = "OTHER-001".into();
+    assert!(stop_receipt(&c, "r").is_err());
+    c.trader_id = "TEST-001".into();
+    old.instance
+        .monitoring
+        .features
+        .get_mut(&Feature::RuntimeControl)
+        .unwrap()
+        .strategies
+        .push("unknown".into());
+    std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    assert!(stop_receipt(&c, "r").is_err());
+}
+
+#[test]
 fn publication_requires_stop_receipt_unchanged_files_and_exclusive_locks() {
     let (t, c, i) = fixture(true);
     populate(&c, &i, false);

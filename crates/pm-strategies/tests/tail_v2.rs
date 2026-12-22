@@ -184,6 +184,48 @@ fn taker_ladder_uses_incremental_targets_and_does_not_spend_skipped_dust() {
 }
 
 #[test]
+fn small_mixed_orders_skip_subminimum_increments_and_reserve_canceling_shares() {
+    let mut s = TailV2Strategy::new(TailV2Config {
+        execution_mode: Mixed,
+        base_quantity: 5.,
+        max_probability_multiplier: 1.,
+        max_price_multiplier: 2.,
+        ..Default::default()
+    })
+    .unwrap();
+    for p in [0.995, 1.] {
+        let mut c = signal(p, 0.89, 0.90);
+        c.execution.free_collateral = 20.;
+        assert_eq!(
+            amounts(&s.decide(&c).unwrap()),
+            [
+                (0.99, 5.),
+                (0.97, 1.11),
+                (0.95, 1.11),
+                (0.93, 1.11),
+                (0.91, 1.11)
+            ]
+        );
+        c.execution.free_collateral = 6.;
+        assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.99, 5.), (0.97, 1.08)]);
+    }
+    let mut c = signal(1., 0.99, 0.);
+    c.execution.free_collateral = 2.50;
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.99, 2.52)]);
+    c.execution.free_collateral = 20.;
+    let first = s.decide(&c).unwrap().remove(0);
+    assert!(first.post_only && first.quantity == 5.);
+    s.register_order("old", &first).unwrap();
+    c.execution.pending_yes_qty = first.quantity;
+    c.market.yes_bid = 0.90;
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.90, 5.)]);
+    assert_eq!(s.retiring_orders().count(), 1);
+    s.on_order_update(&update(Canceled, "old", 1)).unwrap();
+    c.execution.pending_yes_qty = 0.;
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.90, 10.)]);
+}
+
+#[test]
 fn fifth_increment_matches_september_market_2190306() {
     let orders = strategy(Taker)
         .decide(&signal(0.996166901263, 0.94, 0.95))

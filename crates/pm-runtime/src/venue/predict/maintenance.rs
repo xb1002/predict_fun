@@ -2,6 +2,7 @@
 use super::session::Session;
 use crate::config::RuntimeConfig;
 use anyhow::{Context, Result, ensure};
+use pm_contracts::monitoring::Feature;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -149,10 +150,22 @@ pub fn stop_receipt(config: &RuntimeConfig, run: &str) -> Result<StopReceipt> {
     let receipt: StopReceipt = serde_json::from_slice(
         &std::fs::read(root.join("predict-normal-stop.json")).context("缺少Predict正常停机证明")?,
     )?;
+    // 升级可新增控制台策略选项，旧选项和其他实例字段仍须逐项匹配。
+    let mut current = crate::auxiliary::describe(config)?;
+    if let Some(old) = receipt
+        .instance
+        .monitoring
+        .features
+        .get(&Feature::RuntimeControl)
+        && let Some(now) = current
+            .monitoring
+            .features
+            .get_mut(&Feature::RuntimeControl)
+    {
+        now.strategies.retain(|s| old.strategies.contains(s));
+    }
     ensure!(
-        receipt.schema_version == 1
-            && receipt.run_id == run
-            && receipt.instance == crate::auxiliary::describe(config)?,
+        receipt.schema_version == 1 && receipt.run_id == run && receipt.instance == current,
         "Predict停机实例/运行身份冲突"
     );
     ensure!(
