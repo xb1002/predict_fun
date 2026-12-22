@@ -203,11 +203,36 @@ impl PredictRpc {
         super::recovery::check_status(&response)?;
         ensure!(response.status().is_success(), "Predict RPC HTTP failed");
         let body: Value = response.json().await.map_err(super::recovery::response)?;
-        ensure!(
-            body["id"] == 1 && body.get("error").is_none() && body.get("result").is_some(),
-            "Predict RPC request failed"
-        );
-        Ok(body["result"].clone())
+        Self::response(method, body)
+    }
+
+    fn response(method: &str, mut body: Value) -> Result<Value> {
+        ensure!(body["id"] == 1, "Predict RPC response id mismatch");
+        if let Some(error) = body.get("error") {
+            ensure!(
+                body.get("result").is_none(),
+                "Predict RPC conflicting response"
+            );
+            let code = error["code"]
+                .as_i64()
+                .context("Predict RPC error code missing")?;
+            // 仅将只读对账的临时故障交给原有退避流程。绝不自动重播链上交易。
+            if matches!(
+                method,
+                "eth_blockNumber"
+                    | "eth_getBlockByNumber"
+                    | "eth_getTransactionReceipt"
+                    | "eth_call"
+            ) && matches!(code, -32603 | -32002 | -32005 | 429)
+            {
+                tracing::warn!(target: "predict_execution", method, code, "Predict RPC read unavailable");
+                return Err(super::recovery::Retryable { retry_after: None }.into());
+            }
+            anyhow::bail!("Predict RPC {method} failed (code {code})");
+        }
+        body.get_mut("result")
+            .map(Value::take)
+            .context("Predict RPC result missing")
     }
 
     pub async fn verify_chain(&self) -> Result<()> {
@@ -455,6 +480,32 @@ fn number(value: &Value) -> Result<U256> {
 mod tests {
     use super::*;
     use axum::{Json, Router, routing::post};
+
+    #[test]
+    fn rpc_read_limits_defer_without_retrying_broadcast_or_accepting_invalid_replies() {
+        let response = |method, value| PredictRpc::response(method, value).unwrap_err();
+        let retry = |e: &anyhow::Error| e.is::<super::super::recovery::Retryable>();
+        for code in [-32603, -32002, -32005, 429] {
+            let error = json!({"id":1,"error":{"code":code,"message":"sensitive detail"}});
+            assert!(retry(&response("eth_call", error.clone())));
+            let broadcast = response("eth_sendRawTransaction", error);
+            assert!(!retry(&broadcast));
+            assert!(!broadcast.to_string().contains("sensitive detail"));
+        }
+        for bad in [
+            json!({"id":2,"error":{"code":-32005}}),
+            json!({"id":1,"error":{"code":-32602}}),
+            json!({"id":1,"error":{"code":429},"result":null}),
+            json!({"id":1}),
+        ] {
+            assert!(!retry(&response("eth_blockNumber", bad)));
+        }
+        assert!(
+            PredictRpc::response("eth_getTransactionReceipt", json!({"id":1,"result":null}))
+                .unwrap()
+                .is_null()
+        );
+    }
 
     #[tokio::test]
     async fn predict_account_requires_deployment_and_validator_owner_on_expected_chain() {
