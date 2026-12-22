@@ -2,8 +2,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pm_contracts::{
-    DecisionContext, ExecutionSnapshot, ManagedStrategy, OrderEventStatus, OrderKind, OrderSide,
-    OrderUpdate, Outcome, QuantityUnit, Strategy, TimeInForce, TradeIntent, Validate,
+    DecisionContext, ExecutionSnapshot, ManagedStrategy, MarketSnapshot, OrderEventStatus,
+    OrderKind, OrderSide, OrderUpdate, Outcome, QuantityUnit, Strategy, TimeInForce, TradeIntent,
+    Validate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +16,10 @@ use crate::{
 };
 
 pub const TAIL_V2: &str = "tail_v2";
+const RESTING_QUOTE_TTL_NS: i64 = 300_000_000;
+const ENTRY_BOOK_AGE_NS: i64 = 500_000_000;
+const RESTING_BOOK_AGE_NS: i64 = 1_000_000_000;
+const SPOT_AGE_NS: i64 = 1_000_000_000;
 const EPS: f64 = 1e-9;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -206,6 +211,8 @@ impl Validate for TailV2State {
 
 pub struct TailV2Strategy {
     config: TailV2Config,
+    entry_book_age_ns: i64,
+    spot_age_ns: i64,
     state: TailV2State,
     rejected: Rejections,
     // 准备中的新单仍须双重确认，已派发挂单按撤单阈值处理。
@@ -218,11 +225,53 @@ impl TailV2Strategy {
         config.validate()?;
         Ok(Self {
             config,
+            entry_book_age_ns: ENTRY_BOOK_AGE_NS,
+            spot_age_ns: SPOT_AGE_NS,
             state: Default::default(),
             rejected: Default::default(),
             entry_confirmed: false,
             last_no_trade_reason: None,
         })
+    }
+
+    pub fn set_input_limits(&mut self, max_book_age_ns: i64, max_spot_age_ns: i64) {
+        self.entry_book_age_ns = max_book_age_ns.min(ENTRY_BOOK_AGE_NS);
+        self.spot_age_ns = max_spot_age_ns.min(SPOT_AGE_NS);
+    }
+
+    /// 仅为复核已有挂单放宽盘口门禁，新单仍按原时限检查。
+    pub fn snapshot_limits_ns(&self, market: &str) -> (i64, i64) {
+        let resting = self
+            .state
+            .tail_v2_markets
+            .get(market)
+            .is_some_and(|m| m.makers.iter().any(|o| !o.retiring));
+        let book = if resting {
+            RESTING_BOOK_AGE_NS
+        } else {
+            self.entry_book_age_ns
+        };
+        (book, self.spot_age_ns)
+    }
+
+    /// 分别返回新单和已有挂单的失效时刻。定价到期即失效，输入年龄允许等于上限。
+    pub fn quote_deadlines_ns(&self, m: &MarketSnapshot, priced_ns: i64) -> (i64, i64) {
+        let common = m.expiry_ns.min(age_deadline(
+            m.timestamp_ns,
+            m.spot_age_ns,
+            self.spot_age_ns,
+        ));
+        let deadline = |ttl, max_book_age| {
+            common.min(priced_ns.saturating_add(ttl)).min(age_deadline(
+                m.timestamp_ns,
+                m.book_age_ns,
+                max_book_age,
+            ))
+        };
+        (
+            deadline(crate::QUOTE_TTL_NS, self.entry_book_age_ns),
+            deadline(RESTING_QUOTE_TTL_NS, RESTING_BOOK_AGE_NS),
+        )
     }
 
     pub fn locked_side(&self, market: &str) -> Option<Outcome> {
@@ -378,6 +427,13 @@ impl TailV2Strategy {
     }
 }
 
+fn age_deadline(timestamp: i64, age: i64, limit: i64) -> i64 {
+    timestamp
+        .saturating_sub(age)
+        .saturating_add(limit)
+        .saturating_add(1)
+}
+
 impl Strategy for TailV2Strategy {
     type Error = StrategyError;
 
@@ -406,6 +462,7 @@ impl Strategy for TailV2Strategy {
             Outcome::No => (p.down_probability, m.no_bid, m.no_ask, -1.),
         };
         let now = e.timestamp_ns.max(m.timestamp_ns);
+        let (entry_until, rest_until) = self.quote_deadlines_ns(m, p.timestamp_ns);
         let limits = m.order_constraints();
         let valid = e.opening_allowed
             && [
@@ -419,9 +476,10 @@ impl Strategy for TailV2Strategy {
             ]
             .into_iter()
             .all(|n| n.is_finite() && n >= 0.)
-            && now < m.expiry_ns
             && p.timestamp_ns <= now
-            && now.saturating_sub(p.timestamp_ns) < crate::QUOTE_TTL_NS
+            && m.book_age_ns >= 0
+            && m.spot_age_ns >= 0
+            && now < rest_until
             && (0.0..=1.0).contains(&fair)
             && m.spot.is_finite()
             && m.spot > 0.
@@ -447,7 +505,7 @@ impl Strategy for TailV2Strategy {
         let can_take = cfg.execution_mode != ExecutionMode::Maker && ask > 0. && ask <= 0.99;
         let can_make = cfg.execution_mode != ExecutionMode::Taker && bid > 0.;
         let distance = sign * (m.spot - m.strike) / m.strike * 10_000.;
-        let reason = if !valid {
+        let reason = if !valid || now >= entry_until {
             Some("tail_input_unavailable")
         } else if fair < cfg.probability_threshold {
             Some("tail_probability")

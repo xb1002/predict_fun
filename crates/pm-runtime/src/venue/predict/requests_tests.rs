@@ -2368,7 +2368,7 @@ async fn order_options_reach_http_and_keep_venue_rejection_and_ack_boundaries() 
 async fn tail_v2_prepares_one_price_capped_batch_and_never_sends_an_expired_ticket() {
     use pm_contracts::Strategy;
 
-    for expire in [false, true] {
+    for (expire, deadline) in [(false, i64::MAX), (true, i64::MAX), (false, 0)] {
         let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
         let server = server(&mut s).await;
         s.enable_ladder();
@@ -2412,14 +2412,18 @@ async fn tail_v2_prepares_one_price_capped_batch_and_never_sends_an_expired_tick
             assert!(replies.is_empty());
             assert_eq!(s.ladder.as_ref().unwrap().ready.len(), 3);
         }
-        s.dispatch_ladder(|_| Some((i64::MAX, usize::MAX))).unwrap();
+        // 签名完成后，新单的派发期限也可能已经过去。
+        s.dispatch_ladder(|_| Some((deadline, usize::MAX))).unwrap();
         until(&mut s, |s| s.requests.is_empty()).await;
         assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+        let sent = !expire && deadline > 0;
         assert_eq!(
             server.state.batches.load(Ordering::SeqCst),
-            usize::from(!expire)
+            usize::from(sent)
         );
-        if !expire {
+        if !sent {
+            assert_eq!(s.inflight_counts("456"), [0, 0]);
+        } else {
             let data = server.state.payloads.lock().unwrap();
             assert_eq!(data.len(), 3);
             for (i, order) in data.iter().enumerate() {

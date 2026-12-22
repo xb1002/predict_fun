@@ -410,11 +410,28 @@ mod tests {
                     assert_eq!(orders[0].post_only, c.market.yes_ask == 0.);
                     assert!(!snapshots.evaluation_quote().unwrap().complete);
                     assert!(snapshots.snapshot(t + 500_000_001).unwrap().is_none());
+
+                    // 实盘先发布整簿，随后才收到这一帧的 BookFreshness。
+                    let next = t + 620_000_000;
+                    let newer = text.replace("1100", "1700");
+                    let predict::Message::Books(batch) =
+                        predict::parse_message(&newer, std::slice::from_ref(&m), "t", next)
+                            .unwrap()
+                    else {
+                        panic!()
+                    };
+                    for record in batch {
+                        snapshots.ingest(record.event).unwrap();
+                    }
+                    let fresh = snapshots.snapshot(next).unwrap().expect("newer book");
+                    assert_eq!(fresh.book_timestamp_ns, next);
+                    assert_eq!(fresh.book_age_ns, 20_000_000);
                     clock.valid = false;
-                    clock.received_ns = t + 500_000_002;
+                    clock.source_ns = t + 600_000_000;
+                    clock.received_ns = next + 1;
                     snapshots.receive_book_freshness(clock).unwrap();
                     assert_eq!(
-                        snapshots.market_data_unavailable_reason(t + 500_000_002),
+                        snapshots.market_data_unavailable_reason(next + 1),
                         Some("predict_book_unsynced")
                     );
                 }

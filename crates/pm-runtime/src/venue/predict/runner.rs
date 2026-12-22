@@ -14,7 +14,10 @@ use pm_contracts::{
     PriceToBeatKey, TradeIntent,
 };
 use pm_models::data::Bar;
-use pm_nautilus::{pricing_input::PricingPriceStream, snapshot::SnapshotAssembler};
+use pm_nautilus::{
+    pricing_input::PricingPriceStream,
+    snapshot::{SnapshotAssembler, SnapshotConfig},
+};
 use pm_strategies::{QUOTE_TTL_NS, SelectedStrategy};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -110,6 +113,33 @@ struct Market {
 }
 
 impl Market {
+    fn advance(&mut self, now: i64, limits: &SnapshotConfig) -> Result<()> {
+        if let SelectedStrategy::TailV2(s) = &mut self.strategy {
+            s.set_input_limits(limits.max_book_age_ns, limits.max_bbo_age_ns);
+            let config = &mut self.snapshots.config;
+            (config.max_book_age_ns, config.max_bbo_age_ns) =
+                s.snapshot_limits_ns(&self.snapshots.instruments.context.market_id);
+        }
+        self.snapshots.advance(now)
+    }
+
+    fn quote_deadline(&self) -> Option<i64> {
+        let q = self.maker.ladder_quote.as_ref()?;
+        Some(match &self.strategy {
+            SelectedStrategy::TailV2(s) if s.entry_confirmed => q.entry_until,
+            _ => q.rest_until,
+        })
+    }
+
+    fn dispatch_limits(&self) -> Option<(i64, usize)> {
+        let cap = match &self.strategy {
+            SelectedStrategy::MakerV2(maker) => maker.max_inflight_per_side(),
+            SelectedStrategy::TailV2(s) if s.entry_confirmed => usize::MAX,
+            _ => return None,
+        };
+        Some((self.maker.ladder_quote.as_ref()?.entry_until, cap))
+    }
+
     fn withdraw_quotes(&mut self, session: &mut super::session::Session) -> Result<()> {
         self.maker.ladder_quote = None;
         if matches!(self.strategy, SelectedStrategy::TailV2(_)) {
@@ -125,33 +155,49 @@ struct MakerEvents {
     resume_pending: bool,
     positions: Option<[f64; 7]>,
     checked_account: Option<pm_contracts::ExecutionSnapshot>,
-    ladder_quote: Option<(i64, pm_contracts::PricingResult)>,
+    ladder_quote: Option<LadderQuote>,
+}
+
+struct LadderQuote {
+    entry_until: i64,
+    rest_until: i64,
+    fair: pm_contracts::PricingResult,
 }
 
 impl MakerEvents {
     // 每个有效行情 tick 都重新定价，执行事件只能复用尚未过期的 Fair。
     fn ladder_price(
         &mut self,
-        market_tick_ns: Option<i64>,
-        expiry_ns: i64,
+        market_tick: Option<&pm_contracts::MarketSnapshot>,
+        strategy: &SelectedStrategy,
         now: i64,
         price: impl FnOnce() -> Result<SnapshotPrice>,
     ) -> Result<SnapshotPrice> {
-        if let Some(t) = market_tick_ns {
+        if let Some(m) = market_tick {
             self.ladder_quote = None;
-            let until = t.saturating_add(QUOTE_TTL_NS).min(expiry_ns);
-            if now < until {
+            let t = m.timestamp_ns;
+            let (entry_until, rest_until) = if let SelectedStrategy::TailV2(s) = strategy {
+                s.quote_deadlines_ns(m, t)
+            } else {
+                let until = t.saturating_add(QUOTE_TTL_NS).min(m.expiry_ns);
+                (until, until)
+            };
+            if now < rest_until {
                 let result = price()?;
                 if let SnapshotPrice::Ready(fair) = &result {
-                    self.ladder_quote = Some((until, fair.clone()));
+                    self.ladder_quote = Some(LadderQuote {
+                        entry_until,
+                        rest_until,
+                        fair: fair.clone(),
+                    });
                 }
                 return Ok(result);
             }
         }
-        if let Some((until, fair)) = &self.ladder_quote
-            && now < *until
+        if let Some(quote) = &self.ladder_quote
+            && now < quote.rest_until
         {
-            return Ok(SnapshotPrice::Ready(fair.clone()));
+            return Ok(SnapshotPrice::Ready(quote.fair.clone()));
         }
         self.ladder_quote = None;
         Ok(SnapshotPrice::Unavailable("maker_quote_stale"))
@@ -443,9 +489,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         loop {
             if stopped || seconds.is_some_and(|s|started.elapsed()>=Duration::from_secs(s)){break;}
             let mut control = None;
-            let quote_deadline = markets.values()
-                .filter_map(|child| child.maker.ladder_quote.as_ref().map(|q| q.0))
-                .min();
+            let quote_deadline = markets.values().filter_map(Market::quote_deadline).min();
             tokio::select! {
                 result=&mut controlling=>{result?;anyhow::bail!("Predict control service stopped");},
                 Some(command)=control_rx.recv()=>{control=Some(command);},
@@ -515,11 +559,11 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 // 定时唤醒和盘口失同步不一定有报价触发。先撤回失效报价，再处理异步发单结果。
                 for (id, child) in &mut markets {
                     if !child.strategy.manages_orders() { continue; }
-                    child.snapshots.advance(now)?;
+                    child.advance(now, assembly.snapshot_config())?;
                     let paused = repairing || !settings.order_submission_enabled || !session.ready(now) || !session.market_ready(id);
                     child.maker.resume_pending |= paused;
                     if paused
-                        || child.maker.ladder_quote.as_ref().is_some_and(|(until,_)| now >= *until)
+                        || child.maker.ladder_quote.as_ref().is_some_and(|q| now >= q.rest_until)
                         || child.snapshots.market_data_unavailable_reason(now).is_some()
                         || !pricing.rv_runtime.can_predict(now)
                         || predictions.as_ref().is_some_and(|p| p.unavailable_reason(now).is_some())
@@ -527,6 +571,12 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                         || !discovered.iter().any(|m| m.market_id == *id && m.active_at(now))
                     {
                         child.withdraw_quotes(session)?;
+                    } else if let SelectedStrategy::TailV2(s) = &mut child.strategy
+                        && s.entry_confirmed && child.maker.ladder_quote.as_ref().is_some_and(|q| now >= q.entry_until)
+                    {
+                        // 在新 tick 覆盖缓存前淘汰旧 ticket，保留已经派发的挂单。
+                        s.entry_confirmed = false;
+                        session.expire_preparing(id);
                     }
                 }
                 let account_time = session.account.updated_at_ns;
@@ -655,7 +705,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     child.maker.take_resume(ready && s.submit_block_reason(true, id).is_none())
                 });
                 if !market_ready {continue;}
-                child.snapshots.advance(now)?;child.snapshots.drain_model_events();
+                child.advance(now, assembly.snapshot_config())?;child.snapshots.drain_model_events();
                 if let Some(r)=&recorder {public_recording.quote(r,&config,&run_id,&child.snapshots,now)?;}
                 if repairing {child.maker.ladder_quote = None;continue;}
                 let market_trigger = child.snapshots.take_trigger();
@@ -685,7 +735,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     &snapshot, now, refresh,
                 );
                 let result = if ladder {
-                    child.maker.ladder_price(market_trigger.then_some(snapshot.timestamp_ns), snapshot.expiry_ns, now, price)?
+                    child.maker.ladder_price(market_trigger.then_some(&snapshot), &child.strategy, now, price)?
                 } else {
                     price()?
                 };
@@ -700,7 +750,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                         continue;
                     }
                 };
-                let account_time = if child.strategy.manages_orders() && execution.is_some() {now} else {snapshot.timestamp_ns};
+                let account_time = if tail || (child.strategy.manages_orders() && execution.is_some()) {now} else {snapshot.timestamp_ns};
                 let account = if let Some(mut account) = checked.filter(|_| execution.as_ref().is_some_and(|s| s.ready(now))) {
                     account.timestamp_ns = account_time;
                     account
@@ -799,13 +849,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 }
                 session.dispatch_ladder(|id| {
                     if repairing || !settings.order_submission_enabled {return None;}
-                    let child=markets.get(id)?;
-                    let cap = match &child.strategy {
-                        SelectedStrategy::MakerV2(maker) => maker.max_inflight_per_side(),
-                        SelectedStrategy::TailV2(_) => usize::MAX,
-                        _ => return None,
-                    };
-                    Some((child.maker.ladder_quote.as_ref()?.0,cap))
+                    markets.get(id)?.dispatch_limits()
                 })?;
                 session.flush_idle_controls()?;
             }
@@ -1154,50 +1198,134 @@ mod tests {
             c.pricing.timestamp_ns = t;
             c.execution.timestamp_ns = t + 10_000;
             let SnapshotPrice::Ready(price) = events
-                .ladder_price(
-                    Some(c.market.timestamp_ns),
-                    c.market.expiry_ns,
-                    c.execution.timestamp_ns,
-                    || Ok(SnapshotPrice::Ready(c.pricing.clone())),
-                )
+                .ladder_price(Some(&c.market), &strategy, c.execution.timestamp_ns, || {
+                    Ok(SnapshotPrice::Ready(c.pricing.clone()))
+                })
                 .unwrap()
             else {
                 panic!("fresh tick")
             };
             c.pricing = price;
             assert_eq!(c.pricing.timestamp_ns, t);
-            assert_eq!(events.ladder_quote.as_ref().unwrap().0, t + QUOTE_TTL_NS);
+            let quote = events.ladder_quote.as_ref().unwrap();
+            assert_eq!(quote.entry_until, t + QUOTE_TTL_NS);
+            assert_eq!(quote.rest_until, t + 300_000_000);
             let (orders, _) = observation::decide_for_mode(&mut strategy, &c, true, true).unwrap();
             assert_eq!(orders.len(), count);
         }
     }
 
     #[test]
+    fn tail_orders_only_reuse_fair_and_spot_ticks_never_refresh_the_book() -> Result<()> {
+        let config: RuntimeConfig =
+            serde_json::from_str(include_str!("../../../../../configs/predict-tail-v2.json"))?;
+        let assembly = crate::pricing_sources::PricingAssembly::for_runtime(&config);
+        let venue = serde_json::from_value(serde_json::json!({
+            "slug":"sample","market_id":"market","category_id":"456","start_ns":1_000_000_000i64,
+            "expiry_ns":300_000_000_000i64,"yes_id":"yes","no_id":"no","price_feed_id":1,
+            "symbol":"btcusdt","decimal_precision":2,"trading_enabled":true
+        }))?;
+        let mut c = common::context(0.995, 0.995);
+        let t = c.market.timestamp_ns;
+        let mut child = Market {
+            snapshots: assembly.assembler(instrument_map(&venue, c.market.strike, t)?)?,
+            strategy: pm_strategies::create_strategy(pm_strategies::TAIL_V2, None)?,
+            maker: MakerEvents::default(),
+            decisions: 0,
+            candidates: 0,
+            initial_recorded: false,
+        };
+        c.market.spot = 100_050.;
+        c.market.yes_bid = 0.99;
+        c.market.yes_ask = 0.;
+        c.market.no_bid = 0.;
+        c.market.no_ask = 0.01;
+        c.market.book_age_ns = 480_000_000;
+        child.advance(t, assembly.snapshot_config())?;
+        assert_eq!(child.snapshots.config.max_book_age_ns, 500_000_000);
+        child
+            .maker
+            .ladder_price(Some(&c.market), &child.strategy, t, || {
+                Ok(SnapshotPrice::Ready(c.pricing.clone()))
+            })?;
+        let order = child.strategy.decide(&c)?.remove(0);
+        child.strategy.register_order("a", &order)?;
+        assert_eq!(child.quote_deadline(), Some(t + 20_000_001));
+        assert_eq!(child.dispatch_limits(), Some((t + 20_000_001, usize::MAX)));
+
+        let now = t + 150_000_000;
+        child.advance(now, assembly.snapshot_config())?;
+        assert_eq!(child.snapshots.config.max_book_age_ns, 1_000_000_000);
+        let SnapshotPrice::Ready(fair) =
+            child
+                .maker
+                .ladder_price(None, &child.strategy, now, || unreachable!())?
+        else {
+            panic!("resting maker lost its price")
+        };
+        assert_eq!(fair.timestamp_ns, t);
+        c.execution.timestamp_ns = now;
+        c.execution.pending_yes_qty = order.quantity;
+        assert!(child.strategy.decide(&c)?.is_empty());
+        assert_eq!(child.strategy.retiring_orders().count(), 0);
+        assert_eq!(child.quote_deadline(), Some(t + 300_000_000));
+        assert_eq!(child.dispatch_limits(), None);
+
+        let tick = t + 250_000_000;
+        c.market.timestamp_ns = tick;
+        c.market.book_age_ns += tick - t;
+        c.pricing.timestamp_ns = tick;
+        c.execution.timestamp_ns = tick;
+        child
+            .maker
+            .ladder_price(Some(&c.market), &child.strategy, tick, || {
+                Ok(SnapshotPrice::Ready(c.pricing.clone()))
+            })?;
+        assert!(child.strategy.decide(&c)?.is_empty());
+        assert_eq!(child.strategy.retiring_orders().count(), 0);
+        assert_eq!(child.quote_deadline(), Some(t + 520_000_001));
+        let stale =
+            child
+                .maker
+                .ladder_price(None, &child.strategy, t + 520_000_001, || unreachable!())?;
+        assert!(matches!(
+            stale,
+            SnapshotPrice::Unavailable("maker_quote_stale")
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn v2_order_updates_reuse_fair_without_moving_the_deadline() {
         let mut events = MakerEvents::default();
-        let ctx = common::context(0.53, 0.53);
+        let strategy =
+            pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V2, None).unwrap();
+        let mut ctx = common::context(0.53, 0.53);
         let t = ctx.market.timestamp_ns;
         let end = ctx.market.expiry_ns;
         let price = || Ok(SnapshotPrice::Ready(ctx.pricing.clone()));
-        events.ladder_price(Some(t), end, t, price).unwrap();
+        events
+            .ladder_price(Some(&ctx.market), &strategy, t, price)
+            .unwrap();
         let reused = events
-            .ladder_price(None, end, t + 99_999_999, || unreachable!())
+            .ladder_price(None, &strategy, t + 99_999_999, || unreachable!())
             .unwrap();
         assert!(matches!(reused, SnapshotPrice::Ready(p) if p == ctx.pricing));
         let stale = events
-            .ladder_price(None, end, t + 100_000_000, || unreachable!())
+            .ladder_price(None, &strategy, t + 100_000_000, || unreachable!())
             .unwrap();
         assert!(matches!(
             stale,
             SnapshotPrice::Unavailable("maker_quote_stale")
         ));
         assert!(events.ladder_quote.is_none());
+        ctx.market.timestamp_ns = end - 1;
         events
-            .ladder_price(Some(end - 1), end, end - 1, price)
+            .ladder_price(Some(&ctx.market), &strategy, end - 1, price)
             .unwrap();
-        assert_eq!(events.ladder_quote.as_ref().unwrap().0, end);
+        assert_eq!(events.ladder_quote.as_ref().unwrap().rest_until, end);
         let invalid = events
-            .ladder_price(Some(end - 1), end, end - 1, || {
+            .ladder_price(Some(&ctx.market), &strategy, end - 1, || {
                 Ok(SnapshotPrice::Unavailable("invalid"))
             })
             .unwrap();

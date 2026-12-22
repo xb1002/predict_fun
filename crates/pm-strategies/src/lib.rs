@@ -24,7 +24,7 @@ pub mod tail_ioc_v1;
 pub mod tail_v2;
 pub mod taker_ioc_v1;
 
-/// Predict 的 V2 策略从最新有效行情起算的报价有效期。
+/// Predict 的 V2 策略从最新有效行情起算的新单定价有效期。
 pub const QUOTE_TTL_NS: i64 = 100_000_000;
 
 pub use config::{

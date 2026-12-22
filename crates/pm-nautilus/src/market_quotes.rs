@@ -260,6 +260,21 @@ impl BookState {
         self.last_book = Some(id);
         Ok(())
     }
+    fn book_times(&self, yes: &Book) -> (i64, i64) {
+        let received = yes.visible.unwrap_or_default();
+        if let Some(clock) = &self.yes_clock {
+            // Predict 整簿先于同帧的时效通知到达，不能用上一帧的时钟判新簿过期。
+            if matches!(self.policy, BookQuotePolicy::PredictOneSided)
+                && yes.source > clock.source_ns
+                && received >= clock.received_ns
+            {
+                return (received, yes.source);
+            }
+            return (clock.received_ns, clock.source_ns);
+        }
+        (received, yes.source)
+    }
+
     pub(crate) fn unavailable_reason(
         &self,
         instruments: &InstrumentMap,
@@ -272,25 +287,12 @@ impl BookState {
         if yes.decision_top(self.policy).is_none() {
             return Some("yes_book_invalid");
         }
-        if let Some(clock) = &self.yes_clock {
-            if !clock.valid {
-                return Some("predict_book_unsynced");
-            }
-            if now
-                .saturating_sub(clock.received_ns)
-                .max(now.saturating_sub(clock.source_ns))
-                > max_age_ns
-            {
-                return Some("predict_book_stale");
-            }
-        } else {
-            if now
-                .saturating_sub(yes.visible.unwrap_or(0))
-                .max(now.saturating_sub(yes.source))
-                > max_age_ns
-            {
-                return Some("predict_book_stale");
-            }
+        if self.yes_clock.as_ref().is_some_and(|clock| !clock.valid) {
+            return Some("predict_book_unsynced");
+        }
+        let (received, source) = self.book_times(yes);
+        if now.saturating_sub(received.min(source)) > max_age_ns {
+            return Some("predict_book_stale");
         }
         None
     }
@@ -317,12 +319,7 @@ impl BookState {
         {
             return Err("predict_book_unsynced");
         }
-        let book_time = self
-            .yes_clock
-            .as_ref()
-            .map_or(yes.visible.unwrap(), |c| c.received_ns);
-        let book_source = self.yes_clock.as_ref().map_or(yes.source, |c| c.source_ns);
-
+        let (book_time, book_source) = self.book_times(yes);
         Ok(BookSnapshot {
             yes_bid,
             yes_ask,
