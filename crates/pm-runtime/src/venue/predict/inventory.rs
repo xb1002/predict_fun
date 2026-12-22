@@ -29,6 +29,9 @@ pub(crate) struct InventoryAdjustment {
     pub covered_external_fills: BTreeMap<String, U256>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub zero_payout_balances: BTreeMap<String, U256>,
+    // 返佣份额可能没有同向订单。结算后 REST 隐藏零赔付持仓，仍需能定位市场。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub position_markets: BTreeMap<String, u64>,
 }
 
 pub(crate) struct InventoryProof {
@@ -40,6 +43,7 @@ pub(crate) struct InventoryProof {
     pub covered_settlements: HashSet<(String, String)>,
     pub covered_external_fills: BTreeMap<String, U256>,
     pub zero_payout_balances: BTreeMap<String, U256>,
+    pub position_markets: BTreeMap<String, u64>,
 }
 
 pub(crate) struct InventoryRequest {
@@ -107,6 +111,9 @@ impl InventoryRequest {
                 .collect(),
             observed_hashes: account.external_signals.keys().cloned().collect(),
         };
+        if let Some(last) = &account.last_inventory_adjustment {
+            request.token_markets.extend(last.position_markets.clone());
+        }
         for (market, tokens) in &state.market_tokens {
             let id = market.parse()?;
             for token in tokens.iter().flatten() {
@@ -377,7 +384,10 @@ impl InventoryRequest {
         }
         self.external_covered
             .extend(snapshot.external_gross.clone());
+        self.token_markets
+            .retain(|token, _| positions.get(token).is_some_and(|v| !v.is_zero()));
         Ok(Some(InventoryProof {
+            position_markets: self.token_markets,
             account: wallet,
             block,
             positions,
@@ -389,6 +399,37 @@ impl InventoryRequest {
         }))
     }
 
+    async fn residual_market(
+        &self,
+        token: &str,
+        rest: &PredictRest,
+    ) -> Result<Option<(u64, serde_json::Value)>> {
+        if let Some(&id) = self.token_markets.get(token) {
+            return Ok(rest.inventory_market(id).await?.map(|m| (id, m)));
+        }
+        // 旧基线只存合约。用仍在账上的另一侧定位候选市场，必须同时匹配两个份额 ID。
+        for (other, held) in &self.positions {
+            if held.is_zero() || self.contracts.get(other) != self.contracts.get(token) {
+                continue;
+            }
+            let Some(&id) = self.token_markets.get(other) else {
+                continue;
+            };
+            let Some(market) = rest.inventory_market(id).await? else {
+                continue;
+            };
+            if let Some(pair) = market["outcomes"].as_array()
+                && pair.len() == 2
+                && [other.as_str(), token]
+                    .iter()
+                    .all(|t| pair.iter().any(|o| o["onChainId"].as_str() == Some(*t)))
+            {
+                return Ok(Some((id, market)));
+            }
+        }
+        Ok(None)
+    }
+
     async fn verified_loser(
         &self,
         token: &str,
@@ -396,10 +437,7 @@ impl InventoryRequest {
         rpc: &PredictRpc,
         block: &ConfirmedBlock,
     ) -> Result<bool> {
-        let Some(&id) = self.token_markets.get(token) else {
-            return Ok(false);
-        };
-        let Some(market) = rest.inventory_market(id).await? else {
+        let Some((id, market)) = self.residual_market(token, rest).await? else {
             return Ok(false);
         };
         if market["id"].as_u64() != Some(id)

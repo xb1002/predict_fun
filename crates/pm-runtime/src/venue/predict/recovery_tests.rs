@@ -24,6 +24,7 @@ struct Remote {
     rest_position: U256,
     chain_position: U256,
     payout: Option<(u64, u64)>,
+    rebate: U256,
     collateral: U256,
     open: Vec<Value>,
     closed: BTreeMap<String, Value>,
@@ -63,6 +64,7 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
         rest_position: net,
         chain_position: net,
         payout: None,
+        rebate: U256::ZERO,
         collateral: integer("3749400000000000000").unwrap(),
         open: vec![],
         closed: BTreeMap::new(),
@@ -108,16 +110,22 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
             if let Some(data)=data {(axum::http::StatusCode::OK,Json(json!({"success":true,"data":data})))}
             else {(axum::http::StatusCode::NOT_FOUND,Json(json!({"success":false,"error":"not_found"})))} }}))
         .route("/v1/positions", get(|State(s):State<Arc<Mutex<Remote>>>| async move {
-            let amount=s.lock().unwrap().rest_position;
-            let rows=if amount.is_zero(){vec![]}else{vec![json!({"id":"p","market":{"id":123},"outcome":{"onChainId":"123"},"amount":amount.to_string()})]};
+            let s=s.lock().unwrap();
+            let amount=s.rest_position;
+            let mut rows=if amount.is_zero(){vec![]}else{vec![json!({"id":"p","market":{"id":123},"outcome":{"onChainId":"123"},"amount":amount.to_string()})]};
+            if !s.rebate.is_zero() && s.payout.is_none() {
+                rows.push(json!({"id":"rebate","market":{"id":123},"outcome":{"onChainId":"456"},"amount":s.rebate.to_string()}));
+            }
             Json(json!({"success":true,"data":rows})) }))
         .route("/v1/markets/123", get(|State(s): State<Arc<Mutex<Remote>>>| async move {
             let mut market = json!({"id":123,"tradingStatus":"OPEN","feeRateBps":200,"decimalPrecision":2,"isNegRisk":false,"isYieldBearing":false,"outcomes":[{"indexSet":1,"onChainId":"123"},{"indexSet":2,"onChainId":"456"}]});
-            if s.lock().unwrap().payout.is_some() {
+            let s=s.lock().unwrap();
+            if s.payout.is_some() {
                 market["status"] = "RESOLVED".into();
                 market["tradingStatus"] = "CLOSED".into();
                 market["conditionId"] = format!("0x{}", "45".repeat(32)).into();
-                market["outcomes"][0] = json!({"indexSet":1,"onChainId":"123","status":"LOST","settlementStatus":"LOST","payoutPerShare":0.0});
+                let index=usize::from(!s.rebate.is_zero());
+                market["outcomes"][index] = json!({"indexSet":index+1,"onChainId":if index==0 {"123"}else{"456"},"status":"LOST","settlementStatus":"LOST","payoutPerShare":0.0});
             }
             Json(json!({"success":true,"data":market}))
         }))
@@ -154,13 +162,13 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
                         assert_eq!(data,format!("0xdd34de67{}", "45".repeat(32)));
                         denominator
                     } else {
-                        assert_eq!(data,format!("0x0504c814{}{}", "45".repeat(32), "00".repeat(32)));
+                        assert_eq!(data,format!("0x0504c814{}{:064x}", "45".repeat(32), usize::from(!s.rebate.is_zero())));
                         numerator
                     };
                     return (axum::http::StatusCode::OK,Json(json!({"jsonrpc":"2.0","id":1,"result":format!("0x{value:064x}")})));
                 }
                     assert!(data.contains(&wallet.to_string().trim_start_matches("0x").to_ascii_lowercase()));
-                    let balance=if data.starts_with("0xe985e9c5") {U256::from(1)} else if data.starts_with("0xdd62ed3e") {U256::MAX} else if data.starts_with("0x00fdd58e") { assert_ne!(v["params"][1],"latest");s.chain_position }else{s.collateral};
+                    let balance=if data.starts_with("0xe985e9c5") {U256::from(1)} else if data.starts_with("0xdd62ed3e") {U256::MAX} else if data.starts_with("0x00fdd58e") { assert_ne!(v["params"][1],"latest");if !s.rebate.is_zero() && data.ends_with(&format!("{:064x}",456)){s.rebate}else{s.chain_position} }else{s.collateral};
                     json!(format!("0x{balance:064x}"))
                 },
                 _=>{writes.fetch_add(1,Ordering::SeqCst);panic!("recovery must not broadcast")},
@@ -211,6 +219,64 @@ async fn resolved_residual_requires_zero_payout_in_the_same_confirmed_block() {
             .as_ref()
             .unwrap()
             .zero_payout_balances["123"],
+        amount
+    );
+    assert_eq!(h.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn untraded_rebate_can_only_be_hidden_after_proving_its_own_zero_payout() {
+    let (mut session, _dir, submitted, success) = tests::capture_fixture();
+    let h = harness(&mut session, submitted, Some(&success)).await;
+    let amount = integer("25000000000000000").unwrap();
+    h.remote.lock().unwrap().rebate = amount;
+    session.refresh().await.unwrap();
+    assert_eq!(session.account.positions["456"], amount);
+    assert!(session.account.ready);
+    assert!(
+        !session
+            .assembly
+            .state
+            .market_tokens
+            .values()
+            .flatten()
+            .flatten()
+            .any(|x| x == "456")
+    );
+    let mut old = Account::default();
+    old.restore_baseline(&session.assembly.state).unwrap();
+    assert_eq!(
+        old.last_inventory_adjustment.unwrap().position_markets["456"],
+        123
+    );
+    // 模拟尚未持久化市场映射的旧版实盘基线。
+    session
+        .account
+        .last_inventory_adjustment
+        .as_mut()
+        .unwrap()
+        .position_markets
+        .clear();
+    {
+        let mut r = h.remote.lock().unwrap();
+        r.rest_position = U256::ZERO;
+        r.chain_position = U256::ZERO;
+        r.payout = Some((1, 1));
+    }
+    session.refresh().await.unwrap();
+    assert!(!session.account.ready);
+    assert_eq!(session.account.positions["456"], amount);
+    h.remote.lock().unwrap().payout = Some((1, 0));
+    session.refresh().await.unwrap();
+    assert!(session.account.ready);
+    assert_eq!(session.account.positions["456"], U256::ZERO);
+    let mut restored = Account::default();
+    restored.restore_baseline(&session.assembly.state).unwrap();
+    assert_eq!(
+        restored
+            .last_inventory_adjustment
+            .unwrap()
+            .zero_payout_balances["456"],
         amount
     );
     assert_eq!(h.writes.load(Ordering::SeqCst), 0);

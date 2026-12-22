@@ -1212,6 +1212,7 @@ impl Account {
                     covered_settlements: proof.covered_settlements,
                     covered_external_fills: proof.covered_external_fills,
                     zero_payout_balances: proof.zero_payout_balances,
+                    position_markets: proof.position_markets,
                 });
                 candidate.updated_at_ns = now;
                 if let (Some(events), Some(adjustment)) = (
