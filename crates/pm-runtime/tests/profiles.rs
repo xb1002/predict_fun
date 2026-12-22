@@ -70,6 +70,33 @@ fn maker_v2_profile_selects_the_ladder_without_enabling_orders() {
 }
 
 #[test]
+fn maker_v2_obi_profile_matches_the_three_level_replay_and_cannot_submit() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../configs/predict-maker-v2-obi.json");
+    let config = RuntimeConfig::load_readonly(path).unwrap();
+    assert_eq!(config.model_kind, ModelKind::ActivityFhs);
+    assert!(!config.execution_available() && !config.predict_execution.enabled);
+    assert!(!config.order_submission_enabled && config.predict_execution.dry_run);
+    assert!(config.state_dir.as_ref().unwrap().ends_with("maker-v2-obi"));
+    let pm_strategies::StrategyConfig::MakerV2(c) = config.strategy_config().unwrap() else {
+        panic!("expected Maker V2");
+    };
+    assert_eq!(
+        c,
+        pm_strategies::SymmetricMakerV2Config {
+            levels: 3,
+            net_cap: 30.,
+            obi_threshold: Some(0.),
+            full_cap_edge: Some(0.08),
+            reduce_edge: Some(0.),
+            reduce_levels: Some(3),
+            min_pair_profit: Some(0.01),
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
 fn direct_price_obeys_visibility_and_freshness() {
     let config: RuntimeConfig =
         serde_json::from_str(include_str!("../../../configs/predict.json")).unwrap();

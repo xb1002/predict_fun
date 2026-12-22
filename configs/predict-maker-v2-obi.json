@@ -1,0 +1,47 @@
+{
+  "venue": "predict",
+  "dataConfig": "data.json",
+  "symbol": "btc",
+  "pricingArtifact": "../models/v2/shape",
+  "modelKind": "activity_fhs",
+  "fhsCalibration": "weekly",
+  "factorModels": {
+    "rvMode": "factor",
+    "rvRun": "rv",
+    "runs": [
+      {
+        "id": "rv",
+        "group": "rv",
+        "artifact": "../models/v2/width",
+        "kind": "rv",
+        "maxInputAgeMs": 3000
+      }
+    ]
+  },
+  "strategyName": "symmetric_maker_v2",
+  "strategy": {
+    "start_edge": 0.03,
+    "levels": 3,
+    "order_quantity": 5,
+    "net_cap": 30,
+    "max_inflight_per_side": 10,
+    "obi_threshold": 0.0,
+    "full_cap_edge": 0.08,
+    "reduce_edge": 0.0,
+    "reduce_levels": 3,
+    "min_pair_profit": 0.01
+  },
+  "signalCollateral": 1000,
+  "traderId": "PREDICT-MAKER-V2-OBI",
+  "executionClientEnabled": false,
+  "orderSubmissionEnabled": false,
+  "predictExecution": {
+    "enabled": false,
+    "dryRun": true
+  },
+  "strategyRecording": {
+    "enabled": true
+  },
+  "logDir": "../logs/maker-v2-obi",
+  "stateDir": "../state/maker-v2-obi"
+}

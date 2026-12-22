@@ -7,6 +7,7 @@
 | `configs/predict.json`（默认） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | `configs/predict-v1.json` | 原生 RV | HAR-FHS | `models/v1/` |
 | `configs/predict-maker-v2.json`（多档挂单） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
+| `configs/predict-maker-v2-obi.json`（动态净仓和配平） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 
 ## 构建与校验
 
@@ -19,6 +20,7 @@ export PM_LIGHTGBM_LIBRARY=/opt/lightgbm/lib_lightgbm.so
 target/release/pm-live check
 target/release/pm-live check --config configs/predict-v1.json
 target/release/pm-live check --config configs/predict-maker-v2.json
+target/release/pm-live check --config configs/predict-maker-v2-obi.json
 PM_COUNT_MARK_RV_ARTIFACT="$PWD/models/v2/width" PM_ACTIVITY_FHS_ARTIFACT="$PWD/models/v2/shape" \
   cargo test --locked -p pm-models --test count_mark_rv --test activity_fhs -- --ignored
 ```
@@ -53,13 +55,46 @@ PM_COUNT_MARK_RV_ARTIFACT="$PWD/models/v2/width" PM_ACTIVITY_FHS_ARTIFACT="$PWD/
 | `net_cap` | 50 | 每个市场独立限制 YES 与 NO 持仓之差的绝对值 |
 | `max_inflight_per_side` | 10 | 每个市场分别限制 YES、NO 在途买单笔数，必须为正整数 |
 
-YES 和 NO 各自取该侧 Fair。将 `Fair - start_edge` 向下取整到 tick，与买一加一格、卖一减一格取最小值。从这个价格逐格向下，最多取 `levels` 个价格，最低为买一减 `levels - 1` 格。空档也计数。只发 Post-only GTC 限价买单，全程使用同一个 Edge，反向成交自然减仓，尾盘不缩档。
+YES 和 NO 各自取该侧 Fair。将 `Fair - start_edge` 向下取整到 tick，与买一加一格、卖一减一格取最小值。从这个价格逐格向下，最多取 `levels` 个价格，最低为买一减 `levels - 1` 格。空档也计数。只发 Post-only GTC 限价买单，默认全程使用同一个 Edge，反向成交自然减仓，尾盘不缩档。
 
 例如买一 0.50、卖一 0.52、tick 0.01，默认配置下 Fair 从 0.53 升至 0.54 时，保留 0.50 至 0.47 的四笔，只撤 0.46 并在额度允许时补 0.51。相同价格部分成交后保留余量，不补足。已发单但尚未取得订单号时，若目标价回归可继续排队。挂单和撤单可以并行。
 
 每侧按净仓、回滚保护及同向在途余量计算剩余额度，从高价向低价补缺。每张新单取 `min(order_quantity, 剩余额度)`，按市场数量步长向下取整，检查最小数量、1 USDT 最低金额、可用余额和自成交风险。已挂订单部分成交后，只要价格仍在目标内且没有超限，就保留原有余量，即使余量已低于新单最低金额。
 
 例如单笔和净仓上限均为 5 份，NO 已成交 1.818181 份。原单仍在时不重复补挂。原单撤销后，若没有其他占用，按 0.01 份步长最多再买 3.18 份 NO。报价 0.32 时可以买入，报价 0.31 时金额不足，跳过该档。反向 YES 满足报价条件时仍可挂 5 份。
+
+#### 方向 OBI、动态净仓与配平
+
+[三档观察配置](configs/predict-maker-v2-obi.json) 使用周校准，单档最多 5 份，净仓上限 30 份，单侧在途上限 10 笔，开仓 Edge 为 0.03。它有独立的日志和状态目录，默认关闭执行和发单。旧配置省略下表参数时，继续沿用原有报价规则。
+
+| 参数 | 三档示例 | 作用 |
+| --- | ---: | --- |
+| `obi_threshold` | 0.0 | 方向 OBI 的下限，范围为 [−1, 1]。`null` 关闭过滤 |
+| `full_cap_edge` | 0.08 | 从 `start_edge` 允许一单，线性增加到该 Edge 允许全部净仓。取值须大于 `start_edge` 且小于 1，`null` 使用固定上限 |
+| `reduce_edge` | 0.0 | 反向买单的最低 Edge，范围为 [0, 1)。`null` 让两侧都按普通报价规则处理 |
+| `reduce_levels` | 3 | 减仓档数和盘口深度，允许 1、3、5，`null` 跟随 `levels` |
+| `min_pair_profit` | 0.01 | 每对要求的最低毛利，范围为 [0, 1)。0 要求至少保本，`null` 只检查减仓 Edge，不检查配对成本 |
+
+后两项需要设置 `reduce_edge`。控制接口可同时更新这些参数，关闭独立减仓时将三项一起设为 `null`。
+
+**开仓和加仓。** 使用同一条 Binance 现货 BTCUSDT `bookTicker` 的买一量 B 和卖一量 A，OBI 为 `(B - A) / (B + A)`。YES 取正号，NO 取负号，方向值大于等于门槛时允许挂单。例如门槛 −0.1 时，原始 OBI 在 [−0.1, 0.1] 内两侧都通过。启用过滤后，方向不符、挂量缺失或无效、行情年龄超过 500 ms 时撤回相应增仓报价。定价有效期仍为 100 ms。独立减仓不受 OBI 限制。
+
+对每个有效价格，取 `E = 该侧 Fair - 价格`。低于 `start_edge` 时不增仓，其余价格的累计净仓上限为
+
+```text
+u = clamp((E - start_edge) / (full_cap_edge - start_edge), 0, 1)
+cap(E) = order_quantity + (net_cap - order_quantity) * u
+```
+
+先扣净仓和更优目标价的潜在成交。保留合规的原单余量，同价不补足。发单前再扣更优价在途单（含未撤完的订单），全部同向在途还受 `net_cap` 约束。未知档位的同账户买单按优先成交处理。新单金额不足 1 USDT 时继续试下一档。开启动态净仓后，原盘口下被 Post-only 拒绝的价格不会仅因数量变化而重试。若单笔与净仓上限同为 5 份，动态上限始终是 5 份。
+
+**独立减仓。** 两侧使用同一个市场的同一份仓位快照。例如净持有 10 份 YES 时，YES 仍可加仓，NO 各档合计最多配平这 10 份，扣除已有反向挂单及可能回滚的数量。不会借用尚未成交的 YES 挂单额度。回到零后重新按空仓报价。
+
+配对按成交时间先进先出。开启配平毛利约束时，减仓价格还须满足 `价格 ≤ 1 - 未配对最高单位成本 - min_pair_profit`。成本从当前市场成交账本恢复，包含已知费用。无法核对持仓来源时撤回需要成本依据的减仓单。迟到成交、成交回滚和成本修正都会触发复核。该门槛约束报价时的已知库存，撤单途中成交仍可能改变最终结果。
+
+**五日回放核对。** 采用 12 月 5–10 日的 1,370 个 BTC 五分钟市场、原始 Fair 和对应时刻的现货 OBI，按基准排队量 100%、挂单 50 ms、撤单 30 ms、回执 5 ms 撮合，不加限频、手续费或本金约束。三档示例成交 4,268 张，结算毛收益 872.92558 USDT，盘中最大回撤 72.79346 USDT，每份结算毛 EV 0.046478。回放复用历史定价与模拟成交，实盘另有真实余额、限频、结算回滚及在途笔数保护。可运行 `cargo test --locked -p pm-strategies --test symmetric_maker_v2` 检查含市场 5073286 在内的报价样例。历史数据与完整撮合器单独保存在研究目录。
+
+#### 执行与限频
 
 下单结果未知时，即使挂单列表和按哈希查询都暂时查不到原单，仍保留资金和净仓占用。逐笔预留后若账户冻结，整批未发出的订单都按本地拒单处理。POST 返回有效订单号即可撤单，HTTP `removed` 释放余量，迟到成交继续记账。订单回报沿用最近一次有效行情的 Fair，行情满 100 ms 未更新、定价失效或市场到期时撤回报价。
 
