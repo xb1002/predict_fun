@@ -214,6 +214,15 @@ impl Market {
         let SelectedStrategy::TailV2(s) = &mut self.strategy else {
             unreachable!("tail recheck requires tail_v2")
         };
+        if self
+            .maker
+            .ladder_quote
+            .as_ref()
+            .is_some_and(|q| q.entry_until.is_none())
+        {
+            s.recheck_resting(context)?;
+            return Ok(());
+        }
         s.recheck_on_timer(context)?;
         // 定时重算不改变原 tick 的发单时限或行情时间，只能收回授权。
         if !s.entry_confirmed
@@ -686,7 +695,16 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                         else if let Some(cause) = child.snapshots.market_data_unavailable_reason(now) {Some(cause)}
                         else if child.maker.ladder_quote.as_ref().is_some_and(|q| now >= q.rest_until) {Some("quote_deadline")}
                         else if !pricing.rv_runtime.can_predict(now) {Some("rv_stale")}
-                        else if let Some(cause) = predictions.as_ref().and_then(|p| p.unavailable_reason(now)) {Some(cause)}
+                        else if let Some(cause) = predictions.as_ref().and_then(|p| {
+                            let reason = p.unavailable_reason(now)?;
+                            // 预检取时后模型刚发布，先禁用旧入场信号，本轮用实际可见的新帧复核。
+                            if child.needs_tail_recheck(id) && p.published_after_tick(now, pm_market_data::time::now_ns()) {
+                                if let Some(q) = &mut child.maker.ladder_quote {q.entry_until = None;}
+                                maintenance_tick = true;
+                                metrics.increment("tail_rv_guard_recheck");
+                                None
+                            } else {Some(reason)}
+                        }) {Some(cause)}
                         else if baseline.conflicted(child.snapshots.instruments.context.start_ns) {Some("baseline_conflict")}
                         else if !discovered.iter().any(|m| m.market_id == *id && m.active_at(now)) {Some("market_inactive")}
                         else {None};
@@ -866,11 +884,13 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 } else {
                     price()?
                 };
-                if tail && market_trigger && matches!(result, SnapshotPrice::Unavailable(_))
+                // 行情和定时复核都可能与模型发布相撞，仅按新帧可见时间重算一次。
+                if tail && (market_trigger || tail_recheck) && matches!(result, SnapshotPrice::Unavailable(_))
                     && let (Some(until), Some(models)) = (previous_until, predictions.as_ref())
                     && let Some(fair) = child.recheck_published_model(&mut snapshot, until, &mut pricing, models)?
                 {
                     metrics.increment("tail_rv_recheck");
+                    if tail_recheck {metrics.increment("tail_timer_rv_recheck");}
                     now = snapshot.timestamp_ns;
                     result = SnapshotPrice::Ready(fair);
                 }
@@ -1453,6 +1473,17 @@ mod tests {
             child.quote_deadline().unwrap(),
             now + 1_000_000_001,
         ));
+        // 定时器与新帧发布相撞时，复核只能维持原单，原先的发单授权也须失效。
+        if let SelectedStrategy::TailV2(s) = &mut child.strategy {
+            s.entry_confirmed = true;
+        }
+        let mut eligible = updated.clone();
+        eligible.pricing.up_probability = 1.;
+        eligible.market.book_age_ns = 10_000_000;
+        child.recheck_tail(&eligible)?;
+        assert!(matches!(&child.strategy, SelectedStrategy::TailV2(s) if !s.entry_confirmed));
+        assert!(child.needs_tail_recheck("market"));
+        assert!(child.dispatch_limits().is_none());
         for elapsed in [0, 1_000_000] {
             updated.execution.timestamp_ns = now + elapsed;
             let (orders, reason) = child.decide(&updated, true, true)?;
