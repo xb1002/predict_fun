@@ -1,4 +1,4 @@
-//! 双重确认后按市场锁定方向。执行快照是仓位和在途数量的唯一账本。
+//! 双重确认后锁定方向，完全空仓且订单全部终结后可重新选择。执行快照是仓位和在途数量的唯一账本。
 use std::collections::{BTreeMap, BTreeSet};
 
 use pm_contracts::{
@@ -140,6 +140,25 @@ impl TailMarket {
         }
     }
 
+    fn can_reselect(&self, e: &ExecutionSnapshot) -> bool {
+        self.makers.is_empty()
+            && self.ioc.is_empty()
+            && e.opening_allowed
+            && !e.pending_close
+            && [
+                e.yes_position_qty,
+                e.no_position_qty,
+                e.pending_yes_qty,
+                e.pending_no_qty,
+                e.pending_reduce_yes_qty,
+                e.pending_reduce_no_qty,
+                e.rollback_yes_qty,
+                e.rollback_no_qty,
+            ]
+            .into_iter()
+            .all(|qty| qty == 0.)
+    }
+
     // 换价时旧单只占硬上限。外部挂单没有可靠价位，按已买入计入每档目标。
     fn exposure(&self, e: &ExecutionSnapshot) -> (f64, f64) {
         let (position, pending) = match self.side {
@@ -216,7 +235,7 @@ impl TailV2Strategy {
             .tail_v2_markets
             .entry(market.into())
             .or_insert_with(|| TailMarket::new(side));
-        check(m.side == side, "outcome", "同一市场不能反向")?;
+        check(m.side == side, "outcome", "订单方向与当前锁定方向不一致")?;
         Ok(())
     }
 
@@ -373,13 +392,15 @@ impl Strategy for TailV2Strategy {
         self.recheck_limits(e);
         self.rejected.refresh(m);
         let cfg = &self.config;
-        let side =
-            self.locked_side(&m.market_id)
-                .unwrap_or(if p.up_probability >= p.down_probability {
-                    Outcome::Yes
-                } else {
-                    Outcome::No
-                });
+        let preferred = if p.up_probability >= p.down_probability {
+            Outcome::Yes
+        } else {
+            Outcome::No
+        };
+        let side = match self.state.tail_v2_markets.get(&m.market_id) {
+            Some(market) if !market.can_reselect(e) => market.side,
+            _ => preferred,
+        };
         let (fair, bid, ask, sign) = match side {
             Outcome::Yes => (p.up_probability, m.yes_bid, m.yes_ask, 1.),
             Outcome::No => (p.down_probability, m.no_bid, m.no_ask, -1.),
@@ -447,6 +468,9 @@ impl Strategy for TailV2Strategy {
             .tail_v2_markets
             .entry(m.market_id.clone())
             .or_insert_with(|| TailMarket::new(side));
+        if market.side != side {
+            *market = TailMarket::new(side);
+        }
         if !market.ioc.is_empty() {
             self.entry_confirmed = can_take;
             self.last_no_trade_reason = Some("tail_ioc_pending");

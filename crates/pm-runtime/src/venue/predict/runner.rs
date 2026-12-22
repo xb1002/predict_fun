@@ -84,12 +84,11 @@ impl TailSides {
         market: &pm_contracts::MarketSnapshot,
         side: pm_contracts::Outcome,
     ) -> Result<()> {
-        if let Some(previous) = self.0.get(&market.market_id) {
-            ensure!(
-                *previous == (market.expiry_ns, side),
-                "Tail V2 market identity or direction changed"
-            );
-            return Ok(());
+        if let Some(&(expiry, previous)) = self.0.get(&market.market_id) {
+            ensure!(expiry == market.expiry_ns, "Tail V2 market expiry mismatch");
+            if previous == side {
+                return Ok(());
+            }
         }
         self.0.retain(|_, (end, _)| *end > market.timestamp_ns);
         self.0
@@ -1090,7 +1089,7 @@ mod tests {
     }
 
     #[test]
-    fn tail_direction_survives_restart_without_any_order() {
+    fn tail_remembers_the_latest_direction_and_checks_market_expiry_on_restart() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("tail-v2-sides.json");
         let mut ctx = common::context(0.995, 0.995);
@@ -1111,11 +1110,18 @@ mod tests {
         sides.remember(Some(&file), &ctx.market, side).unwrap();
         let mut restored = TailSides::load(Some(&file)).unwrap();
         assert_eq!(restored.0["market"], (ctx.market.expiry_ns, Outcome::Yes));
+        restored
+            .remember(Some(&file), &ctx.market, Outcome::No)
+            .unwrap();
+        let mut restored = TailSides::load(Some(&file)).unwrap();
+        assert_eq!(restored.0["market"], (ctx.market.expiry_ns, Outcome::No));
+        ctx.market.expiry_ns += 1;
         assert!(
             restored
                 .remember(Some(&file), &ctx.market, Outcome::No)
                 .is_err()
         );
+        ctx.market.expiry_ns -= 1;
         ctx.market.market_id = "next".into();
         ctx.market.timestamp_ns = ctx.market.expiry_ns;
         ctx.market.expiry_ns += 300_000_000_000;

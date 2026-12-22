@@ -2,8 +2,8 @@ mod common;
 
 use common::{context, update};
 use pm_contracts::{
-    DecisionContext, ManagedStrategy, OrderEventStatus::*, OrderKind, Outcome, Strategy,
-    TimeInForce, TradeIntent, Validate,
+    DecisionContext, ExecutionSnapshot, ManagedStrategy, OrderEventStatus::*, OrderKind, Outcome,
+    Strategy, TimeInForce, TradeIntent, Validate,
 };
 use pm_strategies::{TAIL_V2, TailV2Config, TailV2Strategy, tail_v2::ExecutionMode::*};
 
@@ -35,7 +35,7 @@ fn amounts(orders: &[TradeIntent]) -> Vec<(f64, f64)> {
 }
 
 #[test]
-fn requires_both_unrounded_confirmations_and_locks_the_first_usable_side() {
+fn selecting_or_changing_sides_requires_both_confirmations_and_a_usable_book() {
     let mut s = strategy(Taker);
     let mut c = signal(0.99499999, 0.97, 0.98);
     assert!(s.decide(&c).unwrap().is_empty());
@@ -58,9 +58,95 @@ fn requires_both_unrounded_confirmations_and_locks_the_first_usable_side() {
     restored
         .restore_state(serde_json::from_slice(&bytes).unwrap())
         .unwrap();
-    assert!(restored.decide(&signal(1., 0.95, 0.96)).unwrap().is_empty());
     assert_eq!(restored.locked_side("market"), Some(Outcome::No));
     assert!(restored.lock_side("market", Outcome::Yes).is_err());
+    let mut up = signal(0.99499999, 0.95, 0.96);
+    assert!(restored.decide(&up).unwrap().is_empty());
+    up.pricing.up_probability = 0.995;
+    up.market.spot = 100_049.999;
+    assert!(restored.decide(&up).unwrap().is_empty());
+    assert!(restored.decide(&signal(1., 0., 0.)).unwrap().is_empty());
+    assert_eq!(restored.locked_side("market"), Some(Outcome::No));
+    up.market.spot = 100_050.;
+    assert_eq!(restored.decide(&up).unwrap()[0].outcome, Outcome::Yes);
+}
+
+#[test]
+fn mixed_can_switch_from_no_maker_to_yes_ioc_only_after_cancel_confirmation() {
+    let mut s = strategy(Mixed);
+    let maker = s.decide(&signal(0.004, 0., 0.01)).unwrap().remove(0);
+    assert!(maker.post_only && maker.outcome == Outcome::No);
+    s.register_order("a", &maker).unwrap();
+    let mut ack = update(Accepted, "a", 1);
+    ack.instrument_id = maker.instrument_id;
+    s.on_order_update(&ack).unwrap();
+    let mut up = signal(0.996, 0.29, 0.30);
+    assert!(s.decide(&up).unwrap().is_empty());
+    assert_eq!(s.retiring_orders().count(), 1);
+    let mut restored = strategy(Mixed);
+    restored.restore_state(s.snapshot_state()).unwrap();
+    assert!(restored.decide(&up).unwrap().is_empty());
+    ack.status = Canceled;
+    restored.on_order_update(&ack).unwrap();
+    up.execution.pending_no_qty = 0.01;
+    assert!(restored.decide(&up).unwrap().is_empty());
+    assert_eq!(restored.locked_side("market"), Some(Outcome::No));
+    up.execution.pending_no_qty = 0.;
+    let orders = restored.decide(&up).unwrap();
+    assert_eq!(orders[0].time_in_force, TimeInForce::Ioc);
+    assert_eq!(orders[0].outcome, Outcome::Yes);
+    restored.register_order("b", &orders[0]).unwrap();
+}
+
+#[test]
+fn taker_waits_for_the_last_ioc_before_switching() {
+    let mut s = strategy(Taker);
+    let orders = s.decide(&signal(0.995, 0.97, 0.98)).unwrap();
+    s.register_order("a", &orders[0]).unwrap();
+    s.register_order("b", &orders[1]).unwrap();
+    let down = signal(0.004, 0.02, 0.03);
+    s.on_order_update(&update(Accepted, "b", 1)).unwrap();
+    s.on_order_update(&update(Canceled, "a", 2)).unwrap();
+    assert!(s.decide(&down).unwrap().is_empty());
+    assert_eq!(s.locked_side("market"), Some(Outcome::Yes));
+    s.on_order_update(&update(Canceled, "b", 3)).unwrap();
+    assert_eq!(s.decide(&down).unwrap()[0].outcome, Outcome::No);
+}
+
+#[test]
+fn maker_requires_zero_gross_positions_and_no_pending_or_rollback_exposure() {
+    let mut s = strategy(Maker);
+    let order = s.decide(&signal(0.995, 0.99, 0.)).unwrap().remove(0);
+    s.register_order("a", &order).unwrap();
+    let mut fill = update(PartiallyFilled, "a", 1);
+    fill.filled_quantity = 0.01;
+    s.on_order_update(&fill).unwrap();
+    fill.status = Canceled;
+    s.on_order_update(&fill).unwrap();
+    let down = signal(0.004, 0., 0.01);
+    let risks: &[fn(&mut ExecutionSnapshot)] = &[
+        |e| e.yes_position_qty = 0.01,
+        |e| e.no_position_qty = 0.01,
+        |e| {
+            e.yes_position_qty = 0.01;
+            e.no_position_qty = 0.01;
+        },
+        |e| e.pending_yes_qty = 0.01,
+        |e| e.pending_no_qty = 0.01,
+        |e| e.pending_reduce_yes_qty = 0.01,
+        |e| e.pending_reduce_no_qty = 0.01,
+        |e| e.pending_close = true,
+        |e| e.rollback_yes_qty = 0.01,
+        |e| e.rollback_no_qty = 0.01,
+        |e| e.opening_allowed = false,
+    ];
+    for set_risk in risks {
+        let mut c = down.clone();
+        set_risk(&mut c.execution);
+        assert!(s.decide(&c).unwrap().is_empty(), "{:?}", c.execution);
+        assert_eq!(s.locked_side("market"), Some(Outcome::Yes));
+    }
+    assert_eq!(s.decide(&down).unwrap()[0].outcome, Outcome::No);
 }
 
 #[test]
