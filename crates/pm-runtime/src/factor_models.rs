@@ -199,6 +199,7 @@ pub struct PredictionReader {
     aliases: Arc<BTreeMap<String, usize>>,
     shared: Arc<(Mutex<State>, Condvar)>,
     generation: u64,
+    precompute_shorter: bool,
 }
 
 fn elapsed(at: Instant) -> u64 {
@@ -232,7 +233,7 @@ impl PredictionReader {
             !state.stop && state.failure.is_none(),
             "model service unavailable"
         );
-        let request = RvRequest {
+        let mut request = RvRequest {
             market_id: market.market_id.clone(),
             start: market.start_ns,
             expiry: market.expiry_ns,
@@ -244,6 +245,10 @@ impl PredictionReader {
             r.start == request.start && r.covers(&request.market_id, request.expiry, &request.pair)
         }) {
             return Ok(());
+        }
+        if self.precompute_shorter {
+            // 尾盘持单可能跨过任意期限边界。每个输入帧一次算齐剩余档位，避免切换订阅使整帧失效。
+            request.include_shorter(&b.rv_columns);
         }
         let mut warm = request.pair.clone();
         // 剩余期限递减，提前计算下一档；没有更短档时最多保留所需两档。
@@ -526,6 +531,12 @@ impl PredictionReader {
     }
 }
 impl RvRequest {
+    fn include_shorter(&mut self, columns: &BTreeMap<usize, Vec<usize>>) {
+        if let Some(&last) = self.pair.last() {
+            self.pair = columns.range(..=last).map(|(&h, _)| h).collect();
+        }
+    }
+
     fn covers(&self, market: &str, expiry: i64, required: &[usize]) -> bool {
         self.market_id == market
             && self.expiry == expiry
@@ -686,6 +697,7 @@ impl ModelService {
             config.lightgbm_library.clone(),
             config.model_runtime.rv_max_age_ms,
             activity_group,
+            config.strategy_name == pm_strategies::TAIL_V2,
         )
     }
     pub fn start(
@@ -695,7 +707,15 @@ impl ModelService {
         library: Option<PathBuf>,
         rv_max_age_ms: u64,
     ) -> Result<Option<Self>> {
-        Self::start_inner(config, factor_config, factors, library, rv_max_age_ms, None)
+        Self::start_inner(
+            config,
+            factor_config,
+            factors,
+            library,
+            rv_max_age_ms,
+            None,
+            false,
+        )
     }
     fn start_inner(
         config: &Config,
@@ -704,6 +724,7 @@ impl ModelService {
         library: Option<PathBuf>,
         rv_max_age_ms: u64,
         activity_group: Option<String>,
+        precompute_shorter: bool,
     ) -> Result<Option<Self>> {
         config.validate()?;
         if config.runs.is_empty() {
@@ -946,6 +967,7 @@ impl ModelService {
             aliases,
             shared,
             generation,
+            precompute_shorter,
         };
         let coordinator_reader = reader.clone();
         let coordinator = tokio::spawn(async move {
@@ -997,6 +1019,36 @@ impl Drop for ModelService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_reuses_one_request_across_all_configured_horizons() -> Result<()> {
+        let nodes = [30, 60, 120, 180, 240, 300];
+        let mut columns: BTreeMap<_, _> = nodes.iter().map(|&h| (h, vec![])).collect();
+        let mut request = RvRequest {
+            market_id: "btc".into(),
+            start: 1,
+            expiry: 301,
+            horizon: 299.9,
+            pair: vec![240, 300],
+        };
+        request.include_shorter(&columns);
+        assert_eq!(request.pair, nodes);
+        for t in (1..=3000).rev() {
+            let required = required_horizons(&nodes, f64::from(t) / 10.)?
+                .into_iter()
+                .map(|i| nodes[i])
+                .collect::<Vec<_>>();
+            assert!(request.covers("btc", 301, &required));
+        }
+        // 中途启动只计算剩余期限。没有绑定的档位仍不得用于插值。
+        request.pair = vec![60, 120];
+        request.horizon = 61.;
+        columns.remove(&30);
+        request.include_shorter(&columns);
+        assert_eq!(request.pair, [60, 120]);
+        assert!(!request.covers("btc", 301, &[30, 60]));
+        Ok(())
+    }
 
     #[test]
     fn current_rv_request_covers_shorter_horizon_without_accepting_old_jobs() -> Result<()> {
