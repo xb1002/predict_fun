@@ -218,6 +218,9 @@ fn small_mixed_orders_skip_subminimum_increments_and_reserve_canceling_shares() 
     s.register_order("old", &first).unwrap();
     c.execution.pending_yes_qty = first.quantity;
     c.market.yes_bid = 0.90;
+    assert!(s.decide(&c).unwrap().is_empty());
+    assert_eq!(s.retiring_orders().count(), 0);
+    s.retire_all();
     assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.90, 5.)]);
     assert_eq!(s.retiring_orders().count(), 1);
     s.on_order_update(&update(Canceled, "old", 1)).unwrap();
@@ -278,7 +281,7 @@ fn mixed_waits_for_whole_batch_then_sizes_from_actual_partial_fill() {
 }
 
 #[test]
-fn maker_keeps_queue_until_cancel_threshold_but_requires_confirmation_to_reprice() {
+fn maker_keeps_queue_until_fair_or_safety_check_fails() {
     let mut s = strategy(Maker);
     assert!(s.decide(&signal(0.995, 0., 0.99)).unwrap().is_empty());
     let mut c = signal(0.995, 0.99, 0.);
@@ -298,8 +301,8 @@ fn maker_keeps_queue_until_cancel_threshold_but_requires_confirmation_to_reprice
         copy.restore_state(s.snapshot_state()).unwrap();
         match i {
             0 => changed.pricing.up_probability = 0.989999,
-            1 => changed.market.yes_bid = 0.98,
-            2 => changed.execution.timestamp_ns += 300_000_000,
+            1 => changed.market.spot_age_ns = 1_000_000_001,
+            2 => changed.execution.timestamp_ns += 1_000_000_001,
             3 => changed.market.expiry_ns = c.market.timestamp_ns,
             _ => changed.market.yes_bid = 0.,
         }
@@ -312,8 +315,8 @@ fn maker_keeps_queue_until_cancel_threshold_but_requires_confirmation_to_reprice
 fn only_fresh_inputs_can_open_or_reselect_in_any_mode() {
     for mode in [Taker, Maker, Mixed] {
         for (price_age, book_age, spot_age, fresh) in [
-            (99_999_999, 500_000_000, 1_000_000_000, true),
-            (100_000_000, 0, 0, false),
+            (499_999_999, 500_000_000, 1_000_000_000, true),
+            (500_000_000, 0, 0, false),
             (0, 500_000_001, 0, false),
             (0, 0, 1_000_000_001, false),
         ] {
@@ -350,7 +353,7 @@ fn runtime_limits_can_tighten_but_not_extend_tail_deadlines() {
     assert_eq!(s.snapshot_limits_ns("market"), (500_000_000, 1_000_000_000));
     assert_eq!(
         s.quote_deadlines_ns(&c.market, t),
-        (t + 100_000_000, t + 210_000_001)
+        (t + 190_000_001, t + 210_000_001)
     );
     assert_eq!(s.decide(&c).unwrap().len(), 1);
 }
@@ -367,14 +370,14 @@ fn resting_grace_never_allows_an_ioc_or_replacement() {
     c.market.yes_ask = 0.98;
     c.market.no_bid = 0.02;
     for (elapsed, book_age, spot_age, keep) in [
-        (100_000_000, 0, 0, true),
-        (299_999_999, 0, 0, true),
-        (300_000_000, 0, 0, false),
+        (500_000_000, 0, 0, true),
+        (1_000_000_000, 0, 0, true),
+        (1_000_000_001, 0, 0, false),
         (0, 500_000_001, 0, true),
         (0, 1_000_000_000, 0, true),
-        (0, 1_000_000_001, 0, false),
+        (0, 10_000_000_001, 0, true),
         (50_000_000, 950_000_000, 950_000_000, true),
-        (50_000_001, 950_000_000, 0, false),
+        (50_000_001, 950_000_000, 0, true),
         (50_000_001, 0, 950_000_000, false),
     ] {
         let mut copy = strategy(Mixed);
@@ -387,7 +390,7 @@ fn resting_grace_never_allows_an_ioc_or_replacement() {
         assert!(!copy.entry_confirmed);
         assert_eq!(
             copy.snapshot_limits_ns("market").0,
-            if keep { 1_000_000_000 } else { 500_000_000 }
+            if keep { i64::MAX } else { 500_000_000 }
         );
         assert_eq!(copy.retiring_orders().count(), usize::from(!keep));
     }
@@ -398,7 +401,7 @@ fn resting_grace_never_allows_an_ioc_or_replacement() {
     c.market.book_age_ns = 600_000_000;
     c.market.yes_bid = 0.96;
     assert!(s.decide(&c).unwrap().is_empty());
-    assert_eq!(s.retiring_orders().count(), 1);
+    assert_eq!(s.retiring_orders().count(), 0);
 }
 
 #[test]
@@ -428,6 +431,7 @@ fn replacement_counts_canceling_orders_and_late_fills() {
     let first = s.decide(&c).unwrap().remove(0);
     s.register_order("a", &first).unwrap();
     c.market.yes_bid = 0.98;
+    s.retire_all();
     c.execution.pending_yes_qty = 10.;
     let second = s.decide(&c).unwrap().remove(0);
     assert_eq!(second.quantity, 12.22);
@@ -447,6 +451,7 @@ fn replacement_counts_canceling_orders_and_late_fills() {
     assert_eq!(order.quantity, 20.);
     s.register_order("old", &order).unwrap();
     c.market.yes_bid = 0.89;
+    s.retire_all();
     c.execution.pending_yes_qty = 25.;
     c.execution.yes_position_qty = 2.;
     c.execution.rollback_yes_qty = 1.;
@@ -482,6 +487,7 @@ fn bid_can_return_while_both_previous_prices_are_retiring() {
     let mut c = signal(0.995, 0.98, 0.);
     for (id, bid) in [("a", 0.98), ("b", 0.99), ("c", 0.98)] {
         c.market.yes_bid = bid;
+        s.retire_all();
         let order = s.decide(&c).unwrap().remove(0);
         s.register_order(id, &order).unwrap();
         c.execution.pending_yes_qty += order.quantity;
@@ -529,4 +535,44 @@ fn validates_configuration_and_floors_large_orders_to_signable_precision() {
     c.execution.free_collateral = 3000.;
     c.execution.yes_position_qty = 0.01;
     assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.90, 2999.9)]);
+}
+
+#[test]
+fn every_maker_price_keeps_its_place_from_dispatch_until_fair_breaks() {
+    for no in [false, true] {
+        for price in [0.15, 0.52, 0.90, 0.97, 0.99] {
+            let mut s = strategy(Maker);
+            let mut c = if no {
+                signal(0.004, 0., 1. - price)
+            } else {
+                signal(0.996, price, 0.)
+            };
+            let order = s.decide(&c).unwrap().remove(0);
+            s.register_order("a", &order).unwrap();
+            if no {
+                c.execution.pending_no_qty = order.quantity;
+                c.market.no_bid = 0.87;
+                c.market.yes_ask = 0.13;
+            } else {
+                c.execution.pending_yes_qty = order.quantity;
+                c.market.yes_bid = 0.87;
+                c.market.no_ask = 0.13;
+            }
+            assert_eq!(s.moved_maker(&c.market), Some("a"));
+            assert!(s.decide(&c).unwrap().is_empty());
+            assert!(s.has_resting_maker("market"));
+            let mut ack = update(Accepted, "a", 1);
+            ack.instrument_id = order.instrument_id.clone();
+            s.on_order_update(&ack).unwrap();
+            assert_eq!(s.moved_maker(&c.market), None);
+            c.market.spot = c.market.strike;
+            c.market.book_age_ns = 25 * common::SECOND;
+            for p in [0.994, 0.99, 0.989999] {
+                c.pricing.up_probability = if no { 1. - p } else { p };
+                c.pricing.down_probability = if no { p } else { 1. - p };
+                assert!(s.decide(&c).unwrap().is_empty());
+                assert_eq!(s.has_resting_maker("market"), p >= 0.99);
+            }
+        }
+    }
 }

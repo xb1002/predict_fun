@@ -16,9 +16,8 @@ use crate::{
 };
 
 pub const TAIL_V2: &str = "tail_v2";
-const RESTING_QUOTE_TTL_NS: i64 = 300_000_000;
+const ENTRY_QUOTE_TTL_NS: i64 = 500_000_000;
 const ENTRY_BOOK_AGE_NS: i64 = 500_000_000;
-const RESTING_BOOK_AGE_NS: i64 = 1_000_000_000;
 const SPOT_AGE_NS: i64 = 1_000_000_000;
 const EPS: f64 = 1e-9;
 
@@ -246,10 +245,25 @@ impl TailV2Strategy {
             .is_some_and(|m| m.makers.iter().any(|o| !o.retiring))
     }
 
+    /// 本地尚未派发的委托须重新核对买一，已派发的委托保留排队位置。
+    pub fn moved_maker(&self, m: &MarketSnapshot) -> Option<&str> {
+        let market = self.state.tail_v2_markets.get(&m.market_id)?;
+        let bid = match market.side {
+            Outcome::Yes => m.yes_bid,
+            Outcome::No => m.no_bid,
+        };
+        market
+            .makers
+            .iter()
+            .find(|o| !o.retiring && !o.acknowledged && o.price != bid)
+            .map(|o| o.client_order_id.as_str())
+    }
+
     /// 仅为复核已有挂单放宽盘口门禁，新单仍按原时限检查。
     pub fn snapshot_limits_ns(&self, market: &str) -> (i64, i64) {
         let book = if self.has_resting_maker(market) {
-            RESTING_BOOK_AGE_NS
+            // 同步盘口长时间不变不影响持有。失同步、断流、空簿仍由行情层拦截。
+            i64::MAX
         } else {
             self.entry_book_age_ns
         };
@@ -263,17 +277,14 @@ impl TailV2Strategy {
             m.spot_age_ns,
             self.spot_age_ns,
         ));
-        let deadline = |ttl, max_book_age| {
-            common.min(priced_ns.saturating_add(ttl)).min(age_deadline(
+        let entry = common
+            .min(priced_ns.saturating_add(ENTRY_QUOTE_TTL_NS))
+            .min(age_deadline(
                 m.timestamp_ns,
                 m.book_age_ns,
-                max_book_age,
-            ))
-        };
-        (
-            deadline(crate::QUOTE_TTL_NS, self.entry_book_age_ns),
-            deadline(RESTING_QUOTE_TTL_NS, RESTING_BOOK_AGE_NS),
-        )
+                self.entry_book_age_ns,
+            ));
+        (entry, common)
     }
 
     pub fn locked_side(&self, market: &str) -> Option<Outcome> {
@@ -447,6 +458,12 @@ impl Strategy for TailV2Strategy {
 impl TailV2Strategy {
     /// 模型切换时只复核已有挂单，不产生新意图或锁定新方向。
     pub fn recheck_resting(&mut self, ctx: &DecisionContext) -> Result<()> {
+        self.entry_confirmed = false;
+        self.recheck_on_timer(ctx)
+    }
+
+    /// 复核可以否决尚未派发的信号，不能生成新单、重新确认或切换方向。
+    pub fn recheck_on_timer(&mut self, ctx: &DecisionContext) -> Result<()> {
         self.evaluate(ctx, false).map(|_| ())
     }
 
@@ -510,7 +527,7 @@ impl TailV2Strategy {
             && limits.min_quantity.is_finite();
         if let Some(market) = self.state.tail_v2_markets.get_mut(&m.market_id) {
             for o in &mut market.makers {
-                if !valid || fair < cfg.cancel_probability_threshold || o.price != bid {
+                if !valid || fair < cfg.cancel_probability_threshold {
                     o.retiring = true;
                 }
             }
@@ -518,9 +535,7 @@ impl TailV2Strategy {
         let can_take = cfg.execution_mode != ExecutionMode::Maker && ask > 0. && ask <= 0.99;
         let can_make = cfg.execution_mode != ExecutionMode::Taker && bid > 0.;
         let distance = sign * (m.spot - m.strike) / m.strike * 10_000.;
-        let reason = if !allow_entry {
-            Some("tail_resting_recheck")
-        } else if !valid || now >= entry_until {
+        let reason = if !valid || now >= entry_until {
             Some("tail_input_unavailable")
         } else if fair < cfg.probability_threshold {
             Some("tail_probability")
@@ -531,6 +546,11 @@ impl TailV2Strategy {
         } else {
             None
         };
+        if !allow_entry {
+            self.entry_confirmed &= reason.is_none();
+            self.last_no_trade_reason = Some("tail_resting_recheck");
+            return Ok(vec![]);
+        }
         self.entry_confirmed = reason.is_none();
         if reason.is_some() {
             self.last_no_trade_reason = reason;

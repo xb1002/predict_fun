@@ -2365,6 +2365,64 @@ async fn order_options_reach_http_and_keep_venue_rejection_and_ack_boundaries() 
 }
 
 #[tokio::test]
+async fn tail_maker_bid_move_withdraws_only_an_undispatched_ticket() {
+    use pm_contracts::Strategy;
+
+    for prepared in [true, false] {
+        let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+        let server = server(&mut s).await;
+        s.enable_ladder();
+        s.manual_cancels = true;
+        s.account.collateral = integer("50000000000000000000").unwrap();
+        s.account.recompute_available(&s.assembly.state).unwrap();
+        let (_, market) = intent(&s, "456", 10.);
+        let mut c = common::context(0.995, 0.995);
+        c.market.market_id = market.market_id.clone();
+        c.market.yes_instrument_id = market.yes_instrument_id.clone();
+        c.pricing.market_id = market.market_id.clone();
+        c.execution.market_id = market.market_id.clone();
+        c.market.spot = 100_050.;
+        c.market.yes_bid = 0.99;
+        c.market.yes_ask = 0.;
+        let mut strategy = pm_strategies::create_strategy(pm_strategies::TAIL_V2, None).unwrap();
+        let maker = strategy.decide(&c).unwrap().remove(0);
+        assert!(maker.post_only);
+        let (id, denial) = s.start_submit(&maker, &market).unwrap();
+        assert!(denial.is_none());
+        strategy.register_order(&id, &maker).unwrap();
+        assert!(until(&mut s, |s| s.requests.is_empty()).await.is_empty());
+        if !prepared {
+            s.dispatch_ladder(|_| Some((i64::MAX, usize::MAX))).unwrap();
+        }
+        c.market.yes_bid = 0.98;
+        assert!(strategy.decide(&c).unwrap().is_empty());
+        let pm_strategies::SelectedStrategy::TailV2(tail) = &strategy else {
+            unreachable!()
+        };
+        s.expire_preparing_quote(tail.moved_maker(&c.market).unwrap());
+        s.sync_quotes(&mut strategy, false).unwrap();
+        s.dispatch_ladder(|_| Some((i64::MAX, usize::MAX))).unwrap();
+        let updates = s.poll().await.unwrap();
+        let expected = if prepared {
+            "quote_retired_before_dispatch"
+        } else {
+            "local_dispatched"
+        };
+        assert!(
+            updates
+                .iter()
+                .any(|u| u.client_order_id == id && u.reason == expected)
+        );
+        until(&mut s, |s| s.requests.is_empty()).await;
+        assert_eq!(
+            server.state.submits.load(Ordering::SeqCst),
+            usize::from(!prepared)
+        );
+        assert_eq!(strategy.retiring_orders().count(), 0);
+    }
+}
+
+#[tokio::test]
 async fn tail_v2_prepares_one_price_capped_batch_and_never_sends_an_expired_ticket() {
     use pm_contracts::Strategy;
 

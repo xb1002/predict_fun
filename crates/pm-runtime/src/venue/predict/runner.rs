@@ -205,6 +205,25 @@ impl Market {
         observation::decide_for_mode(&mut self.strategy, context, live, enabled)
     }
 
+    fn needs_tail_recheck(&self, id: &str) -> bool {
+        self.maker.ladder_quote.is_some()
+            && matches!(&self.strategy, SelectedStrategy::TailV2(s) if s.has_resting_maker(id))
+    }
+
+    fn recheck_tail(&mut self, context: &DecisionContext) -> Result<()> {
+        let SelectedStrategy::TailV2(s) = &mut self.strategy else {
+            unreachable!("tail recheck requires tail_v2")
+        };
+        s.recheck_on_timer(context)?;
+        // 定时重算不改变原 tick 的发单时限或行情时间，只能收回授权。
+        if !s.entry_confirmed
+            && let Some(q) = &mut self.maker.ladder_quote
+        {
+            q.entry_until = None;
+        }
+        Ok(())
+    }
+
     fn withdraw_quotes(&mut self, session: &mut super::session::Session) -> Result<()> {
         self.maker.ladder_quote = None;
         if matches!(self.strategy, SelectedStrategy::TailV2(_)) {
@@ -564,12 +583,13 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         loop {
             if stopped || seconds.is_some_and(|s|started.elapsed()>=Duration::from_secs(s)){break;}
             let mut control = None;
+            let mut maintenance_tick = false;
             let quote_deadline = markets.values().filter_map(Market::quote_deadline).min();
             tokio::select! {
                 result=&mut controlling=>{result?;anyhow::bail!("Predict control service stopped");},
                 Some(command)=control_rx.recv()=>{control=Some(command);},
                 result=&mut stop_request=>{result?;break;},
-                _=maintenance.tick()=>{},
+                _=maintenance.tick()=>{maintenance_tick=true;},
                 _=async {
                     if let Some(deadline) = quote_deadline {
                         let remaining = deadline.saturating_sub(pm_market_data::time::now_ns());
@@ -786,7 +806,10 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 let market_trigger = child.snapshots.take_trigger();
                 let order_trigger = std::mem::take(&mut child.maker.order_changed);
                 let execution_trigger = order_trigger || resume_trigger;
-                if !market_trigger && !execution_trigger {continue;}
+                let tail_recheck = maintenance_tick && !market_trigger && !execution_trigger
+                    && settings.order_submission_enabled && execution.is_some() && child.needs_tail_recheck(id);
+                if !market_trigger && !execution_trigger && !tail_recheck {continue;}
+                if tail_recheck {metrics.increment("tail_timer_recheck");}
                 if order_trigger {metrics.increment("maker_order_trigger");}
                 if resume_trigger {metrics.increment("maker_resume_trigger");}
                 let (received_ns, received_mono_ns) = if market_trigger {
@@ -794,7 +817,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 } else { (None, None) };
                 metrics.increment("decision_attempts");
                 let decision_started=metrics.start();
-                let Some(mut snapshot)=child.snapshots.snapshot_for_decision(now, execution_trigger && !(ladder && market_trigger))? else {
+                let Some(mut snapshot)=child.snapshots.snapshot_for_decision(now, tail_recheck || (execution_trigger && !(ladder && market_trigger)))? else {
                     if let Some(session) = &mut execution {
                         child.withdraw_quotes(session)?;
                     } else {
@@ -810,7 +833,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     &snapshot, now, refresh,
                 );
                 let previous_until = child.maker.ladder_quote.as_ref().map(|q| q.rest_until);
-                let mut result = if ladder {
+                let mut result = if ladder && !tail_recheck {
                     child.maker.ladder_price(market_trigger.then_some(&snapshot), &child.strategy, now, price)?
                 } else {
                     price()?
@@ -854,10 +877,19 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     child.initial_recorded=true;
                 }
                 let context=DecisionContext{market:snapshot,pricing:fair,execution:account};
-                let (mut intents,mut reason)=child.decide(&context,execution.is_some(),settings.order_submission_enabled)?;
+                let (mut intents,mut reason)=if tail_recheck {
+                    child.recheck_tail(&context)?;
+                    (vec![], Some("tail_resting_recheck"))
+                } else {
+                    child.decide(&context,execution.is_some(),settings.order_submission_enabled)?
+                };
                 if let SelectedStrategy::TailV2(s) = &child.strategy {
-                    if !s.entry_confirmed && let Some(session) = &mut execution {
-                        session.expire_preparing(id);
+                    if let Some(session) = &mut execution {
+                        if !s.entry_confirmed {
+                            session.expire_preparing(id);
+                        } else if let Some(client_id) = s.moved_maker(&context.market) {
+                            session.expire_preparing_quote(client_id);
+                        }
                     }
                     if let Some(side) = s.locked_side(id) {
                         sides.remember(side_file.as_deref(), &context.market, side)?;
@@ -917,7 +949,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                             }
                         }
                     }
-                    // 换价先登记新单，再撤旧单。两笔都计入本场上限。
+                    // 仅同步失效委托，未终结的订单继续占用本场额度。
                     if tail {
                         session.sync_quotes(&mut child.strategy, !settings.order_submission_enabled)?;
                     }
@@ -1292,8 +1324,8 @@ mod tests {
             c.pricing = price;
             assert_eq!(c.pricing.timestamp_ns, t);
             let quote = events.ladder_quote.as_ref().unwrap();
-            assert_eq!(quote.entry_until, Some(t + QUOTE_TTL_NS));
-            assert_eq!(quote.rest_until, t + 300_000_000);
+            assert_eq!(quote.entry_until, Some(t + 500_000_000));
+            assert_eq!(quote.rest_until, t + 1_000_000_001);
             let (orders, _) = observation::decide_for_mode(&mut strategy, &c, true, true).unwrap();
             assert_eq!(orders.len(), count);
         }
@@ -1337,9 +1369,25 @@ mod tests {
         assert_eq!(child.quote_deadline(), Some(t + 20_000_001));
         assert_eq!(child.dispatch_limits(), Some((t + 20_000_001, usize::MAX)));
 
+        assert!(child.needs_tail_recheck("market"));
+        assert!(!child.needs_tail_recheck("other"));
+        let mut guard = c.clone();
+        guard.market.timestamp_ns += 10_000_000;
+        guard.market.spot_age_ns += 10_000_000;
+        guard.market.book_age_ns += 10_000_000;
+        guard.pricing.timestamp_ns += 10_000_000;
+        guard.execution.timestamp_ns = guard.market.timestamp_ns;
+        guard.execution.pending_yes_qty = order.quantity;
+        child.recheck_tail(&guard)?;
+        assert_eq!(child.dispatch_limits(), Some((t + 20_000_001, usize::MAX)));
+        assert_eq!(
+            child.maker.ladder_quote.as_ref().unwrap().fair.timestamp_ns,
+            t
+        );
+
         let now = t + 150_000_000;
         child.advance(now, assembly.snapshot_config())?;
-        assert_eq!(child.snapshots.config.max_book_age_ns, 1_000_000_000);
+        assert_eq!(child.snapshots.config.max_book_age_ns, i64::MAX);
         let SnapshotPrice::Ready(fair) =
             child
                 .maker
@@ -1352,7 +1400,7 @@ mod tests {
         c.execution.pending_yes_qty = order.quantity;
         assert!(child.strategy.decide(&c)?.is_empty());
         assert_eq!(child.strategy.retiring_orders().count(), 0);
-        assert_eq!(child.quote_deadline(), Some(t + 300_000_000));
+        assert_eq!(child.quote_deadline(), Some(t + 1_000_000_001));
         assert_eq!(child.dispatch_limits(), None);
 
         // 新预测只保留到原来的截止时间。后续回执也不能把它用作入场信号。
@@ -1363,7 +1411,7 @@ mod tests {
         child.maker.ladder_quote = Some(LadderQuote::resting_only(
             updated.pricing.clone(),
             child.quote_deadline().unwrap(),
-            now + 300_000_000,
+            now + 1_000_000_001,
         ));
         for elapsed in [0, 1_000_000] {
             updated.execution.timestamp_ns = now + elapsed;
@@ -1372,7 +1420,7 @@ mod tests {
             assert_eq!(reason, Some("tail_resting_recheck"));
             assert_eq!(child.strategy.retiring_orders().count(), 0);
             assert_eq!(child.dispatch_limits(), None);
-            assert_eq!(child.quote_deadline(), Some(t + 300_000_000));
+            assert_eq!(child.quote_deadline(), Some(t + 1_000_000_001));
         }
 
         let tick = t + 250_000_000;
@@ -1387,11 +1435,22 @@ mod tests {
             })?;
         assert!(child.strategy.decide(&c)?.is_empty());
         assert_eq!(child.strategy.retiring_orders().count(), 0);
-        assert_eq!(child.quote_deadline(), Some(t + 520_000_001));
-        let stale =
-            child
-                .maker
-                .ladder_price(None, &child.strategy, t + 520_000_001, || unreachable!())?;
+        // 行情静默时只复核，概率跌破阈值立即退单，后续定时器不得自行复活。
+        c.pricing.up_probability = 0.99;
+        child.recheck_tail(&c)?;
+        assert_eq!(child.strategy.retiring_orders().count(), 0);
+        assert!(child.dispatch_limits().is_none());
+        c.pricing.up_probability = 0.98999;
+        child.recheck_tail(&c)?;
+        assert_eq!(child.strategy.retiring_orders().count(), 1);
+        assert!(!child.needs_tail_recheck("market"));
+        assert_eq!(child.quote_deadline(), Some(tick + 1_000_000_001));
+        let stale = child.maker.ladder_price(
+            None,
+            &child.strategy,
+            tick + 1_000_000_001,
+            || unreachable!(),
+        )?;
         assert!(matches!(
             stale,
             SnapshotPrice::Unavailable("maker_quote_stale")

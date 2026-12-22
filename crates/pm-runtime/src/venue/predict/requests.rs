@@ -329,6 +329,11 @@ impl Session {
         self.preparing_quotes.retain(|_, (id, ..)| id != market);
     }
 
+    // 已派发的单不在准备表中，等待接单回执时也不会被盘口变动撤掉。
+    pub(crate) fn expire_preparing_quote(&mut self, id: &str) {
+        self.preparing_quotes.remove(id);
+    }
+
     pub(crate) fn has_prepared_quotes(&self) -> bool {
         self.ladder.as_ref().is_some_and(|q| !q.ready.is_empty())
     }
