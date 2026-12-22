@@ -98,4 +98,27 @@ fn direct_price_obeys_visibility_and_freshness() {
     assert_eq!(prices.current(now).unwrap().value, 100001.);
     assert_eq!(prices.snapshot(now).spot, 100001.);
     assert!(prices.current(now + age + 1).is_err());
+    assert_eq!(prices.latest_spot().unwrap().obi, None);
+    for (i, (sizes, expected)) in [
+        (r#""B":"3","A":"1""#, Some(0.5)),
+        (r#""B":"1","A":"3""#, Some(-0.5)),
+        (r#""B":"0","A":"0""#, None),
+        (r#""B":"1","A":"-1""#, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = now + i as i64 + 1;
+        let raw =
+            format!(r#"{{"stream":"btcusdt@bookTicker","data":{{"b":"1","a":"2",{sizes}}}}}"#);
+        let event = pm_market_data::sources::binance::parse(&raw, "test", t)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let CanonicalEvent::Quote(q) = event.event else {
+            panic!()
+        };
+        assert!(prices.receive_quote(&q, t).unwrap());
+        assert_eq!(prices.latest_spot().unwrap().obi, expected);
+    }
 }

@@ -328,6 +328,7 @@ impl SnapshotAssembler {
             no_instrument_id: c.no_instrument_id.clone(),
             expiry_ns: c.expiry_ns,
             spot: input.spot,
+            spot_obi: latest.obi,
             strike: c.strike,
             yes_bid,
             yes_ask,

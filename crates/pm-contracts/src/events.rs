@@ -75,6 +75,8 @@ pub struct QuoteEvent {
     pub instrument_id: String,
     pub bid: f64,
     pub ask: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obi: Option<f32>,
 }
 
 impl Validate for QuoteEvent {

@@ -139,6 +139,8 @@ pub struct MarketSnapshot {
     pub no_instrument_id: String,
     pub expiry_ns: i64,
     pub spot: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot_obi: Option<f32>,
     pub strike: f64,
     pub yes_bid: f64,
     pub yes_ask: f64,

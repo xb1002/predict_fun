@@ -39,6 +39,15 @@ pub fn subscription_url(base: &str, symbols: &[String]) -> String {
         streams.join("/")
     )
 }
+fn book_imbalance(data: &Value) -> Option<f32> {
+    // 与五日回测归档一致，盘口量先按 f32 存储，除法用 f64。
+    let bid = number(&data["B"], "bid_size").ok()? as f32 as f64;
+    let ask = number(&data["A"], "ask_size").ok()? as f32 as f64;
+    let total = bid + ask;
+    (bid >= 0. && ask >= 0. && total.is_finite() && total > 0.)
+        .then(|| ((bid - ask) / total) as f32)
+}
+
 pub fn parse(text_value: &str, track: &str, received: i64) -> Result<Vec<NormalizedEvent>> {
     let message: Value = serde_json::from_str(text_value)?;
     let Some(stream_name) = message["stream"].as_str() else {
@@ -73,6 +82,7 @@ pub fn parse(text_value: &str, track: &str, received: i64) -> Result<Vec<Normali
             instrument_id,
             bid: number(&data["b"], "bid")?,
             ask: number(&data["a"], "ask")?,
+            obi: book_imbalance(data),
         })
     } else {
         let k = &data["k"];

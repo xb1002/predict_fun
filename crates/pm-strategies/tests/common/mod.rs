@@ -14,6 +14,7 @@ pub fn context(up: f64, raw_up: f64) -> DecisionContext {
             no_instrument_id: "no.PREDICT".into(),
             expiry_ns: 300 * SECOND,
             spot: 100_000.0,
+            spot_obi: None,
             strike: 100_000.0,
             yes_bid: 0.49,
             yes_ask: 0.50,

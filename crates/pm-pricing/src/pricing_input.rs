@@ -19,6 +19,7 @@ pub fn oracle_matches(symbol: &str, context_symbol: &str) -> bool {
 pub struct Bbo {
     pub visible: i64,
     pub received: i64,
+    pub obi: Option<f32>,
     mid: f64,
     source: i64,
 }
@@ -137,6 +138,7 @@ impl PricingPriceStream {
             visible: quote.envelope.ts_init_ns.max(quote.envelope.ts_event_ns),
             received,
             mid: (quote.bid + quote.ask) / 2.0,
+            obi: quote.obi,
             source: quote.envelope.ts_event_ns,
         };
         if self

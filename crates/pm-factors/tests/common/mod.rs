@@ -39,6 +39,7 @@ pub fn bbo(ms: i64, id: u64, b: f64, a: f64) -> FactorRecord {
             instrument_id: key.instrument.clone(),
             bid: 100.0,
             ask: 101.0,
+            obi: None,
         }),
         key,
         source_time_ns: ms * MS,

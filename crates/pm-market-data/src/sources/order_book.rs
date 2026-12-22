@@ -90,6 +90,7 @@ fn quote(
             instrument_id: instrument.into(),
             bid,
             ask,
+            obi: None,
         }),
         raw_payload: json!({"bid":bid,"ask":ask}),
     }
