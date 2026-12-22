@@ -210,6 +210,7 @@ pub(super) fn snapshot(
         market_id: market.market_id.clone(),
         yes_position_qty: 0.,
         no_position_qty: 0.,
+        unpaired_max_cost: None,
         pending_yes_qty: 0.,
         pending_no_qty: 0.,
         rollback_yes_qty: 0.,

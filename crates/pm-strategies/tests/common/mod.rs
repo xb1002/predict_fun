@@ -54,6 +54,7 @@ pub fn context(up: f64, raw_up: f64) -> DecisionContext {
             market_id: "market".into(),
             yes_position_qty: 0.0,
             no_position_qty: 0.0,
+            unpaired_max_cost: None,
             pending_yes_qty: 0.0,
             pending_no_qty: 0.0,
             rollback_yes_qty: 0.0,

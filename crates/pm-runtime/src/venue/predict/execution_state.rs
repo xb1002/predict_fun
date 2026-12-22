@@ -79,7 +79,7 @@ pub struct PredictExecutionState {
     pub(super) by_hash: KnownOrders,
     pub(super) market_tokens: BTreeMap<String, [Option<String>; 2]>,
     active: BTreeSet<String>,
-    with_fills: BTreeSet<String>,
+    with_fills: BTreeMap<String, BTreeSet<String>>,
     pub(super) gap_checks: BTreeSet<String>,
     pub(super) retired_fills: Vec<String>,
     pub(super) retired_tokens: BTreeMap<String, u64>,
@@ -140,6 +140,19 @@ impl PredictRecoveryRecord {
                     .details
                     .as_ref()
                     .is_some_and(|d| !d.pending_cancel && d.net_filled_wei == "0"))
+    }
+
+    // 快照只需读取当前市场的成交，避免在每个 tick 扫描历史订单。
+    fn index_fills(&self, index: &mut BTreeMap<String, BTreeSet<String>>) {
+        let Some(d) = &self.details else { return };
+        if self.has_fills() {
+            index
+                .entry(d.intent.market_id.clone())
+                .or_default()
+                .insert(self.client_order_id.clone());
+        } else if let Some(ids) = index.get_mut(&d.intent.market_id) {
+            ids.remove(&self.client_order_id);
+        }
     }
 
     fn index_token(&self, tokens: &mut BTreeMap<String, [Option<String>; 2]>) {
@@ -451,7 +464,7 @@ impl PredictExecutionState {
         }
         let session_id = pm_market_data::time::now_ns();
         let mut active = BTreeSet::new();
-        let mut with_fills = BTreeSet::new();
+        let mut with_fills = BTreeMap::new();
         let mut gap_checks = BTreeSet::new();
         let mut market_tokens = BTreeMap::new();
         for (id, record) in &records {
@@ -470,9 +483,7 @@ impl PredictExecutionState {
             if record.needs_tracking(session_id) {
                 active.insert(id.clone());
             }
-            if record.has_fills() {
-                with_fills.insert(id.clone());
-            }
+            record.index_fills(&mut with_fills);
         }
         Ok(Self {
             session_id,
@@ -518,9 +529,20 @@ impl PredictExecutionState {
 
     pub(super) fn account_records(&self) -> impl Iterator<Item = &PredictRecoveryRecord> {
         // 终态订单保留成交、回滚与授权记录，零成交撤单仍可通过哈希找回。
-        self.active
-            .union(&self.with_fills)
-            .map(|id| &self.records[id])
+        self.active_records().filter(|r| !r.has_fills()).chain(
+            self.with_fills
+                .values()
+                .flatten()
+                .map(|id| &self.records[id]),
+        )
+    }
+
+    pub(super) fn market_fills(&self, market: &str) -> impl Iterator<Item = &OrderDetails> {
+        self.with_fills
+            .get(market)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.records[id].details.as_ref())
     }
 
     pub(super) fn recovery_records(
@@ -803,11 +825,7 @@ impl PredictExecutionState {
         } else {
             self.active.remove(id);
         }
-        if record.has_fills() {
-            self.with_fills.insert(id.clone());
-        } else {
-            self.with_fills.remove(id);
-        }
+        record.index_fills(&mut self.with_fills);
         if let Some(hash) = &record.order_hash {
             if record.check_after_gap() {
                 self.gap_checks.insert(hash.to_ascii_lowercase());

@@ -76,7 +76,7 @@ struct Market {
 struct MakerEvents {
     order_changed: bool,
     resume_pending: bool,
-    positions: Option<[f64; 6]>,
+    positions: Option<[f64; 7]>,
     checked_account: Option<pm_contracts::ExecutionSnapshot>,
     ladder_quote: Option<(i64, pm_contracts::PricingResult)>,
 }
@@ -121,6 +121,7 @@ impl MakerEvents {
             account.rollback_no_qty,
             account.pending_reduce_yes_qty,
             account.pending_reduce_no_qty,
+            account.unpaired_max_cost.unwrap_or_default(),
         ];
         self.positions
             .replace(positions)
@@ -1107,6 +1108,9 @@ mod tests {
         assert!(events.observe_account(&account));
         assert!(!events.observe_account(&account));
         account.rollback_no_qty = 0.;
+        assert!(events.observe_account(&account));
+        assert!(!events.observe_account(&account));
+        account.unpaired_max_cost = Some(0.42);
         assert!(events.observe_account(&account));
         assert!(!events.observe_account(&account));
     }

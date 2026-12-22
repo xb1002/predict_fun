@@ -1345,6 +1345,7 @@ impl Account {
             market_id: context.market_id.clone(),
             yes_position_qty: units(positions[0])?,
             no_position_qty: units(positions[1])?,
+            unpaired_max_cost: unpaired_max_cost(positions, state.market_fills(&context.market_id)),
             pending_yes_qty: pending[0],
             pending_no_qty: pending[1],
             rollback_yes_qty: rollback[0],
@@ -1805,6 +1806,57 @@ pub fn apply_settlement(
     Ok(Some((next, update)))
 }
 
+// 只买 YES/NO 时，FIFO 配对后余下的恰好是多仓一侧最近买入的净仓数量。
+fn unpaired_max_cost<'a>(
+    positions: [U256; 2],
+    fills: impl Iterator<Item = &'a OrderDetails>,
+) -> Option<f64> {
+    if positions[0] == positions[1] {
+        return None;
+    }
+    let long = usize::from(positions[1] > positions[0]);
+    let mut left = positions[long] - positions[1 - long];
+    let mut totals = [U256::ZERO; 2];
+    let mut buys = Vec::new();
+    for d in fills {
+        let side = usize::from(d.intent.outcome == pm_contracts::Outcome::No);
+        for (id, entry) in &d.settlements {
+            if entry.phase == super::settlement::Phase::Failed || entry.net.is_zero() {
+                continue;
+            }
+            if d.intent.side != OrderSide::Buy {
+                return None;
+            }
+            totals[side] = totals[side].checked_add(entry.net)?;
+            if side == long {
+                buys.push(((entry.economic_at_ns?, d.created_at_ns, id), entry));
+            }
+        }
+    }
+    // 不用均价或报价替代外部持仓、旧日志缺失的成交成本。
+    if positions != totals {
+        return None;
+    }
+    buys.sort_unstable_by_key(|(key, _)| *key);
+    let mut highest = 0.0_f64;
+    for (_, entry) in buys.into_iter().rev() {
+        let fact = entry.fact.as_ref()?;
+        let fee = entry.actual_fee.or(entry.estimated_fee)?;
+        let paid = if fee.asset == FeeAsset::Collateral {
+            fact.value.checked_add(fee.amount)?
+        } else {
+            fact.value
+        };
+        let cost = units(paid).ok()? / units(entry.net).ok()?;
+        highest = highest.max(cost);
+        if entry.net >= left {
+            return Some(highest);
+        }
+        left -= entry.net;
+    }
+    None
+}
+
 pub(crate) fn net_filled(details: &OrderDetails) -> Result<U256> {
     if details.net_filled_wei.is_empty() {
         Ok(U256::ZERO)
@@ -2123,6 +2175,62 @@ mod tests {
         );
         assert_eq!(update.filled_quantity, 2.9);
         assert!(apply_settlement(&next, &fill, 3).unwrap().is_none());
+    }
+
+    #[test]
+    fn pairing_uses_unmatched_fifo_lots_after_late_fills_and_rollbacks() {
+        use super::super::settlement::{Event, Fact, Phase, Source, reduce};
+        let one = U256::from(1_000_000_000_000_000_000u64);
+        let lot = |side, time, cents: u64| {
+            let mut order = record();
+            order.details.as_mut().unwrap().intent.outcome = side;
+            let price = one * U256::from(cents) / U256::from(100);
+            let event = Event {
+                source: Source::Stream,
+                session: 1,
+                timestamp_ns: Some(time),
+                settlement_id: time.to_string(),
+                order_id: "1".into(),
+                order_hash: order.order_hash.clone().unwrap(),
+                side: OrderSide::Buy,
+                phase: Phase::Provisional,
+                fee: None,
+                fact: Some(Fact {
+                    gross: one,
+                    price,
+                    value: price,
+                    is_maker: true,
+                }),
+            };
+            reduce(&order, &event, time)
+                .unwrap()
+                .unwrap()
+                .0
+                .details
+                .unwrap()
+        };
+        use pm_contracts::Outcome::{No, Yes};
+        let early = lot(Yes, 1, 76);
+        let mid = lot(Yes, 2, 53);
+        let late = lot(Yes, 3, 28);
+        let mut opposite = lot(No, 4, 23);
+        let all = [&late, &opposite, &early, &mid];
+        let three = one * U256::from(3);
+        assert_eq!(unpaired_max_cost([three, one], all.into_iter()), Some(0.53));
+        assert_eq!(unpaired_max_cost([three, one + one], all.into_iter()), None);
+        assert_eq!(unpaired_max_cost([one, one], all.into_iter()), None);
+        opposite.settlements.get_mut("4").unwrap().phase = Phase::Failed;
+        let all = [&late, &opposite, &early, &mid];
+        assert_eq!(
+            unpaired_max_cost([three, U256::ZERO], all.into_iter()),
+            Some(0.76)
+        );
+        let mut no = lot(No, 5, 25);
+        no.settlements.get_mut("5").unwrap().net = one / U256::from(2);
+        assert_eq!(
+            unpaired_max_cost([U256::ZERO, one / U256::from(2)], [&no].into_iter()),
+            Some(0.5)
+        );
     }
 
     #[test]

@@ -268,6 +268,9 @@ pub struct ExecutionSnapshot {
     pub market_id: String,
     pub yes_position_qty: f64,
     pub no_position_qty: f64,
+    /// 按成交时间 FIFO 配对后，净多方向尚未配对的最高单位成本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpaired_max_cost: Option<f64>,
     pub pending_yes_qty: f64,
     pub pending_no_qty: f64,
     /// 临时成交回滚时，YES 或 NO 方向净敞口最多增加的份数。
