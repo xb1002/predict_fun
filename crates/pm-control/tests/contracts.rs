@@ -39,7 +39,8 @@ fn maker_v2_updates_the_ladder_without_loading_v1_parameters() {
     let initial = settings(pm_strategies::SYMMETRIC_MAKER_V2);
     assert_eq!(
         initial.strategy,
-        json!({"start_edge":0.03, "levels":5, "order_quantity":5.0, "net_cap":50.0, "max_inflight_per_side":10})
+        json!({"start_edge":0.03, "levels":5, "order_quantity":5.0, "net_cap":50.0, "max_inflight_per_side":10,
+            "obi_threshold":null, "full_cap_edge":null, "reduce_edge":null, "reduce_levels":null, "min_pair_profit":null})
     );
     let change = |patch| {
         let update = serde_json::from_value(json!({
@@ -59,6 +60,24 @@ fn maker_v2_updates_the_ladder_without_loading_v1_parameters() {
     );
     assert!(change(json!({"net_cap":4.})).is_err());
     assert!(change(json!({"overlap_improve":true})).is_err());
+    let configured = change(json!({"obi_threshold":-0.1, "full_cap_edge":0.08,
+        "reduce_edge":0., "reduce_levels":3, "min_pair_profit":0.01}))
+    .unwrap();
+    assert_eq!(configured.strategy["obi_threshold"], -0.1);
+    assert_eq!(configured.strategy["reduce_edge"], 0.);
+    for patch in [
+        json!({"obi_threshold":-1.01}),
+        json!({"obi_threshold":1.01}),
+        json!({"full_cap_edge":0.03}),
+        json!({"full_cap_edge":1.}),
+        json!({"reduce_levels":3}),
+        json!({"reduce_edge":0.,"reduce_levels":2}),
+        json!({"reduce_edge":-0.01}),
+        json!({"min_pair_profit":0.01}),
+        json!({"reduce_edge":0.,"min_pair_profit":-0.01}),
+    ] {
+        assert!(change(patch).is_err());
+    }
 }
 
 #[test]

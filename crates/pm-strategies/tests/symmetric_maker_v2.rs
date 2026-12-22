@@ -436,3 +436,221 @@ fn pending_cancels_count_towards_ten_orders_even_with_opposite_inventory() {
     }
     assert_eq!(strategy.cancel_orders().len(), 10);
 }
+
+fn paired_config() -> Config {
+    Config {
+        levels: 3,
+        net_cap: 30.,
+        obi_threshold: Some(0.),
+        full_cap_edge: Some(0.08),
+        reduce_edge: Some(0.),
+        min_pair_profit: Some(0.01),
+        ..Default::default()
+    }
+}
+
+fn quotes(strategy: &mut Maker, ctx: &DecisionContext) -> Vec<(Outcome, u32, f64)> {
+    strategy
+        .decide(ctx)
+        .unwrap()
+        .iter()
+        .map(|o| {
+            (
+                o.outcome,
+                (100. * o.limit_price.unwrap()).round() as u32,
+                o.quantity,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn signed_obi_filters_and_retires_opening_orders_even_on_execution_ticks() {
+    let mut ctx = book(0.50, 0.43, 0.57);
+    let mut maker = Maker::new(Config {
+        obi_threshold: Some(-0.1),
+        levels: 1,
+        ..paired_config()
+    })
+    .unwrap();
+    use Outcome::{No, Yes};
+    for (obi, sides) in [
+        (None, vec![]),
+        (Some(f32::NAN), vec![]),
+        (Some(1.1), vec![]),
+        (Some(-0.11), vec![No]),
+        (Some(-0.1), vec![Yes, No]),
+        (Some(0.), vec![Yes, No]),
+        (Some(0.1), vec![Yes, No]),
+        (Some(0.11), vec![Yes]),
+    ] {
+        ctx.market.spot_obi = obi;
+        let orders = maker.decide(&ctx).unwrap();
+        assert_eq!(orders.iter().map(|o| o.outcome).collect::<Vec<_>>(), sides);
+    }
+    ctx.market.spot_age_ns = 500_000_000;
+    let order = maker.decide(&ctx).unwrap().remove(0);
+    maker.register_order("y", &order).unwrap();
+    maker.observe_order_id("market", "y", false);
+    ctx.execution.timestamp_ns += 1;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert_eq!(maker.cancel_orders(), ["y"]);
+}
+
+#[test]
+fn dynamic_budget_counts_the_best_prices_and_skips_too_small_levels() {
+    let mut ctx = book(0.53, 0.50, 0.51);
+    ctx.market.spot_obi = Some(0.4);
+    let mut maker = Maker::new(Config {
+        net_cap: 15.,
+        levels: 5,
+        ..paired_config()
+    })
+    .unwrap();
+    use Outcome::Yes;
+    // 价格 0.50 到 0.46 的累计限额依次为 5、7、9、11、13 份。
+    assert_eq!(
+        quotes(&mut maker, &ctx),
+        [(Yes, 50, 5.), (Yes, 48, 4.), (Yes, 46, 4.)]
+    );
+    ctx.execution.pending_yes_qty = 3.5;
+    assert_eq!(quotes(&mut maker, &ctx), [(Yes, 49, 3.5), (Yes, 47, 4.)]);
+    ctx.execution.pending_yes_qty = 0.;
+    ctx.execution.yes_position_qty = 2.817;
+    assert_eq!(
+        quotes(&mut maker, &ctx),
+        [(Yes, 50, 2.18), (Yes, 48, 4.), (Yes, 46, 4.)]
+    );
+    ctx.execution.yes_position_qty = 5.;
+    assert_eq!(quotes(&mut maker, &ctx), [(Yes, 48, 4.), (Yes, 46, 4.)]);
+    let mut full = book(0.58, 0.50, 0.51);
+    full.market.spot_obi = Some(0.4);
+    assert_eq!(
+        quotes(&mut maker, &full),
+        [(Yes, 50, 5.), (Yes, 49, 5.), (Yes, 48, 5.)]
+    );
+}
+
+#[test]
+fn live_or_retiring_higher_prices_are_counted_once_until_removed() {
+    let mut ctx = book(0.54, 0.51, 0.52);
+    ctx.market.spot_obi = Some(0.5);
+    let mut maker = Maker::new(paired_config()).unwrap();
+    let old = maker.decide(&ctx).unwrap().remove(0);
+    maker.register_order("old", &old).unwrap();
+    maker.observe_order_id("market", "old", false);
+    ctx.execution.pending_yes_qty = 5.;
+    assert_eq!(prices(&maker.decide(&ctx).unwrap(), Outcome::Yes), [50, 49]);
+    let mut moved = book(0.53, 0.50, 0.51);
+    moved.market.spot_obi = Some(0.5);
+    moved.execution.pending_yes_qty = 5.;
+    assert_eq!(
+        prices(&maker.decide(&moved).unwrap(), Outcome::Yes),
+        [49, 48]
+    );
+    assert_eq!(maker.cancel_orders(), ["old"]);
+    maker
+        .apply_order_update(&common::update(Status::Canceled, "old", 1))
+        .unwrap();
+    moved.execution.pending_yes_qty = 0.;
+    assert_eq!(
+        prices(&maker.decide(&moved).unwrap(), Outcome::Yes),
+        [50, 49, 48]
+    );
+}
+
+#[test]
+fn post_only_rejection_on_the_same_book_also_blocks_a_resized_quote() {
+    let mut ctx = book(0.53, 0.50, 0.51);
+    ctx.market.spot_obi = Some(0.5);
+    let mut maker = Maker::new(paired_config()).unwrap();
+    let order = maker.decide(&ctx).unwrap().remove(0);
+    maker.suppress_rejected_quote(&order, true);
+    ctx.execution.yes_position_qty = 1.;
+    assert_eq!(prices(&maker.decide(&ctx).unwrap(), Outcome::Yes), [49, 48]);
+    ctx.market.yes_ask = 0.52;
+    assert_eq!(maker.decide(&ctx).unwrap()[0].quantity, 4.);
+}
+
+#[test]
+fn december_5073286_adds_yes_and_pairs_no_from_the_same_snapshot() {
+    // 五日基准，1796634160100095463 ns，净 YES 10 份。
+    let mut ctx = book(0.5528638645738524, 0.51, 0.58);
+    ctx.market.spot_obi = Some(0.08568429);
+    ctx.execution.yes_position_qty = 17.;
+    ctx.execution.no_position_qty = 7.;
+    ctx.execution.unpaired_max_cost = Some(0.23);
+    let mut maker = Maker::new(paired_config()).unwrap();
+    use Outcome::{No, Yes};
+    assert_eq!(
+        quotes(&mut maker, &ctx),
+        [(Yes, 50, 5.), (Yes, 49, 5.), (No, 43, 5.), (No, 42, 5.)]
+    );
+    ctx.market.spot_obi = None;
+    assert_eq!(quotes(&mut maker, &ctx), [(No, 43, 5.), (No, 42, 5.)]);
+    ctx.execution.unpaired_max_cost = Some(0.57);
+    assert_eq!(quotes(&mut maker, &ctx), [(No, 42, 5.), (No, 41, 5.)]);
+    ctx.execution.unpaired_max_cost = None;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    let mut no_floor = Maker::new(Config {
+        min_pair_profit: None,
+        reduce_levels: Some(1),
+        ..paired_config()
+    })
+    .unwrap();
+    assert_eq!(quotes(&mut no_floor, &ctx), [(No, 43, 5.)]);
+    let mut by_edge = Maker::new(Config {
+        reduce_edge: Some(0.03),
+        min_pair_profit: None,
+        ..paired_config()
+    })
+    .unwrap();
+    assert_eq!(quotes(&mut by_edge, &ctx), [(No, 41, 5.), (No, 40, 5.)]);
+}
+
+#[test]
+fn reduction_cannot_cross_flat_or_spend_unconfirmed_or_canceling_inventory() {
+    let mut ctx = book(0.5, 0.45, 0.51);
+    ctx.execution.no_position_qty = 9.;
+    ctx.execution.unpaired_max_cost = Some(0.53);
+    let mut maker = Maker::new(paired_config()).unwrap();
+    use Outcome::Yes;
+    assert_eq!(quotes(&mut maker, &ctx), [(Yes, 46, 5.), (Yes, 45, 4.)]);
+    ctx.execution.rollback_yes_qty = 2.;
+    ctx.execution.pending_yes_qty = 3.49;
+    let order = maker.decide(&ctx).unwrap().remove(0);
+    assert_eq!(order.quantity, 3.51);
+    assert_eq!(order.threshold, Some(0.));
+    maker.register_order("pair", &order).unwrap();
+    maker.observe_order_id("market", "pair", false);
+    ctx.execution.pending_yes_qty += order.quantity;
+    ctx.execution.unpaired_max_cost = Some(0.54);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert_eq!(maker.cancel_orders(), ["pair"]);
+    maker
+        .apply_order_update(&common::update(Status::Canceled, "pair", 1))
+        .unwrap();
+    ctx.execution.pending_yes_qty -= order.quantity;
+    assert_eq!(quotes(&mut maker, &ctx), [(Yes, 45, 3.51)]);
+}
+
+#[test]
+fn switching_to_reduction_keeps_only_the_highest_fitting_orders() {
+    let mut ctx = book(0.57, 0.5, 0.51);
+    ctx.market.spot_obi = Some(0.5);
+    let mut maker = Maker::new(paired_config()).unwrap();
+    let orders = maker.decide(&ctx).unwrap();
+    assert_eq!(orders.len(), 3);
+    for (id, order) in ["a", "b", "c"].into_iter().zip(orders) {
+        maker.register_order(id, &order).unwrap();
+        maker.observe_order_id("market", id, false);
+    }
+    ctx.execution.no_position_qty = 10.;
+    ctx.execution.unpaired_max_cost = Some(0.45);
+    ctx.market.spot_obi = None;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert_eq!(maker.cancel_orders(), ["c"]);
+    ctx.execution.no_position_qty = 4.;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert_eq!(maker.cancel_orders(), ["a", "b", "c"]);
+}

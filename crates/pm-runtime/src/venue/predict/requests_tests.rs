@@ -950,6 +950,12 @@ async fn failed_full_maker_fill_reopens_and_cancels_without_a_strategy_slot() {
     assert_eq!(submitted[0].status, OrderEventStatus::Filled);
     strategy.on_order_update(&submitted[0]).unwrap();
     let mut projected = session.ledgers.clone();
+    let (_, ctx) = intent(&session, "456", 2.6);
+    let cost = session
+        .snapshot(&ctx, pm_market_data::time::now_ns())
+        .unwrap()
+        .unpaired_max_cost;
+    assert!((cost.unwrap() - 0.4).abs() < 1e-10);
     fill["type"] = "orderTransactionFailed".into();
     fill.as_object_mut().unwrap().remove("isMaker");
     session.account_stream = Some(AccountStream::mock(vec![AccountStreamMessage::Event(
@@ -964,7 +970,6 @@ async fn failed_full_maker_fill_reopens_and_cancels_without_a_strategy_slot() {
     assert_eq!(details.order_id.as_ref(), Some(&venue_id));
     Session::project_order(&mut projected, &session.cancel_policy, true, record).unwrap();
     assert!(projected["456"].cancel_due(&id, i64::MAX));
-    let (_, ctx) = intent(&session, "456", 2.6);
     let snapshot = session
         .snapshot(&ctx, pm_market_data::time::now_ns())
         .unwrap();
@@ -976,6 +981,7 @@ async fn failed_full_maker_fill_reopens_and_cancels_without_a_strategy_slot() {
         ),
         (0., 2.6, 0.)
     );
+    assert_eq!(snapshot.unpaired_max_cost, None);
     assert!(deliver(&mut session, fill).is_empty());
     session.sync_quotes(&mut strategy, true).unwrap();
     until(&mut session, |s| s.requests.is_empty()).await;
@@ -997,6 +1003,11 @@ async fn maker_late_fill_after_removed_is_booked_once_without_reopening() {
     assert!(updates[0].filled_quantity > 0.);
     let position = session.account.positions["4561"];
     assert!(position > U256::ZERO);
+    let (_, ctx) = intent(&session, "456", 2.6);
+    let snapshot = session
+        .snapshot(&ctx, pm_market_data::time::now_ns())
+        .unwrap();
+    assert!((snapshot.unpaired_max_cost.unwrap() - 0.4).abs() < 1e-10);
     assert!(deliver(&mut session, maker_control(&server, "orderCancelled")).is_empty());
     assert!(deliver(&mut session, maker_control(&server, "orderAccepted")).is_empty());
     assert!(deliver(&mut session, fill).is_empty());

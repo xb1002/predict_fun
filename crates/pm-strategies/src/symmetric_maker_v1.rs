@@ -124,7 +124,7 @@ impl SymmetricMakerV1Strategy {
 
     /// 使用被拒订单发出时的盘口，避免迟到的拒单回报拦住新报价。
     pub fn suppress_rejected_quote(&mut self, intent: &TradeIntent, until_book_moves: bool) {
-        self.rejected.suppress(intent, until_book_moves);
+        self.rejected.suppress(intent, until_book_moves, false);
     }
     /// 执行层生成最终ID及归一化数量后、分发前登记，保证pending可恢复。
     pub fn register_order(&mut self, id: &str, intent: &TradeIntent) -> Result<()> {

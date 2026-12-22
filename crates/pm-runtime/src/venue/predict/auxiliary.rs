@@ -392,7 +392,7 @@ mod tests {
         }
         let received = 1_100_000_000;
         let spot = pm_market_data::sources::binance::parse(
-            r#"{"stream":"btcusdt@bookTicker","data":{"b":"99","a":"101"}}"#,
+            r#"{"stream":"btcusdt@bookTicker","data":{"b":"99","a":"101","B":"1","A":"3"}}"#,
             "t",
             received,
         )
@@ -408,6 +408,8 @@ mod tests {
         assert_eq!(order.timestamp_ns, now);
         assert_eq!(order.book_timestamp_ns, tick.book_timestamp_ns);
         assert_eq!(order.spot_timestamp_ns, tick.spot_timestamp_ns);
+        assert_eq!(tick.spot_obi, Some(-0.5));
+        assert_eq!(order.spot_obi, tick.spot_obi);
         assert_eq!(order.book_age_ns, now - received);
         assert_eq!(order.spot_age_ns, now - received);
         assert!(

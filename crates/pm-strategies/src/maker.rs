@@ -124,7 +124,7 @@ struct RejectedQuote {
     market_id: String,
     outcome: Outcome,
     price: f64,
-    quantity: f64,
+    quantity: Option<f64>,
     book: Option<(f64, f64)>,
 }
 
@@ -133,7 +133,12 @@ pub(crate) struct Rejections(Vec<RejectedQuote>);
 
 impl Rejections {
     /// 使用被拒订单发出时的盘口，避免迟到的拒单回报拦住新报价。
-    pub(crate) fn suppress(&mut self, intent: &TradeIntent, until_book_moves: bool) {
+    pub(crate) fn suppress(
+        &mut self,
+        intent: &TradeIntent,
+        until_book_moves: bool,
+        by_price: bool,
+    ) {
         let Some(price) = intent.limit_price else {
             return;
         };
@@ -141,7 +146,7 @@ impl Rejections {
             market_id: intent.market_id.clone(),
             outcome: intent.outcome,
             price,
-            quantity: intent.quantity,
+            quantity: (!by_price).then_some(intent.quantity),
             book: if until_book_moves {
                 intent.bid.zip(intent.ask)
             } else {
@@ -173,7 +178,7 @@ impl Rejections {
             q.market_id == market
                 && q.outcome == outcome
                 && q.price == price
-                && q.quantity == quantity
+                && q.quantity.is_none_or(|v| v == quantity)
         })
     }
 }
