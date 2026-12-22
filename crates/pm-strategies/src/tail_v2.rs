@@ -239,14 +239,16 @@ impl TailV2Strategy {
         self.spot_age_ns = max_spot_age_ns.min(SPOT_AGE_NS);
     }
 
-    /// 仅为复核已有挂单放宽盘口门禁，新单仍按原时限检查。
-    pub fn snapshot_limits_ns(&self, market: &str) -> (i64, i64) {
-        let resting = self
-            .state
+    pub fn has_resting_maker(&self, market: &str) -> bool {
+        self.state
             .tail_v2_markets
             .get(market)
-            .is_some_and(|m| m.makers.iter().any(|o| !o.retiring));
-        let book = if resting {
+            .is_some_and(|m| m.makers.iter().any(|o| !o.retiring))
+    }
+
+    /// 仅为复核已有挂单放宽盘口门禁，新单仍按原时限检查。
+    pub fn snapshot_limits_ns(&self, market: &str) -> (i64, i64) {
+        let book = if self.has_resting_maker(market) {
             RESTING_BOOK_AGE_NS
         } else {
             self.entry_book_age_ns
@@ -438,6 +440,17 @@ impl Strategy for TailV2Strategy {
     type Error = StrategyError;
 
     fn decide(&mut self, ctx: &DecisionContext) -> Result<Vec<TradeIntent>> {
+        self.evaluate(ctx, true)
+    }
+}
+
+impl TailV2Strategy {
+    /// 模型切换时只复核已有挂单，不产生新意图或锁定新方向。
+    pub fn recheck_resting(&mut self, ctx: &DecisionContext) -> Result<()> {
+        self.evaluate(ctx, false).map(|_| ())
+    }
+
+    fn evaluate(&mut self, ctx: &DecisionContext, allow_entry: bool) -> Result<Vec<TradeIntent>> {
         let (m, p, e) = (&ctx.market, &ctx.pricing, &ctx.execution);
         check(
             e.market_id == m.market_id && p.market_id == m.market_id,
@@ -505,7 +518,9 @@ impl Strategy for TailV2Strategy {
         let can_take = cfg.execution_mode != ExecutionMode::Maker && ask > 0. && ask <= 0.99;
         let can_make = cfg.execution_mode != ExecutionMode::Taker && bid > 0.;
         let distance = sign * (m.spot - m.strike) / m.strike * 10_000.;
-        let reason = if !valid || now >= entry_until {
+        let reason = if !allow_entry {
+            Some("tail_resting_recheck")
+        } else if !valid || now >= entry_until {
             Some("tail_input_unavailable")
         } else if fair < cfg.probability_threshold {
             Some("tail_probability")

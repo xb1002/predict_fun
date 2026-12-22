@@ -550,6 +550,18 @@ impl PricingModels {
             rv_run: config.rv_run.clone(),
         })
     }
+
+    /// 预测输入不晚于行情，且计算在行情到达后才完成。
+    pub(crate) fn published_after_tick(&self, tick: i64, now: i64) -> bool {
+        self.rv_run.as_ref().is_some_and(|id| {
+            let view = self.reader.read(id, now);
+            view.status == Status::Ready
+                && view
+                    .result
+                    .is_some_and(|p| p.as_of <= tick && tick < p.computed_at)
+        })
+    }
+
     pub fn unavailable_reason(&self, now: i64) -> Option<&'static str> {
         if self
             .rv_run

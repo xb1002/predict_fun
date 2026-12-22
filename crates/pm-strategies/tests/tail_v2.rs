@@ -391,11 +391,34 @@ fn resting_grace_never_allows_an_ioc_or_replacement() {
         );
         assert_eq!(copy.retiring_orders().count(), usize::from(!keep));
     }
+    s.recheck_resting(&c).unwrap();
+    assert!(!s.entry_confirmed);
+    assert_eq!(s.retiring_orders().count(), 0);
     assert!(!s.decide(&c).unwrap().is_empty());
     c.market.book_age_ns = 600_000_000;
     c.market.yes_bid = 0.96;
     assert!(s.decide(&c).unwrap().is_empty());
     assert_eq!(s.retiring_orders().count(), 1);
+}
+
+#[test]
+fn model_recheck_can_retire_but_never_open_or_select_a_direction() {
+    let mut s = strategy(Mixed);
+    let mut c = signal(0.995, 0.99, 0.);
+    s.recheck_resting(&c).unwrap();
+    assert_eq!(s.locked_side("market"), None);
+    let order = s.decide(&c).unwrap().remove(0);
+    s.register_order("a", &order).unwrap();
+    s.on_order_update(&update(Accepted, "a", 1)).unwrap();
+    c.execution.pending_yes_qty = order.quantity;
+    for (p, keep) in [(0.99, true), (0.989, false), (1., false)] {
+        c.pricing.up_probability = p;
+        c.pricing.down_probability = 1. - p;
+        s.recheck_resting(&c).unwrap();
+        assert!(!s.entry_confirmed);
+        assert_eq!(s.has_resting_maker("market"), keep);
+        assert_eq!(s.retiring_orders().count(), usize::from(!keep));
+    }
 }
 
 #[test]
