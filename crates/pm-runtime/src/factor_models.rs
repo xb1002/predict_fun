@@ -239,11 +239,10 @@ impl PredictionReader {
             horizon,
             pair,
         };
-        // 同一市场且仍用相同两个原生期限，可复用正在执行的预测值并按新目标插值。
-        if state.requests[i]
-            .as_ref()
-            .is_some_and(|r| compatible(r, &request))
-        {
+        // 例如剩余 30 秒时，原来的 [30, 60] 已含全部所需值。切换因子订阅会使当前帧失效。
+        if state.requests[i].as_ref().is_some_and(|r| {
+            r.start == request.start && r.covers(&request.market_id, request.expiry, &request.pair)
+        }) {
             return Ok(());
         }
         let mut warm = request.pair.clone();
@@ -499,9 +498,11 @@ impl PredictionReader {
             return Ok(false);
         }
         let result = view.result.unwrap();
-        if !result.request.as_ref().is_some_and(|r| {
-            r.market_id == snapshot.market_id && r.expiry == snapshot.expiry_ns && r.pair == pair
-        }) {
+        if !result
+            .request
+            .as_ref()
+            .is_some_and(|r| r.covers(&snapshot.market_id, snapshot.expiry_ns, &pair))
+        {
             return Ok(false);
         }
         if b.activity_column.is_some()
@@ -524,6 +525,16 @@ impl PredictionReader {
         Ok(true)
     }
 }
+impl RvRequest {
+    fn covers(&self, market: &str, expiry: i64, required: &[usize]) -> bool {
+        self.market_id == market
+            && self.expiry == expiry
+            && !required.is_empty()
+            && required.iter().all(|h| self.pair.contains(h))
+    }
+}
+
+// 后台任务和发布结果仍严格匹配当前请求，不能接受旧任务回写。
 fn compatible(a: &RvRequest, b: &RvRequest) -> bool {
     a.market_id == b.market_id && a.start == b.start && a.expiry == b.expiry && a.pair == b.pair
 }
@@ -980,5 +991,39 @@ impl ModelService {
 impl Drop for ModelService {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_rv_request_covers_shorter_horizon_without_accepting_old_jobs() -> Result<()> {
+        let nodes = [30, 60, 120];
+        let request = |horizon| -> Result<RvRequest> {
+            let pair = required_horizons(&nodes, horizon)?
+                .into_iter()
+                .map(|index| nodes[index])
+                .collect();
+            Ok(RvRequest {
+                market_id: "m".into(),
+                start: 1,
+                expiry: 301,
+                horizon,
+                pair,
+            })
+        };
+        let current = request(30.001)?;
+        for h in [30.001, 30., 29.999, 0.001] {
+            assert!(current.covers("m", 301, &request(h)?.pair));
+        }
+        assert!(!current.covers("other", 301, &[30]));
+        assert!(!current.covers("m", 302, &[30]));
+        assert!(!current.covers("m", 301, &[]));
+        assert!(!request(60.01)?.covers("m", 301, &current.pair));
+        assert!(!request(30.)?.covers("m", 301, &current.pair));
+        assert!(!compatible(&current, &request(30.)?));
+        Ok(())
     }
 }
