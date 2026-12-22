@@ -489,12 +489,10 @@ impl MarketDataStore {
         fs::create_dir_all(self.root.join(".finalize"))?;
         let recovery_lock = DirectoryLock::acquire(self.root.join(".finalize/worker.lock"))?;
         let mut result = RecoverySummary::default();
-        for path in walk(&self.root)? {
-            if path.starts_with(self.root.join(".recovery")) {
-                continue;
-            }
+        // replay 的归档进程使用独立锁，采集恢复不能搬走它正在发布的临时文件。
+        for path in pm_archive::files::walk_except(&self.root, &["replay", ".recovery"])? {
             let name = path.file_name().unwrap().to_string_lossy();
-            if name.contains(".tmp-") && !path.starts_with(self.root.join(".recovery")) {
+            if name.contains(".tmp-") {
                 let quarantine = self.root.join(".recovery");
                 fs::create_dir_all(&quarantine)?;
                 fs::rename(
@@ -622,4 +620,35 @@ fn compact(record: &CaptureRecord) -> Value {
     value["ts_event_ns"] = json!(event);
     value["ts_init_ns"] = json!(received);
     value
+}
+
+#[test]
+fn recovery_leaves_concurrent_replay_archive_files_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut store = MarketDataStore::new(
+        root,
+        CaptureConfig {
+            replay_journal_enabled: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let temp = root.join("replay/test.pmcap.zst.tmp-123-1");
+    fs::write(&temp, b"archive").unwrap();
+    let nested = root.join("replay/.archive/tasks");
+    fs::create_dir_all(&nested).unwrap();
+    let task = nested.join("chunk.json.tmp-123-2");
+    fs::write(&task, b"task").unwrap();
+    fs::write(root.join("capture-health.json.tmp-456-1"), b"stale").unwrap();
+    let partial = root.join("binance/bbo/btc/tick.jsonl.partial");
+    fs::create_dir_all(partial.parent().unwrap()).unwrap();
+    fs::write(&partial, b"[]\n[").unwrap();
+
+    let result = store.recover(time::now_ns()).unwrap();
+    assert_eq!(result.quarantined_files, 1);
+    assert_eq!(result.recovered_files, 1);
+    assert_eq!(fs::read(&partial).unwrap(), b"[]\n");
+    assert_eq!(fs::read(&temp).unwrap(), b"archive");
+    assert_eq!(fs::read(&task).unwrap(), b"task");
 }

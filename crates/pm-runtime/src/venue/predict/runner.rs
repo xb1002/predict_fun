@@ -497,7 +497,8 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         config.factors.sources()?,
         factor_feed,
     )
-    .await?;
+    .await
+    .context("启动 Predict 行情及采集恢复失败")?;
     let (tx, mut rx) = mpsc::channel(50_000);
     let overflow = Arc::new(AtomicBool::new(false));
     let (single, batch, book) = (tx.clone(), tx.clone(), tx);
@@ -547,7 +548,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 service.close().await;
             }
             app.close().await?;
-            return Err(error);
+            return Err(error.context("启动 Predict 执行会话失败"));
         }
     };
     let tail = config.strategy_name == pm_strategies::TAIL_V2;

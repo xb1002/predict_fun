@@ -83,6 +83,11 @@ pub fn repair_jsonl_tail(path: &Path) -> io::Result<u64> {
     Ok(size)
 }
 pub fn walk(root: &Path) -> io::Result<Vec<PathBuf>> {
+    walk_except(root, &[])
+}
+
+/// 只跳过根目录下指定的子目录，不改变更深层同名目录的遍历。
+pub fn walk_except(root: &Path, excluded: &[&str]) -> io::Result<Vec<PathBuf>> {
     let mut files = vec![];
     if !root.exists() {
         return Ok(files);
@@ -90,6 +95,9 @@ pub fn walk(root: &Path) -> io::Result<Vec<PathBuf>> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
+            if excluded.iter().any(|name| entry.file_name() == *name) {
+                continue;
+            }
             files.extend(walk(&entry.path())?);
         } else if entry.file_type()?.is_file() {
             files.push(entry.path());
