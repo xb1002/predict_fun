@@ -353,7 +353,7 @@ fn runtime_limits_can_tighten_but_not_extend_tail_deadlines() {
     assert_eq!(s.snapshot_limits_ns("market"), (500_000_000, 1_000_000_000));
     assert_eq!(
         s.quote_deadlines_ns(&c.market, t),
-        (t + 190_000_001, t + 210_000_001)
+        (t + 190_000_001, t + 1_210_000_001)
     );
     assert_eq!(s.decide(&c).unwrap().len(), 1);
 }
@@ -574,5 +574,35 @@ fn every_maker_price_keeps_its_place_from_dispatch_until_fair_breaks() {
                 assert_eq!(s.has_resting_maker("market"), p >= 0.99);
             }
         }
+    }
+}
+
+#[test]
+fn configured_spot_grace_never_funds_a_new_order_or_delays_a_fair_exit() {
+    for (limit, age, keep) in [
+        (1_000_000_000, 1_000_000_001, false),
+        (1_005_000_000, 1_005_000_001, false),
+        (1_020_000_000, 1_020_000_000, true),
+        (1_020_000_000, 1_020_000_001, false),
+        (2_000_000_000, 2_000_000_000, true),
+        (5_000_000_000, 2_000_000_001, false),
+    ] {
+        let mut s = strategy(Mixed);
+        s.set_input_limits(common::SECOND, limit);
+        let mut c = signal(0.995, 0.98, 0.);
+        let maker = s.decide(&c).unwrap().remove(0);
+        s.register_order("maker", &maker).unwrap();
+        c.execution.pending_yes_qty = maker.quantity;
+        c.pricing.up_probability = 1.;
+        c.market.yes_ask = 0.99;
+        c.market.no_bid = 0.01;
+        c.market.spot_age_ns = age;
+        assert!(s.decide(&c).unwrap().is_empty());
+        assert!(!s.entry_confirmed);
+        assert_eq!(s.has_resting_maker("market"), keep);
+        c.pricing.up_probability = 0.989;
+        s.recheck_on_timer(&c).unwrap();
+        assert!(!s.has_resting_maker("market"));
+        assert_eq!(s.snapshot_limits_ns("market").1, common::SECOND);
     }
 }

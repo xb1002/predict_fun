@@ -24,6 +24,12 @@ pub struct Bbo {
     source: i64,
 }
 
+impl Bbo {
+    fn age_ns(&self, now: i64) -> i64 {
+        now.saturating_sub(self.received.min(self.source)).max(0)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PricingPriceStream {
     symbol: String,
@@ -105,11 +111,7 @@ impl PricingPriceStream {
             .rev()
             .find(|b| b.visible <= now)
             .ok_or(U::Missing)?;
-        if now
-            .saturating_sub(b.received)
-            .max(now.saturating_sub(b.source))
-            > self.config.max_bbo_age_ns
-        {
+        if b.age_ns(now) > self.config.max_bbo_age_ns {
             return Err(U::Stale);
         }
         Ok(PricingPriceSample {
@@ -162,11 +164,7 @@ impl PricingPriceStream {
         let Some(spot) = self.latest_spot.as_ref() else {
             return Some("spot_missing");
         };
-        if now
-            .saturating_sub(spot.received)
-            .max(now.saturating_sub(spot.source))
-            > max_bbo_age_ns
-        {
+        if spot.age_ns(now) > max_bbo_age_ns {
             return Some("spot_stale");
         }
         None
@@ -177,7 +175,38 @@ impl PricingPriceStream {
         PricingInputSnapshot {
             spot: latest.mid,
             spot_timestamp_ns: latest.received,
-            spot_age_ns: (timestamp - latest.received).max(0),
+            spot_age_ns: latest.age_ns(timestamp),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_age_and_input_gate_use_the_same_older_clock() -> Result<()> {
+        let mut feed = PricingPriceStream::new(
+            "BTC".into(),
+            "BTC.SPOT".into(),
+            PricingConfig {
+                max_bbo_age_ns: 1000,
+            },
+        )?;
+        for (source, received) in [(100, 180), (180, 100)] {
+            feed.latest_spot = Some(Bbo {
+                visible: 180,
+                received,
+                source,
+                obi: None,
+                mid: 40_000.,
+            });
+            let s = feed.snapshot(1101);
+            assert_eq!(s.spot_timestamp_ns, received);
+            assert_eq!(s.spot_age_ns, 1001);
+            assert_eq!(feed.unavailable_reason(1101, 1000), Some("spot_stale"));
+            assert!(feed.unavailable_reason(1101, 1001).is_none());
+        }
+        Ok(())
     }
 }

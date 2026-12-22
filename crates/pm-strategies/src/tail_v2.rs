@@ -18,7 +18,8 @@ use crate::{
 pub const TAIL_V2: &str = "tail_v2";
 const ENTRY_QUOTE_TTL_NS: i64 = 500_000_000;
 const ENTRY_BOOK_AGE_NS: i64 = 500_000_000;
-const SPOT_AGE_NS: i64 = 1_000_000_000;
+const ENTRY_SPOT_AGE_NS: i64 = 1_000_000_000;
+const RESTING_SPOT_AGE_NS: i64 = 2_000_000_000;
 const EPS: f64 = 1e-9;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -211,7 +212,7 @@ impl Validate for TailV2State {
 pub struct TailV2Strategy {
     config: TailV2Config,
     entry_book_age_ns: i64,
-    spot_age_ns: i64,
+    resting_spot_age_ns: i64,
     state: TailV2State,
     rejected: Rejections,
     // 准备中的新单仍须双重确认，已派发挂单按撤单阈值处理。
@@ -225,7 +226,7 @@ impl TailV2Strategy {
         Ok(Self {
             config,
             entry_book_age_ns: ENTRY_BOOK_AGE_NS,
-            spot_age_ns: SPOT_AGE_NS,
+            resting_spot_age_ns: ENTRY_SPOT_AGE_NS,
             state: Default::default(),
             rejected: Default::default(),
             entry_confirmed: false,
@@ -235,7 +236,7 @@ impl TailV2Strategy {
 
     pub fn set_input_limits(&mut self, max_book_age_ns: i64, max_spot_age_ns: i64) {
         self.entry_book_age_ns = max_book_age_ns.min(ENTRY_BOOK_AGE_NS);
-        self.spot_age_ns = max_spot_age_ns.min(SPOT_AGE_NS);
+        self.resting_spot_age_ns = max_spot_age_ns.min(RESTING_SPOT_AGE_NS);
     }
 
     pub fn has_resting_maker(&self, market: &str) -> bool {
@@ -261,13 +262,15 @@ impl TailV2Strategy {
 
     /// 仅为复核已有挂单放宽盘口门禁，新单仍按原时限检查。
     pub fn snapshot_limits_ns(&self, market: &str) -> (i64, i64) {
-        let book = if self.has_resting_maker(market) {
+        if self.has_resting_maker(market) {
             // 同步盘口长时间不变不影响持有。失同步、断流、空簿仍由行情层拦截。
-            i64::MAX
+            (i64::MAX, self.resting_spot_age_ns)
         } else {
-            self.entry_book_age_ns
-        };
-        (book, self.spot_age_ns)
+            (
+                self.entry_book_age_ns,
+                self.resting_spot_age_ns.min(ENTRY_SPOT_AGE_NS),
+            )
+        }
     }
 
     /// 分别返回新单和已有挂单的失效时刻。定价到期即失效，输入年龄允许等于上限。
@@ -275,9 +278,14 @@ impl TailV2Strategy {
         let common = m.expiry_ns.min(age_deadline(
             m.timestamp_ns,
             m.spot_age_ns,
-            self.spot_age_ns,
+            self.resting_spot_age_ns,
         ));
         let entry = common
+            .min(age_deadline(
+                m.timestamp_ns,
+                m.spot_age_ns,
+                ENTRY_SPOT_AGE_NS,
+            ))
             .min(priced_ns.saturating_add(ENTRY_QUOTE_TTL_NS))
             .min(age_deadline(
                 m.timestamp_ns,
