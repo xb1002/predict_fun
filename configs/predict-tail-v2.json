@@ -28,6 +28,8 @@
     "max_probability_multiplier": 2.0,
     "max_price_multiplier": 3.0,
     "max_multiplier_price": 0.9,
+    "max_maker_order_quantity": 500.0,
+    "max_taker_batch_quantity": 1000.0,
     "max_orders_per_batch": 5
   },
   "maxSpotAgeMs": 1000,

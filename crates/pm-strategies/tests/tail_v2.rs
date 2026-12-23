@@ -615,9 +615,45 @@ fn no_match_rechecks_mixed_mode_without_resending_the_same_ioc() {
 }
 
 #[test]
+fn order_limits_clip_each_maker_and_the_whole_taker_ladder_but_not_the_position_target() {
+    let mut cfg: TailV2Config = serde_json::from_str(r#"{"base_quantity":600}"#).unwrap();
+    assert_eq!(cfg.max_maker_order_quantity, 500.);
+    assert_eq!(cfg.max_taker_batch_quantity, 1000.);
+    let mut c = signal(0.995, 0.89, 0.90);
+    c.execution.free_collateral = 4000.;
+    cfg.execution_mode = Maker;
+    let mut maker = TailV2Strategy::new(cfg.clone()).unwrap();
+    assert_eq!(amounts(&maker.decide(&c).unwrap()), [(0.89, 500.)]);
+    c.execution.yes_position_qty = 1400.;
+    assert_eq!(amounts(&maker.decide(&c).unwrap()), [(0.89, 400.)]);
+
+    cfg.execution_mode = Taker;
+    let mut taker = TailV2Strategy::new(cfg).unwrap();
+    c.execution.yes_position_qty = 0.;
+    assert_eq!(
+        amounts(&taker.decide(&c).unwrap()),
+        [(0.99, 600.), (0.98, 133.33), (0.97, 133.33), (0.96, 133.34)]
+    );
+    c.pricing.up_probability = 1.;
+    assert_eq!(amounts(&taker.decide(&c).unwrap()), [(0.99, 1000.)]);
+    c.execution.yes_position_qty = 1000.;
+    assert_eq!(
+        taker
+            .decide(&c)
+            .unwrap()
+            .iter()
+            .map(|o| o.quantity)
+            .sum::<f64>(),
+        1000.
+    );
+}
+
+#[test]
 fn validates_configuration_and_floors_large_orders_to_signable_precision() {
     for patch in [
         serde_json::json!({"max_orders_per_batch":6}),
+        serde_json::json!({"max_maker_order_quantity":0}),
+        serde_json::json!({"max_taker_batch_quantity":-1}),
         serde_json::json!({"execution_mode":"both"}),
         serde_json::json!({"base_quantity":0}),
         serde_json::json!({"probability_threshold":1.}),
@@ -631,6 +667,7 @@ fn validates_configuration_and_floors_large_orders_to_signable_precision() {
     }
     let mut s = TailV2Strategy::new(TailV2Config {
         base_quantity: 500.,
+        max_maker_order_quantity: 3000.,
         ..Default::default()
     })
     .unwrap();

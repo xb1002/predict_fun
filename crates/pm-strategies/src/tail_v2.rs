@@ -41,6 +41,8 @@ pub struct TailV2Config {
     pub max_probability_multiplier: f64,
     pub max_price_multiplier: f64,
     pub max_multiplier_price: f64,
+    pub max_maker_order_quantity: f64,
+    pub max_taker_batch_quantity: f64,
     pub max_orders_per_batch: usize,
 }
 
@@ -55,6 +57,8 @@ impl Default for TailV2Config {
             max_probability_multiplier: 2.,
             max_price_multiplier: 3.,
             max_multiplier_price: 0.90,
+            max_maker_order_quantity: 500.,
+            max_taker_batch_quantity: 1000.,
             max_orders_per_batch: 5,
         }
     }
@@ -95,6 +99,16 @@ impl Validate for TailV2Config {
             "max_multiplier_price",
             "须为 1 到 98 分之间的整分价格",
         )?;
+        for (field, quantity) in [
+            ("max_maker_order_quantity", self.max_maker_order_quantity),
+            ("max_taker_batch_quantity", self.max_taker_batch_quantity),
+        ] {
+            check(
+                quantity.is_finite() && quantity >= 0.01,
+                field,
+                "须为至少 0.01 的有限份数",
+            )?;
+        }
         check(
             (1..=5).contains(&self.max_orders_per_batch),
             "max_orders_per_batch",
@@ -650,6 +664,7 @@ impl TailV2Strategy {
 
         let (mut held, used) = market.exposure(e);
         let mut room = cfg.hard_cap() - used;
+        let mut batch_remaining = cfg.max_taker_batch_quantity;
         let same = market.makers.iter().find(|o| !o.retiring);
         if let Some(order) = same {
             held += order.remaining();
@@ -660,6 +675,11 @@ impl TailV2Strategy {
             let available = shares(
                 (cfg.target(fair, price) - held)
                     .min(room)
+                    .min(if taker {
+                        batch_remaining
+                    } else {
+                        cfg.max_maker_order_quantity
+                    })
                     .min(collateral / price),
             );
             if available <= 0. || !available.is_finite() {
@@ -685,6 +705,7 @@ impl TailV2Strategy {
                 intent.order_kind = OrderKind::Market;
                 intent.time_in_force = TimeInForce::Ioc;
                 intent.post_only = false;
+                batch_remaining -= qty;
             }
             held += qty;
             room -= qty;
