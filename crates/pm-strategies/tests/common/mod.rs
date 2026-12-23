@@ -20,6 +20,8 @@ pub fn context(up: f64, raw_up: f64) -> DecisionContext {
             yes_ask: 0.50,
             no_bid: 0.50,
             no_ask: 0.51,
+            yes_bid_depth: None,
+            no_bid_depth: None,
             pricing_horizon_lag_ns: 0,
             spot_timestamp_ns: 0,
             spot_age_ns: 0,

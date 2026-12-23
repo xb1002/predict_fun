@@ -129,6 +129,14 @@ impl Validate for MarketContext {
     }
 }
 
+/// 同价总量与下一档买价，仅在盘口提供真实数量时可用。
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BidDepth {
+    pub quantity: f64,
+    pub next_price: Option<f64>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarketSnapshot {
@@ -146,6 +154,10 @@ pub struct MarketSnapshot {
     pub yes_ask: f64,
     pub no_bid: f64,
     pub no_ask: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yes_bid_depth: Option<BidDepth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_bid_depth: Option<BidDepth>,
     #[serde(default)]
     pub pricing_horizon_lag_ns: i64,
     #[serde(default)]
@@ -190,6 +202,17 @@ impl Validate for MarketSnapshot {
         non_empty(&self.market_id, "market_id")?;
         non_empty(&self.yes_instrument_id, "yes_instrument_id")?;
         non_empty(&self.no_instrument_id, "no_instrument_id")?;
+        for (bid, depth) in [
+            (self.yes_bid, self.yes_bid_depth),
+            (self.no_bid, self.no_bid_depth),
+        ] {
+            if let Some(d) = depth {
+                positive(d.quantity, "bid_depth.quantity")?;
+                if !(bid > 0. && bid < 1.) || d.next_price.is_some_and(|p| !(p > 0. && p < bid)) {
+                    return Err(ContractError::invalid("bid_depth", "买二须低于有效买一"));
+                }
+            }
+        }
         if let Some(value) = self.tick_size {
             positive(value, "tick_size")?;
         }

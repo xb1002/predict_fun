@@ -336,6 +336,8 @@ impl SnapshotAssembler {
             spot: input.spot,
             spot_obi: latest.obi,
             strike: c.strike,
+            yes_bid_depth: books.yes_bid_depth,
+            no_bid_depth: books.no_bid_depth,
             yes_bid,
             yes_ask,
             no_bid,

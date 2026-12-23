@@ -2,7 +2,7 @@ use crate::mapping::InstrumentMap;
 use anyhow::Result;
 use nautilus_model::{identifiers::InstrumentId, instruments::Instrument};
 use pm_contracts::{
-    BookFreshness, OrderBookDeltaEvent, OrderBookSnapshotEvent, OrderSide, QuoteEvent,
+    BidDepth, BookFreshness, OrderBookDeltaEvent, OrderBookSnapshotEvent, OrderSide, QuoteEvent,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -24,6 +24,32 @@ struct Book {
     sizes_known: bool,
 }
 impl Book {
+    // Predict 派生的 NO BBO 只有一档，NO 买盘完整深度来自 YES 卖盘。
+    fn bid_depth(&self, bid: f64, complement: bool) -> Option<BidDepth> {
+        if !self.sizes_known || bid <= 0. {
+            return None;
+        }
+        let mut levels = if complement {
+            self.asks.iter()
+        } else {
+            self.bids.iter()
+        };
+        let mut next = || {
+            if complement {
+                levels
+                    .next()
+                    .map(|(&p, &q)| ((10000 - p) as f64 / 10000., q))
+            } else {
+                levels.next_back().map(|(&p, &q)| (p as f64 / 10000., q))
+            }
+        };
+        let (price, quantity) = next()?;
+        (price == bid).then(|| BidDepth {
+            quantity,
+            next_price: next().map(|v| v.0),
+        })
+    }
+
     fn top(&self) -> Option<(f64, f64)> {
         let bid = *self.bids.last_key_value()?.0 as f64 / 10000.0;
         let ask = *self.asks.first_key_value()?.0 as f64 / 10000.0;
@@ -78,6 +104,8 @@ pub(crate) struct BookState {
     pub(crate) policy: BookQuotePolicy,
 }
 pub(crate) struct BookSnapshot {
+    pub(crate) yes_bid_depth: Option<BidDepth>,
+    pub(crate) no_bid_depth: Option<BidDepth>,
     pub(crate) yes_bid: f64,
     pub(crate) yes_ask: f64,
     pub(crate) no_bid: f64,
@@ -320,7 +348,10 @@ impl BookState {
             return Err("predict_book_unsynced");
         }
         let (book_time, book_source) = self.book_times(yes);
+        let depth = matches!(self.policy, BookQuotePolicy::PredictOneSided);
         Ok(BookSnapshot {
+            yes_bid_depth: depth.then(|| yes.bid_depth(yes_bid, false)).flatten(),
+            no_bid_depth: depth.then(|| yes.bid_depth(no_bid, true)).flatten(),
             yes_bid,
             yes_ask,
             no_bid,
@@ -336,4 +367,33 @@ impl Default for BookQuotePolicy {
     fn default() -> Self {
         Self::ComplementFromSource("predict_public_bbo")
     }
+}
+
+#[test]
+fn predict_depth_preserves_both_sides_and_ignores_synthetic_bbo_sizes() {
+    let mut book = Book::default();
+    for (p, q) in [(0.12, 5.), (0.10, 3.)] {
+        book.update(OrderSide::Buy, p, q);
+    }
+    book.update(OrderSide::Sell, 0.18, 6.);
+    book.update(OrderSide::Sell, 0.22, 9.);
+    assert_eq!(book.bid_depth(0.12, false), None);
+    book.sizes_known = true;
+    assert_eq!(
+        book.bid_depth(0.12, false),
+        Some(BidDepth {
+            quantity: 5.,
+            next_price: Some(0.10)
+        })
+    );
+    assert_eq!(
+        book.bid_depth(0.82, true),
+        Some(BidDepth {
+            quantity: 6.,
+            next_price: Some(0.78)
+        })
+    );
+    book.update(OrderSide::Sell, 0.18, 0.);
+    assert_eq!(book.bid_depth(0.82, true), None);
+    assert_eq!(book.bid_depth(0.78, true).unwrap().next_price, None);
 }
