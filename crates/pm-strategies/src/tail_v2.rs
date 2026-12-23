@@ -146,6 +146,10 @@ struct TailMarket {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     canceled_makers: Vec<(Outcome, MakerOrder)>,
     maker_target: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement_target: Option<f64>,
+    #[serde(default)]
+    last_cancel_ns: i64,
     late_fill: bool,
     ioc: BTreeSet<String>,
 }
@@ -157,6 +161,8 @@ impl TailMarket {
             makers: Vec::new(),
             canceled_makers: Vec::new(),
             maker_target: 0.,
+            replacement_target: None,
+            last_cancel_ns: 0,
             late_fill: false,
             ioc: BTreeSet::new(),
         }
@@ -200,17 +206,57 @@ impl TailMarket {
             .all(|qty| qty == 0.)
     }
 
-    // 换价时旧单只占硬上限。外部挂单没有可靠价位，按已买入计入每档目标。
+    // 换价中的两笔挂单按较大的一笔复核。外部挂单按已买入计入每档目标。
     fn exposure(&self, e: &ExecutionSnapshot) -> (f64, f64) {
         let (position, pending) = match self.side {
             Outcome::Yes => (e.yes_position_qty + e.rollback_yes_qty, e.pending_yes_qty),
             Outcome::No => (e.no_position_qty + e.rollback_no_qty, e.pending_no_qty),
         };
         let local: f64 = self.makers.iter().map(MakerOrder::remaining).sum();
-        (
-            position + (pending - local).max(0.),
-            position + pending.max(local),
-        )
+        let held = position + (pending - local).max(0.);
+        let largest = self
+            .makers
+            .iter()
+            .map(MakerOrder::remaining)
+            .fold(0., f64::max);
+        (held, held + largest)
+    }
+
+    // 首挂和签名后复核共用同一个目标价。换价时仅有一笔已确认的旧单。
+    fn maker_price(&self, m: &MarketSnapshot, existing: &[MakerOrder]) -> Option<f64> {
+        let (bid, ask, depth) = match self.side {
+            Outcome::Yes => (m.yes_bid, m.yes_ask, m.yes_bid_depth),
+            Outcome::No => (m.no_bid, m.no_ask, m.no_bid_depth),
+        };
+        let tick = m.order_constraints().tick_size;
+        let price = match existing {
+            [] => bid,
+            [old] if old.retiring && (old.price - bid).abs() > EPS => bid,
+            [old] if old.acknowledged && !old.retiring => {
+                // 撤单回执可能早于盘口更新，不能追到刚撤掉的自身报价。
+                if self.last_cancel_ns > 0 && m.book_timestamp_ns <= self.last_cancel_ns {
+                    return None;
+                }
+                let external = if (bid - old.price).abs() < EPS {
+                    let d = depth?;
+                    if d.quantity > old.remaining() + EPS {
+                        return None;
+                    }
+                    d.next_price?
+                } else {
+                    bid
+                };
+                if external > old.price + EPS {
+                    external
+                } else if external > 0. && old.price - external + EPS >= 2. * tick {
+                    ((external / tick).round() + 1.) * tick
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        (price > 0. && price <= 0.99 && (ask == 0. || price < ask - EPS)).then_some(price)
     }
 }
 
@@ -226,7 +272,14 @@ impl Validate for TailV2State {
             check(
                 market.maker_target.is_finite()
                     && market.maker_target >= 0.
-                    && market.makers.iter().filter(|o| !o.retiring).count() <= 1
+                    && match market.replacement_target {
+                        Some(target) => {
+                            target.is_finite()
+                                && target >= 0.
+                                && matches!(market.makers.as_slice(), [old, new] if old.acknowledged && !new.acknowledged && old.price != new.price)
+                        }
+                        None => market.makers.iter().filter(|o| !o.retiring).count() <= 1,
+                    }
                     && market.ioc.len() <= 5
                     && !market.ioc.contains("")
                     && market
@@ -244,7 +297,7 @@ impl Validate for TailV2State {
     }
 }
 
-/// 一个市场最多有一笔尚未撤回的挂单。仅在首次发起撤回时生成诊断。
+/// 每笔挂单仅在首次发起撤回时生成诊断。
 #[derive(Debug)]
 pub struct MakerWithdrawal {
     pub client_order_id: String,
@@ -254,13 +307,13 @@ pub struct MakerWithdrawal {
 
 fn retire(
     order: &mut MakerOrder,
-    message: &mut Option<MakerWithdrawal>,
+    message: &mut Vec<MakerWithdrawal>,
     reason: &'static str,
     fair: Option<f64>,
 ) {
     if !order.retiring {
         order.retiring = true;
-        *message = Some(MakerWithdrawal {
+        message.push(MakerWithdrawal {
             client_order_id: order.client_order_id.clone(),
             reason,
             fair,
@@ -269,7 +322,7 @@ fn retire(
 }
 
 pub struct TailV2Strategy {
-    withdrawal: Option<MakerWithdrawal>,
+    withdrawal: Vec<MakerWithdrawal>,
     config: TailV2Config,
     entry_book_age_ns: i64,
     resting_spot_age_ns: i64,
@@ -284,7 +337,7 @@ impl TailV2Strategy {
     pub fn new(config: TailV2Config) -> Result<Self> {
         config.validate()?;
         Ok(Self {
-            withdrawal: None,
+            withdrawal: Vec::new(),
             config,
             entry_book_age_ns: ENTRY_BOOK_AGE_NS,
             resting_spot_age_ns: ENTRY_SPOT_AGE_NS,
@@ -307,18 +360,16 @@ impl TailV2Strategy {
             .is_some_and(|m| m.makers.iter().any(|o| !o.retiring))
     }
 
-    /// 本地尚未派发的委托须重新核对买一，已派发的委托保留排队位置。
+    /// 本地尚未派发的委托须重新核对外部买一及目标价。
     pub fn moved_maker(&self, m: &MarketSnapshot) -> Option<&str> {
         let market = self.state.tail_v2_markets.get(&m.market_id)?;
-        let bid = match market.side {
-            Outcome::Yes => m.yes_bid,
-            Outcome::No => m.no_bid,
-        };
-        market
-            .makers
-            .iter()
-            .find(|o| !o.retiring && !o.acknowledged && o.price != bid)
-            .map(|o| o.client_order_id.as_str())
+        let (order, existing) = market.makers.split_last()?;
+        (!order.retiring
+            && !order.acknowledged
+            && market
+                .maker_price(m, existing)
+                .is_none_or(|p| (p - order.price).abs() > EPS))
+        .then_some(order.client_order_id.as_str())
     }
 
     /// 仅为复核已有挂单放宽盘口门禁，新单仍按原时限检查。
@@ -371,6 +422,16 @@ impl TailV2Strategy {
     }
 
     pub fn register_order(&mut self, id: &str, intent: &TradeIntent) -> Result<()> {
+        self.track_order(id, intent, false)
+    }
+
+    // 恢复时委托已经发出，不能按新配置丢弃旧单或假设回放顺序就是换价顺序。
+    pub(crate) fn track_order(
+        &mut self,
+        id: &str,
+        intent: &TradeIntent,
+        replay: bool,
+    ) -> Result<()> {
         intent.validate()?;
         check(
             !id.is_empty()
@@ -400,12 +461,31 @@ impl TailV2Strategy {
             "不能重复",
         )?;
         if let Some(order) = maker {
-            for old in &mut market.makers {
-                old.retiring = true;
-            }
-            market.maker_target = self
+            let target = self
                 .config
                 .target(intent.fair.unwrap_or_default(), order.price);
+            if replay {
+                market.maker_target = target;
+                for old in &mut market.makers {
+                    old.retiring = true;
+                }
+            } else {
+                check(
+                    order.quantity <= self.config.max_maker_order_quantity + EPS,
+                    "maker",
+                    "超过单笔份数上限",
+                )?;
+                match market.makers.as_slice() {
+                    [] => market.maker_target = target,
+                    [old] if (old.price - order.price).abs() > EPS && old.retiring => {
+                        market.maker_target = target
+                    }
+                    [old] if (old.price - order.price).abs() > EPS && old.acknowledged => {
+                        market.replacement_target = Some(target)
+                    }
+                    _ => return Err(StrategyError::ConflictingOrder),
+                }
+            }
             market.makers.push(order);
         } else {
             check(market.ioc.len() < 5, "ioc", "同一批最多 5 单")?;
@@ -453,15 +533,36 @@ impl TailV2Strategy {
             }
             return Ok(false);
         };
-        m.late_fill |= m.makers[i].retiring && u.filled_quantity > m.makers[i].filled + EPS;
-        match m.makers[i].apply(u)? {
+        let previous = m.makers[i].filled;
+        let change = m.makers[i].apply(u)?;
+        let filled = m.makers[i].filled > previous + EPS;
+        m.late_fill |= m.makers[i].retiring && filled;
+        if let Some(target) = m.replacement_target
+            && let [old, new] = m.makers.as_mut_slice()
+        {
+            if i == 1 && (new.acknowledged || filled) {
+                retire(old, &mut self.withdrawal, "replacement_accepted", None);
+                m.maker_target = target;
+                m.replacement_target = None;
+            } else if i == 0 && filled {
+                retire(new, &mut self.withdrawal, "original_maker_filled", None);
+                m.replacement_target = None;
+            } else if matches!(change, OrderChange::Remove(_)) {
+                if i == 0 {
+                    m.maker_target = target;
+                }
+                m.replacement_target = None;
+            }
+        }
+        match change {
             OrderChange::Keep(changed) => Ok(changed),
             OrderChange::Remove(changed) => {
-                let order = m.makers.swap_remove(i);
+                let order = m.makers.remove(i);
                 if matches!(
                     u.status,
                     OrderEventStatus::Canceled | OrderEventStatus::Expired
                 ) {
+                    m.last_cancel_ns = m.last_cancel_ns.max(u.ts_init_ns);
                     m.canceled_makers.push((m.side, order));
                 }
                 Ok(changed)
@@ -506,7 +607,7 @@ impl TailV2Strategy {
     }
 
     pub fn take_withdrawal(&mut self) -> Option<MakerWithdrawal> {
-        self.withdrawal.take()
+        self.withdrawal.pop()
     }
 
     pub fn retiring_orders(&self) -> impl Iterator<Item = &MakerOrder> {
@@ -666,15 +767,14 @@ impl TailV2Strategy {
         let mut room = cfg.hard_cap() - used;
         let mut batch_remaining = cfg.max_taker_batch_quantity;
         let same = market.makers.iter().find(|o| !o.retiring);
-        if let Some(order) = same {
-            held += order.remaining();
-        }
+        let reserved = same.map_or(0., MakerOrder::remaining);
+        let maker_price = market.maker_price(m, &market.makers);
         let mut collateral = e.free_collateral;
         let mut intents = Vec::new();
         let mut plan = |price: f64, taker: bool| {
             let available = shares(
-                (cfg.target(fair, price) - held)
-                    .min(room)
+                (cfg.target(fair, price) - held - if taker { reserved } else { 0. })
+                    .min(if taker { room } else { room + reserved })
                     .min(if taker {
                         batch_remaining
                     } else {
@@ -725,10 +825,8 @@ impl TailV2Strategy {
         }
         if intents.is_empty()
             && can_make
-            && same.is_none()
-            // 撤单确认前旧单仍可能成交，同一价位不能再占一份目标。
-            && !market.makers.iter().any(|o| (o.price - bid).abs() < EPS)
-            && let Some(order) = plan(bid, false)
+            && let Some(price) = maker_price
+            && let Some(order) = plan(price, false)
         {
             intents.push(order);
         }
@@ -751,7 +849,7 @@ impl ManagedStrategy for TailV2Strategy {
     fn restore_state(&mut self, state: Self::State) -> Result<()> {
         state.validate()?;
         self.entry_confirmed = false;
-        self.withdrawal = None;
+        self.withdrawal.clear();
         self.state = state;
         Ok(())
     }

@@ -212,7 +212,7 @@ impl SelectedStrategy {
             match self {
                 Self::Maker(s) => s.track_order(&update.client_order_id, intent)?,
                 Self::MakerV2(s) => s.track_order(&update.client_order_id, intent)?,
-                Self::TailV2(s) => s.register_order(&update.client_order_id, intent)?,
+                Self::TailV2(s) => s.track_order(&update.client_order_id, intent, true)?,
                 _ => unreachable!(),
             }
         }

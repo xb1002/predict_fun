@@ -2,8 +2,8 @@ mod common;
 
 use common::{context, update};
 use pm_contracts::{
-    DecisionContext, ExecutionSnapshot, ManagedStrategy, OrderEventStatus::*, OrderKind, Outcome,
-    Strategy, TimeInForce, TradeIntent, Validate,
+    BidDepth, DecisionContext, ExecutionSnapshot, ManagedStrategy, OrderEventStatus::*, OrderKind,
+    Outcome, Strategy, TimeInForce, TradeIntent, Validate,
 };
 use pm_strategies::{TAIL_V2, TailV2Config, TailV2Strategy, tail_v2::ExecutionMode::*};
 
@@ -678,7 +678,150 @@ fn validates_configuration_and_floors_large_orders_to_signable_precision() {
 }
 
 #[test]
-fn every_maker_price_keeps_its_place_from_dispatch_until_fair_breaks() {
+fn maker_reprices_from_external_depth_without_chasing_its_own_quote() {
+    for no in [false, true] {
+        let mut c = if no {
+            signal(0.005, 0., 0.02)
+        } else {
+            signal(0.995, 0.98, 0.)
+        };
+        let mut s = strategy(Maker);
+        let old = s.decide(&c).unwrap().remove(0);
+        s.register_order("old", &old).unwrap();
+        let mut partial = update(PartiallyFilled, "old", 1);
+        partial.instrument_id = old.instrument_id.clone();
+        partial.filled_quantity = 2.;
+        s.on_order_update(&partial).unwrap();
+        let remaining = old.quantity - 2.;
+        if no {
+            c.execution.no_position_qty = 2.;
+            c.execution.pending_no_qty = remaining;
+        } else {
+            c.execution.yes_position_qty = 2.;
+            c.execution.pending_yes_qty = remaining;
+        }
+        for (quantity, next_price, expected) in [
+            (remaining + 0.01, Some(0.90), None),
+            (remaining, None, None),
+            (remaining, Some(0.97), None),
+            (remaining, Some(0.96), Some(0.97)),
+            (remaining, Some(0.90), Some(0.91)),
+        ] {
+            let depth = Some(BidDepth {
+                quantity,
+                next_price,
+            });
+            if no {
+                c.market.no_bid_depth = depth;
+            } else {
+                c.market.yes_bid_depth = depth;
+            }
+            let orders = s.decide(&c).unwrap();
+            assert_eq!(orders.first().and_then(|o| o.limit_price), expected);
+            assert_eq!(s.retiring_orders().count(), 0);
+        }
+        let new = s.decide(&c).unwrap().remove(0);
+        assert_eq!(new.quantity, 25.77);
+        s.register_order("new", &new).unwrap();
+        assert_eq!(s.moved_maker(&c.market), None);
+        if no {
+            c.market.no_bid = 0.99;
+        } else {
+            c.market.yes_bid = 0.99;
+        }
+        assert_eq!(s.moved_maker(&c.market), Some("new"));
+        assert!(s.decide(&c).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn replacement_waits_for_acceptance_and_never_stacks_a_third_maker() {
+    let mut c = signal(1., 0.90, 0.);
+    c.execution.free_collateral = 200.;
+    let mut s = strategy(Maker);
+    let old = s.decide(&c).unwrap().remove(0);
+    s.register_order("old", &old).unwrap();
+    c.execution.pending_yes_qty = old.quantity;
+    c.market.yes_bid = 0.99;
+    assert!(s.decide(&c).unwrap().is_empty());
+    s.on_order_update(&update(Accepted, "old", 1)).unwrap();
+    let new = s.decide(&c).unwrap().remove(0);
+    assert_eq!((new.limit_price, new.quantity), (Some(0.99), 20.));
+    s.register_order("new", &new).unwrap();
+    c.execution.pending_yes_qty += new.quantity;
+    s.on_order_update(&update(Submitted, "new", 2)).unwrap();
+    c.market.yes_bid = 0.95;
+    assert!(s.decide(&c).unwrap().is_empty());
+    assert_eq!(s.retiring_orders().count(), 0);
+    let state = serde_json::to_vec(&s.snapshot_state()).unwrap();
+    for (status, id, filled, canceled) in [
+        (Accepted, "new", 0., Some("old")),
+        (PartiallyFilled, "new", 1., Some("old")),
+        (Filled, "new", new.quantity, Some("old")),
+        (Rejected, "new", 0., None),
+        (Denied, "new", 0., None),
+        (Canceled, "new", 0., None),
+        (PartiallyFilled, "old", 1., Some("new")),
+        (Filled, "old", old.quantity, Some("new")),
+    ] {
+        s.restore_state(serde_json::from_slice(&state).unwrap())
+            .unwrap();
+        let mut u = update(status, id, 3);
+        u.filled_quantity = filled;
+        s.on_order_update(&u).unwrap();
+        s.snapshot_state().validate().unwrap();
+        assert_eq!(
+            s.retiring_orders()
+                .next()
+                .map(|o| o.client_order_id.as_str()),
+            canceled
+        );
+        assert_eq!(
+            s.take_withdrawal()
+                .as_ref()
+                .map(|w| w.client_order_id.as_str()),
+            canceled
+        );
+        if status == Accepted {
+            assert!(s.decide(&c).unwrap().is_empty());
+            s.on_order_update(&update(Canceled, "old", 4)).unwrap();
+            let mut after = c.clone();
+            after.execution.pending_yes_qty = new.quantity;
+            assert!(s.decide(&after).unwrap().is_empty());
+            after.market.book_timestamp_ns = 5;
+            assert_eq!(s.decide(&after).unwrap()[0].limit_price, Some(0.96));
+        } else if canceled.is_none() {
+            assert!(s.has_resting_maker("market"));
+        }
+    }
+    s.restore_state(serde_json::from_slice(&state).unwrap())
+        .unwrap();
+    c.pricing.up_probability = 0.989;
+    assert!(s.decide(&c).unwrap().is_empty());
+    assert_eq!(s.retiring_orders().count(), 2);
+    assert_eq!(s.take_withdrawal().unwrap().reason, "fair_below_threshold");
+    assert_eq!(s.take_withdrawal().unwrap().reason, "fair_below_threshold");
+}
+
+#[test]
+fn maker_never_crosses_the_ask_or_exceeds_the_price_ceiling() {
+    let mut s = strategy(Maker);
+    let mut c = signal(0.995, 0.995, 0.);
+    c.market.tick_size = Some(0.005);
+    assert!(s.decide(&c).unwrap().is_empty());
+    c.market.yes_bid = 0.98;
+    let old = s.decide(&c).unwrap().remove(0);
+    s.register_order("old", &old).unwrap();
+    s.on_order_update(&update(Accepted, "old", 1)).unwrap();
+    c.market.yes_bid = 0.90;
+    c.market.yes_ask = 0.905;
+    assert!(s.decide(&c).unwrap().is_empty());
+    c.market.yes_ask = 0.91;
+    assert_eq!(s.decide(&c).unwrap()[0].limit_price, Some(0.905));
+}
+
+#[test]
+fn every_maker_price_keeps_its_place_when_only_the_resting_signal_is_valid() {
     for no in [false, true] {
         for price in [0.15, 0.52, 0.90, 0.97, 0.99] {
             let mut s = strategy(Maker);

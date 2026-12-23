@@ -590,8 +590,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         let mut sides = TailSides::load(side_file.as_deref())?;
         let mut markets=BTreeMap::<String,Market>::new();let mut statuses=HashMap::<String,String>::new();
         let report_withdrawal = |market: &str, strategy: &mut SelectedStrategy, fallback: &str| -> Result<()> {
-            if let SelectedStrategy::TailV2(s) = strategy && let Some(event) = s.take_withdrawal()
-                && let Some(r) = &recorder {
+            let SelectedStrategy::TailV2(s) = strategy else { return Ok(()); };
+            while let Some(event) = s.take_withdrawal() {
+                let Some(r) = &recorder else { continue; };
                 let reason = if event.reason=="withdraw" {fallback} else {event.reason};
                 r.record_critical(serde_json::json!({
                     "kind": "tail_maker_withdrawal", "run_id":run_id, "market_id":market,
