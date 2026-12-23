@@ -208,22 +208,23 @@ async fn main() -> Result<()> {
     } else {
         0
     };
-    println!(
-        "{}",
-        serde_json::json!({
-            "symbol": config.symbol,
-            "venue": config.venue,
-            "strategy": config.strategy_name,
-            "model_kind": config.model_kind,
-            "shape_version": pricing.pricing_artifact.model_version(),
-            "settlement_samples": sources.settlement_samples(),
-            "rv_version": pricing.rv_runtime.metadata().model_version,
-            "rv_run": config.factor_models.rv_run,
-            "required_history_rows": pricing.required_history_rows(),
-            "warmup_rows": rows,
-            "latest_bar_ns": pricing.latest_bar_timestamp_ns(),
-            "submission_enabled": false,
-        })
-    );
+    let mut report = serde_json::json!({
+        "symbol": config.symbol,
+        "venue": config.venue,
+        "strategy": config.strategy_name,
+        "model_kind": config.model_kind,
+        "shape_version": pricing.pricing_artifact.model_version(),
+        "settlement_samples": sources.settlement_samples(),
+        "rv_version": pricing.rv_runtime.metadata().model_version,
+        "rv_run": config.factor_models.rv_run,
+        "required_history_rows": pricing.required_history_rows(),
+        "warmup_rows": rows,
+        "latest_bar_ns": pricing.latest_bar_timestamp_ns(),
+        "submission_enabled": false,
+    });
+    if !config.pricing_adjustments.disabled() {
+        report["pricing_adjustments"] = serde_json::to_value(&config.pricing_adjustments)?;
+    }
+    println!("{report}");
     Ok(())
 }

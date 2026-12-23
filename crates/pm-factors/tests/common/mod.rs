@@ -40,6 +40,7 @@ pub fn bbo(ms: i64, id: u64, b: f64, a: f64) -> FactorRecord {
             bid: 100.0,
             ask: 101.0,
             obi: None,
+            total_qty: None,
         }),
         key,
         source_time_ns: ms * MS,

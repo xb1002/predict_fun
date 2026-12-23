@@ -15,6 +15,8 @@ mod inventory;
 pub mod maintenance;
 pub mod observation;
 mod price_to_beat;
+#[cfg(test)]
+mod pricing_tests;
 pub mod protocol;
 mod rate_limit;
 mod recovery;

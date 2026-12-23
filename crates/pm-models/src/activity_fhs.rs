@@ -134,7 +134,7 @@ pub struct ActivityFhsArtifact {
     curves: Vec<Vec<EmpiricalDistribution>>,
     pub last_price: Option<ActivityFhsPrice>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub struct ActivityFhsPrice {
     pub up_probability: f64,
     pub z_threshold: f64,
@@ -225,6 +225,21 @@ impl ActivityFhsArtifact {
             )?;
         }
         Ok(())
+    }
+    /// 同一帧只改变 K。复用已确定的活动分组、零质量和插值后的阈值。
+    pub fn probability_at_scale(
+        &self,
+        p: &ActivityFhsPrice,
+        spot: f64,
+        strike: f64,
+        scale: f64,
+    ) -> f64 {
+        if p.deterministic || scale == 1. {
+            return p.up_probability;
+        }
+        let bucket = BUCKET_ENDS.partition_point(|v| *v < p.bucket_end);
+        (1. - p.p0) * self.curves[bucket][p.activity_group].survival(p.z_threshold / scale)
+            + p.p0 * crate::engine::deterministic(spot, strike)
     }
     pub fn price(
         &self,

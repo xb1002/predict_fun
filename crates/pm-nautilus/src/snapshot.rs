@@ -272,6 +272,10 @@ impl SnapshotAssembler {
     pub fn inherit_price_stream(&mut self, history: &PricingPriceStream) -> Result<()> {
         self.pricing_input.inherit_history(history)
     }
+    pub fn enable_depth_filter(&mut self, half_life_ms: u64) {
+        self.pricing_input
+            .enable_depth_filter(self.instruments.context.start_ns, half_life_ms);
+    }
     pub fn price_stream(&self) -> &PricingPriceStream {
         &self.pricing_input
     }

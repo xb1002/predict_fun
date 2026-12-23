@@ -9,6 +9,7 @@
 | [`configs/predict-tail-v2.json`](configs/predict-tail-v2.json)（尾盘双重确认） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | `configs/predict-maker-v2.json`（多档挂单） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | `configs/predict-maker-v2-obi.json`（动态净仓和配平） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
+| [`configs/predict-maker-v2-f.json`](configs/predict-maker-v2-f.json)（三档 Maker，组合 F） | Count/Mark RV，动态宽度 | Activity-FHS，周校准、线性 OBI 和历史合约偏差 | `models/v2/` |
 
 ## 构建与校验
 
@@ -28,6 +29,36 @@ PM_COUNT_MARK_RV_ARTIFACT="$PWD/models/v2/width" PM_ACTIVITY_FHS_ARTIFACT="$PWD/
 ```
 
 `check` 离线加载所选模型。V2 会校验形状声明的 RV 版本和宽度类型。切换版本时停止当前实例，先检查新配置，再用相同的 `--config` 启动。
+
+## V2 报价修正
+
+[Maker F 示例](configs/predict-maker-v2-f.json)沿用三档 Maker OBI 的交易参数，关闭执行和发单。它通过 `pricingConfig` 引用[独立定价文件](configs/pricing-v2-f.json)。Maker 和 Tail 都可以选择这一份定价。使用独立文件时，形状、周校准、RV 和修正字段一起放在该文件内，模型和参考表路径相对该文件解析。
+
+省略 `pricingAdjustments` 或将三项 `enabled` 都设为 `false`，直接使用原始 V2，无需宽度参考表。各项可以独立启用。下面的研究编号只用于说明组合。
+
+| 组合 | `spotObi` | `marketBias` | `dynamicWidth` |
+| --- | --- | --- | --- |
+| A | 关 | 关 | 关 |
+| B | 线性，半衰期和容差都设为 0 | 关 | 关 |
+| C | 线性，20 ms 半衰期、0.5¢ 容差 | 关 | 关 |
+| D | 同 C | 关 | 开 |
+| E | 同 C | 开 | 关 |
+| F | 同 C | 开 | 开 |
+
+- `spotObi` 默认系数 `coefficient = 0.70`。按现货一档买卖量持续时间计算失衡度，`depthHalfLifeMs` 控制平滑，`toleranceCents` 只限制方向修正的更新。固定容差允许目标归零后残留至多 0.5¢。现货一档年龄不超过 500 ms 时正常使用，随后按年龄线性减弱，达到 1000 ms 时归零并清除容差和旧深度记忆。恢复首帧按已衰减的修正接续。OBI 无效时立即撤掉该项，平滑模式还需要有效的一档总量。策略的 `obi_threshold` 仍独立使用不超过 500 ms 的原始 OBI，减仓不受此门槛限制。
+- `marketBias` 只利用当前行情之前的方向修正价与合约中价之差，按时间衰减更新，每次参与更新的偏差限于 ±1¢。仅双边且年龄不超过 500 ms 的盘口提供新观测。失去有效盘口后暂停学习，按最后有效盘口的来源时间计算年龄。前 500 ms 保持原修正，之后以 1 秒为时间常数指数衰减，并归一化到 5 秒时恰好归零。达到 5 秒或换场时重置。断档恢复的第一帧只续接剩余修正，不补学空档。
+- `dynamicWidth` 从相邻 RV 帧的修订估计宽度倍数。最近 60 个源秒至少要有 30 个有效修订。未预热、当前修订无效或参考槽为空时，宽度保持原值。用同帧同分布重算宽度差值，原周校准不变。
+
+YES 最终价为方向修正价减历史偏差、加宽度差值，再按研究规则限幅。NO 取补数。每场独立维护状态，仅有效行情推进。Maker 回执复用缓存，定时复核和 RV 发布后的复核只做试算。日志中的 `base_up_probability` 为调整前的 V2，`raw_up_probability` 仍对应未处理 RV。运行元数据记录组合标识、修正配置和参考表摘要。
+
+启用宽度时，`dynamicWidth.reference` 必须匹配形状、RV 版本和校准截点。示例使用 [20261122](configs/width-reference-20261122.json)，复现 342 场及新增 239 场用 [20261221](configs/width-reference-20261221.json) 及同期两份模型。离线 `check` 输出已启用的定价配置，版本错配时拒绝加载。
+
+```sh
+target/release/pm-live check --config configs/predict-maker-v2-f.json
+# 使用 20261221 底模及对应参考表的完整 F 运行配置，核对 132 个冻结时点
+PM_ADJUSTMENT_CONFIG=/path/to/maker-f-20261221.json \
+  cargo test --locked -p pm-runtime --lib frozen_adjustment_profiles_match_each_tick -- --ignored
+```
 
 ## 交易 REST 地址
 

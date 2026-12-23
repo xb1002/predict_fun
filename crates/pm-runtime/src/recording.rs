@@ -81,6 +81,7 @@ fn write_record(writer: &mut impl Write, record: &Record) -> Result<()> {
                 matches!(
                     key.as_str(),
                     "up_probability"
+                        | "base_up_probability"
                         | "raw_up_probability"
                         | "rv_mean"
                         | "raw_rv_mean"

@@ -39,13 +39,13 @@ pub fn subscription_url(base: &str, symbols: &[String]) -> String {
         streams.join("/")
     )
 }
-fn book_imbalance(data: &Value) -> Option<f32> {
+fn book_imbalance(data: &Value) -> Option<(f32, f64)> {
     // 与五日回测归档一致，盘口量先按 f32 存储，除法用 f64。
     let bid = number(&data["B"], "bid_size").ok()? as f32 as f64;
     let ask = number(&data["A"], "ask_size").ok()? as f32 as f64;
     let total = bid + ask;
     (bid >= 0. && ask >= 0. && total.is_finite() && total > 0.)
-        .then(|| ((bid - ask) / total) as f32)
+        .then(|| (((bid - ask) / total) as f32, total))
 }
 
 pub fn parse(text_value: &str, track: &str, received: i64) -> Result<Vec<NormalizedEvent>> {
@@ -77,12 +77,14 @@ pub fn parse(text_value: &str, track: &str, received: i64) -> Result<Vec<Normali
         if !data["u"].is_null() {
             e.source_sequence = Some(text(&data["u"]));
         }
+        let imbalance = book_imbalance(data);
         CanonicalEvent::Quote(QuoteEvent {
             envelope: e,
             instrument_id,
             bid: number(&data["b"], "bid")?,
             ask: number(&data["a"], "ask")?,
-            obi: book_imbalance(data),
+            obi: imbalance.map(|v| v.0),
+            total_qty: imbalance.map(|v| v.1),
         })
     } else {
         let k = &data["k"];

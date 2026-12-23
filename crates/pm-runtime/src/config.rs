@@ -143,6 +143,11 @@ pub struct RuntimeConfig {
     pub model_kind: ModelKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fhs_calibration: Option<pm_models::activity_fhs::FhsCalibration>,
+    #[serde(
+        default,
+        skip_serializing_if = "pm_pricing::adjustments::Config::disabled"
+    )]
+    pub pricing_adjustments: pm_pricing::adjustments::Config,
     #[serde(default = "default_lookahead")]
     pub lookahead_count: usize,
     #[serde(default = "default_balance_refresh")]

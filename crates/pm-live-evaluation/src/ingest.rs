@@ -738,7 +738,7 @@ pub fn project_record(record: &Value) -> Option<Value> {
             row["context"] = json!({
                 "market":take(&context["market"], &["market_id","timestamp_ns","yes_bid","yes_ask",
                     "book_timestamp_ns","book_timestamp_ns","spot_age_ns","book_age_ns","book_age_ns"]),
-                "pricing":take(&context["pricing"], &["up_probability","raw_up_probability"]),
+                "pricing":take(&context["pricing"], &["up_probability","raw_up_probability","base_up_probability"]),
                 "execution":take(&context["execution"], &["timestamp_ns"])
             });
             if let Some(object) = row.as_object_mut() {
@@ -1225,10 +1225,15 @@ pub fn market_from_context(run: &str, metadata: &Value, context: &Value) -> Resu
         identity: Identity {
             run_id: run.into(),
             slug: slug.into(),
-            model_version: metadata["pricing_model_version"]
-                .as_str()
-                .context("model version missing")?
-                .into(),
+            model_version: {
+                let version = metadata["pricing_model_version"]
+                    .as_str()
+                    .context("model version missing")?;
+                match metadata["adjustment_id"].as_str() {
+                    Some(id) => format!("{version}+{id}"),
+                    None => version.into(),
+                }
+            },
             parameter_version: storage::fingerprint(&metadata["strategy"])?,
             sampling: match metadata.get("decision_sampling") {
                 Some(sampling) => {

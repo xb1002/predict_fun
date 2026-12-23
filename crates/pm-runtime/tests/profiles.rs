@@ -124,6 +124,45 @@ fn maker_v2_obi_profile_matches_the_three_level_replay_and_cannot_submit() {
 }
 
 #[test]
+fn adjusted_maker_is_opt_in_and_the_gate_is_independent() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+    let legacy = RuntimeConfig::load_readonly(dir.join("predict-maker-v2-obi.json")).unwrap();
+    assert!(legacy.pricing_adjustments.disabled());
+    let f = RuntimeConfig::load_readonly(dir.join("predict-maker-v2-f.json")).unwrap();
+    assert!(!f.execution_available() && !f.order_submission_enabled);
+    assert_eq!(legacy.strategy, f.strategy);
+    assert_eq!(legacy.pricing_artifact, f.pricing_artifact);
+    let a = &f.pricing_adjustments;
+    assert!(a.bias() && a.spot().unwrap().depth_half_life_ms == 20);
+    assert_eq!(
+        a.width().unwrap().reference,
+        dir.canonicalize()
+            .unwrap()
+            .join("width-reference-20261122.json")
+    );
+    let mut raw: Value =
+        serde_json::from_str(include_str!("../../../configs/predict.json")).unwrap();
+    raw["pricingAdjustments"] = json!({"dynamicWidth":{"enabled":false,"reference":"missing"},"marketBias":{"enabled":false},"spotObi":{"enabled":false}});
+    let off: RuntimeConfig = serde_json::from_value(raw.clone()).unwrap();
+    assert!(off.pricing_adjustments.disabled());
+    assert!(
+        serde_json::to_value(off)
+            .unwrap()
+            .get("pricingAdjustments")
+            .is_none()
+    );
+    raw["pricingAdjustments"] = json!({"marketBias":{"enabled":true,"bad":1}});
+    assert!(serde_json::from_value::<RuntimeConfig>(raw.clone()).is_err());
+    raw["pricingAdjustments"] = json!({"spotObi":{"enabled":true,"coefficient":1.1}});
+    assert!(
+        serde_json::from_value::<RuntimeConfig>(raw)
+            .unwrap()
+            .validate_venue(false)
+            .is_err()
+    );
+}
+
+#[test]
 fn direct_price_obeys_visibility_and_freshness() {
     let config: RuntimeConfig =
         serde_json::from_str(include_str!("../../../configs/predict.json")).unwrap();

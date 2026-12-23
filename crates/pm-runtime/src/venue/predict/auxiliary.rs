@@ -58,6 +58,7 @@ pub(super) fn record_run(
     c: &RuntimeConfig,
     run: &str,
     pricing: &pm_models::engine::PricingEngine,
+    adjustments: Option<&crate::adjustments::MarketAdjustments>,
     execution: bool,
     settings: &pm_control::Settings,
 ) -> Result<()> {
@@ -76,6 +77,11 @@ pub(super) fn record_run(
         "signal_recording":if pm_strategies::registry::records_dispatch(&c.strategy_name) { "order_dispatch" } else { "order_signal" },"runtime_timing":c.runtime_timing,"model_runtime":c.model_runtime,
     });
     crate::models::record_models(&mut record, c, pricing)?;
+    if let Some(plan) = adjustments {
+        record["pricing_adjustments"] = json!(c.pricing_adjustments);
+        record["adjustment_id"] = json!(plan.id.as_ref());
+        record["width_reference_hash"] = json!(plan.reference_hash.as_deref());
+    }
     record.as_object_mut().unwrap().extend(
         settings
             .applied_record("run_metadata", run, now)?

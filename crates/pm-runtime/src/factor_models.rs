@@ -626,6 +626,14 @@ impl PricingModels {
         pricing: &mut pm_models::PricingEngine,
         s: &pm_contracts::MarketSnapshot,
     ) -> Result<Option<pm_contracts::PricingResult>> {
+        Ok(self.try_frame(pricing, s)?.map(|f| f.result))
+    }
+
+    pub(crate) fn try_frame(
+        &self,
+        pricing: &mut pm_models::PricingEngine,
+        s: &pm_contracts::MarketSnapshot,
+    ) -> Result<Option<pm_models::engine::PricingFrame>> {
         let rv = self
             .rv_run
             .as_ref()
@@ -634,7 +642,7 @@ impl PricingModels {
         if !ready {
             return Ok(None);
         }
-        let mut result = pm_contracts::Pricer::price(pricing, s)?;
+        let mut frame = pricing.price_frame(s)?;
         let now = s.timestamp_ns.max(pm_market_data::time::now_ns());
         if let Some(id) = &self.rv_run {
             let current = self.reader.read(id, now);
@@ -648,11 +656,11 @@ impl PricingModels {
                 return Ok(None);
             }
             let identity = &current.result.as_ref().unwrap().model_identity;
-            if let Some(diagnostics) = &mut result.pricing_diagnostics {
+            if let Some(diagnostics) = &mut frame.result.pricing_diagnostics {
                 diagnostics["rv_model_identity"] = serde_json::json!(identity);
             }
         }
-        Ok(Some(result))
+        Ok(Some(frame))
     }
     pub fn request_rv(&self, market: &MarketContext, horizon: f64) -> Result<()> {
         if let Some(id) = &self.rv_run {

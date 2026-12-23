@@ -1,0 +1,33 @@
+{
+  "pricingArtifact": "../models/v2/shape",
+  "modelKind": "activity_fhs",
+  "fhsCalibration": "weekly",
+  "factorModels": {
+    "rvMode": "factor",
+    "rvRun": "rv",
+    "runs": [
+      {
+        "id": "rv",
+        "group": "rv",
+        "artifact": "../models/v2/width",
+        "kind": "rv",
+        "maxInputAgeMs": 3000
+      }
+    ]
+  },
+  "pricingAdjustments": {
+    "spotObi": {
+      "enabled": true,
+      "coefficient": 0.7,
+      "depthHalfLifeMs": 20,
+      "toleranceCents": 0.5
+    },
+    "marketBias": {
+      "enabled": true
+    },
+    "dynamicWidth": {
+      "enabled": true,
+      "reference": "width-reference-20261122.json"
+    }
+  }
+}

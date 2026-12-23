@@ -252,6 +252,9 @@ pub struct PricingResult {
     pub market_id: String,
     pub up_probability: f64,
     pub down_probability: f64,
+    /// 仅组合定价提供，保留同帧修正前的正常模型概率。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_up_probability: Option<f64>,
     pub raw_up_probability: f64,
     pub raw_down_probability: f64,
     pub rv_mean: f64,
@@ -279,6 +282,9 @@ impl Validate for PricingResult {
         non_empty(&self.model_version, "model_version")?;
         probability(self.up_probability, "up_probability")?;
         probability(self.down_probability, "down_probability")?;
+        if let Some(p) = self.base_up_probability {
+            probability(p, "base_up_probability")?;
+        }
         probability_or_nan(self.raw_up_probability, "raw_up_probability")?;
         probability_or_nan(self.raw_down_probability, "raw_down_probability")
     }

@@ -98,9 +98,22 @@ impl PricingEngine {
     }
 }
 
+/// 同一次推断的名义分布和对外结果，避免从诊断 JSON 或上一场读取形状。
+pub struct PricingFrame {
+    pub result: PricingResult,
+    pub nominal: Option<crate::activity_fhs::ActivityFhsPrice>,
+}
+
 impl Pricer for PricingEngine {
     type Error = crate::ModelError;
     fn price(&mut self, s: &MarketSnapshot) -> Result<PricingResult> {
+        Ok(self.price_frame(s)?.result)
+    }
+}
+
+impl PricingEngine {
+    pub fn price_frame(&mut self, s: &MarketSnapshot) -> Result<PricingFrame> {
+        let mut nominal = None;
         let rv = self
             .rv_runtime
             .predict(s.timestamp_ns, self.prediction_horizon_seconds(s))?;
@@ -129,7 +142,8 @@ impl Pricer for PricingEngine {
                     rv.raw_rv_mean,
                     context.changes_60,
                 )?;
-                a.last_price = Some(p.clone());
+                a.last_price = Some(p);
+                nominal = Some(p);
                 pricing_diagnostics = Some(serde_json::json!({
                     "activity": context, "nominal": p, "raw": raw,
                     "shape_rv_version": a.manifest.shape_rv_version,
@@ -162,11 +176,12 @@ impl Pricer for PricingEngine {
                 )
             }
         };
-        Ok(PricingResult {
+        let result = PricingResult {
             timestamp_ns: s.timestamp_ns,
             market_id: s.market_id.clone(),
             up_probability: fair,
             down_probability: 1.0 - fair,
+            base_up_probability: None,
             raw_up_probability: raw,
             raw_down_probability: 1.0 - raw,
             rv_mean: rv.rv_mean,
@@ -184,6 +199,7 @@ impl Pricer for PricingEngine {
             rv_timestamp_ns: rv.timestamp_ns,
             rv_lag_ns: s.timestamp_ns - rv.timestamp_ns,
             pricing_diagnostics,
-        })
+        };
+        Ok(PricingFrame { result, nominal })
     }
 }

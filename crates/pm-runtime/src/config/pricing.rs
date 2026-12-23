@@ -22,6 +22,7 @@ const FIELDS: &[&str] = &[
     "pricingArtifact",
     "modelKind",
     "fhsCalibration",
+    "pricingAdjustments",
     "rvArtifact",
     "factorModels",
 ];
@@ -77,6 +78,12 @@ pub(super) fn read(raw: &mut Value, base: &Path) -> Result<PathBuf> {
 impl RuntimeConfig {
     pub(super) fn resolve_pricing(&mut self, base: &Path) -> Result<()> {
         self.pricing_artifact = base.join(&self.pricing_artifact);
+        if let Some(width) = &mut self.pricing_adjustments.dynamic_width
+            && width.enabled
+            && !width.reference.as_os_str().is_empty()
+        {
+            width.reference = base.join(&width.reference);
+        }
         for run in &mut self.factor_models.runs {
             ensure!(
                 !run.artifact.as_os_str().is_empty(),
@@ -99,6 +106,11 @@ impl RuntimeConfig {
 
     pub(crate) fn validate_pricing(&self) -> Result<()> {
         self.snapshot.validate()?;
+        self.pricing_adjustments.validate()?;
+        ensure!(
+            self.pricing_adjustments.disabled() || self.model_kind == ModelKind::ActivityFhs,
+            "pricingAdjustments requires activity_fhs"
+        );
         self.model_runtime.validate()?;
         self.factors.compile()?;
         self.factor_models.validate()?;

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     config::RuntimeConfig,
-    models::{SnapshotPrice, price_on_tick},
+    models::{SnapshotPrice, Tick, price_on_tick},
     price_to_beat::{PriceToBeatManager, PriceToBeatSource, PriceToBeatState},
     recording::Recorder,
 };
@@ -105,6 +105,7 @@ impl TailSides {
 
 struct Market {
     snapshots: SnapshotAssembler,
+    adjustments: Option<crate::adjustments::MarketAdjustments>,
     strategy: pm_strategies::SelectedStrategy,
     maker: MakerEvents,
     decisions: u64,
@@ -166,10 +167,14 @@ impl Market {
         let SnapshotPrice::Ready(fair) = price_on_tick(
             pricing,
             Some(models),
-            &self.snapshots.instruments.context,
+            &self.snapshots,
             &current,
-            now,
-            false,
+            self.adjustments.as_mut(),
+            Tick {
+                now,
+                refresh: false,
+                market_trigger: false,
+            },
         )?
         else {
             return Ok(None);
@@ -471,6 +476,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         data,
         mut pricing,
         sources: assembly,
+        adjustments,
     } = crate::live::RuntimeInputs::load(&config)?;
     let mut input_health = crate::health::InputHealth::from_config(&data);
     // 恢复旧单前即订阅，启动和预热期间的停止请求也要进入撤单清理。
@@ -580,7 +586,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         let controlling=async {if let Some(c)=&control_config {crate::control::serve(c,control_tx,stop_rx).await} else {std::future::pending::<Result<()>>().await}};
         tokio::pin!(controlling);
         let mut recorder=config.log_dir.as_ref().map(|d|Recorder::start_with_config(d.join("runtime.jsonl"),config.strategy_recording.clone())).transpose()?;
-        if let Some(r)=&recorder {super::auxiliary::record_run(r,&config,&run_id,&pricing,execution.is_some(),&settings)?;}
+        if let Some(r)=&recorder {super::auxiliary::record_run(r,&config,&run_id,&pricing,adjustments.as_ref(),execution.is_some(),&settings)?;}
         let mut transport=recorder.as_ref().map(|r| crate::order_telemetry::TransportRecording::start(r,run_id.clone(),256)).transpose()?;
         let mut public_recording=super::auxiliary::PublicRecording::default();
         let baseline=PredictPriceToBeatSource::default();let mut manager=PriceToBeatManager::default();
@@ -801,6 +807,10 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                         let mut snapshots=assembly.assembler(instrument_map(m,context.strike,now)?)?;
                         snapshots.inherit_price_stream(&history)?;
                         child.snapshots=snapshots;
+                        if adjustments.is_some() {
+                            child.adjustments=adjustments.clone();
+                            child.maker.ladder_quote=None;
+                        }
                         child.maker.checked_account = None;
                     }
                     continue;
@@ -832,7 +842,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                         // 恢复时尚无本轮有效盘口，旧报价不能一直等到首个行情触发。
                         session.sync_quotes(&mut strategy, true)?;
                     }
-                    markets.insert(m.market_id.clone(),Market{snapshots,strategy,maker:MakerEvents::default(),decisions:0,candidates:0,initial_recorded:false});
+                    markets.insert(m.market_id.clone(),Market{snapshots,adjustments:adjustments.clone(),strategy,maker:MakerEvents::default(),decisions:0,candidates:0,initial_recorded:false});
                 }
             }
             let refresh=last_model_tick.elapsed()>=Duration::from_millis(100);if refresh{last_model_tick=Instant::now();}
@@ -877,8 +887,8 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     continue;
                 };
                 let mut price = || price_on_tick(
-                    &mut pricing, predictions.as_ref(), &child.snapshots.instruments.context,
-                    &snapshot, now, refresh,
+                    &mut pricing, predictions.as_ref(), &child.snapshots,
+                    &snapshot, child.adjustments.as_mut(), Tick {now, refresh, market_trigger},
                 );
                 let previous_until = child.maker.ladder_quote.as_ref().map(|q| q.rest_until);
                 let mut result = if ladder && !tail_recheck {
@@ -1402,6 +1412,7 @@ mod tests {
         let mut c = common::context(0.995, 0.995);
         let t = c.market.timestamp_ns;
         let mut child = Market {
+            adjustments: None,
             snapshots: assembly.assembler(instrument_map(&venue, c.market.strike, t)?)?,
             strategy: pm_strategies::create_strategy(pm_strategies::TAIL_V2, None)?,
             maker: MakerEvents::default(),

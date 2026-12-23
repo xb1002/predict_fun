@@ -91,6 +91,7 @@ fn quote(
             bid,
             ask,
             obi: None,
+            total_qty: None,
         }),
         raw_payload: json!({"bid":bid,"ask":ask}),
     }

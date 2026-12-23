@@ -1,3 +1,4 @@
+use crate::adjustments::DepthFilter;
 use anyhow::{Result, ensure};
 use pm_contracts::QuoteEvent;
 use std::collections::VecDeque;
@@ -20,6 +21,7 @@ pub struct Bbo {
     pub visible: i64,
     pub received: i64,
     pub obi: Option<f32>,
+    total_qty: Option<f64>,
     mid: f64,
     source: i64,
 }
@@ -37,6 +39,7 @@ pub struct PricingPriceStream {
     config: PricingConfig,
     bbo: VecDeque<Bbo>,
     latest_spot: Option<Bbo>,
+    depth: Option<DepthFilter>,
 }
 
 pub struct PricingInputSnapshot {
@@ -79,7 +82,14 @@ impl PricingPriceStream {
             config,
             bbo: VecDeque::new(),
             latest_spot: None,
+            depth: None,
         })
+    }
+    pub fn enable_depth_filter(&mut self, start_ns: i64, half_life_ms: u64) {
+        self.depth = (half_life_ms > 0).then(|| DepthFilter::new(start_ns, half_life_ms));
+    }
+    pub fn smoothed_obi(&self, at: i64) -> Option<f64> {
+        self.depth.as_ref()?.value(at)
     }
     pub fn inherit_history(&mut self, other: &Self) -> Result<()> {
         ensure!(
@@ -90,6 +100,11 @@ impl PricingPriceStream {
         );
         self.bbo.clone_from(&other.bbo);
         self.latest_spot.clone_from(&other.latest_spot);
+        if let Some(filter) = &mut self.depth {
+            for bbo in &self.bbo {
+                filter.observe(bbo.received, bbo.obi, bbo.total_qty);
+            }
+        }
         Ok(())
     }
     pub fn current(
@@ -141,6 +156,7 @@ impl PricingPriceStream {
             received,
             mid: (quote.bid + quote.ask) / 2.0,
             obi: quote.obi,
+            total_qty: quote.total_qty,
             source: quote.envelope.ts_event_ns,
         };
         if self
@@ -149,6 +165,9 @@ impl PricingPriceStream {
             .is_some_and(|old| sample.received < old.received || sample.visible < old.visible)
         {
             return Ok(false);
+        }
+        if let Some(filter) = &mut self.depth {
+            filter.observe(received, sample.obi, sample.total_qty);
         }
         self.latest_spot = Some(sample.clone());
         if self.bbo.back().is_none_or(|b| sample.visible >= b.visible) {
@@ -199,6 +218,7 @@ mod tests {
                 received,
                 source,
                 obi: None,
+                total_qty: None,
                 mid: 40_000.,
             });
             let s = feed.snapshot(1101);

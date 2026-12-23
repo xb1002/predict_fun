@@ -10,11 +10,16 @@ use pm_nautilus::{
 pub struct PricingAssembly {
     snapshot: SnapshotConfig,
     policy: BookQuotePolicy,
+    depth_half_life_ms: u64,
 }
 impl PricingAssembly {
     pub fn for_runtime(config: &crate::config::RuntimeConfig) -> Self {
         Self {
             snapshot: config.snapshot_config(),
+            depth_half_life_ms: config
+                .pricing_adjustments
+                .spot()
+                .map_or(0, |s| s.depth_half_life_ms),
             policy: if config.strategy_name == pm_strategies::TAIL_V2 {
                 BookQuotePolicy::PredictOneSided
             } else {
@@ -29,7 +34,10 @@ impl PricingAssembly {
         1
     }
     pub fn assembler(&self, market: InstrumentMap) -> Result<SnapshotAssembler> {
-        SnapshotAssembler::with_book_policy(market, self.snapshot.clone(), self.policy)
+        let mut snapshots =
+            SnapshotAssembler::with_book_policy(market, self.snapshot.clone(), self.policy)?;
+        snapshots.enable_depth_filter(self.depth_half_life_ms);
+        Ok(snapshots)
     }
     pub fn validate_requirements(
         &self,

@@ -1,8 +1,9 @@
+use crate::adjustments::MarketAdjustments;
 use crate::config::{ModelKind, RuntimeConfig};
 use crate::factor_models::{PricingModels, width};
 use crate::pricing_sources::PricingAssembly;
 use anyhow::{Context, Result, ensure};
-use pm_contracts::{MarketContext, MarketSnapshot, Pricer, PricingResult};
+use pm_contracts::{MarketSnapshot, PricingResult};
 use pm_models::{
     activity_fhs::ActivityFhsArtifact,
     engine::{PricingArtifact, PricingEngine},
@@ -10,6 +11,7 @@ use pm_models::{
     lightgbm::LightGbm,
     rv::{FastRvRuntime, RvArtifact},
 };
+use pm_nautilus::snapshot::SnapshotAssembler;
 
 pub fn load(config: &RuntimeConfig) -> Result<PricingEngine> {
     Ok(load_with_sources(config)?.0)
@@ -131,40 +133,63 @@ pub(crate) enum SnapshotPrice {
     Unavailable(&'static str),
 }
 
+pub(crate) struct Tick {
+    pub now: i64,
+    pub refresh: bool,
+    pub market_trigger: bool,
+}
+
 /// 行情循环提供刷新时机。模型按快照时间取值，按当前时间报告不可用原因。
 pub(crate) fn price_on_tick(
     pricing: &mut PricingEngine,
     models: Option<&PricingModels>,
-    market: &MarketContext,
+    snapshots: &SnapshotAssembler,
     snapshot: &MarketSnapshot,
-    now: i64,
-    refresh: bool,
+    adjustments: Option<&mut MarketAdjustments>,
+    Tick {
+        now,
+        refresh,
+        market_trigger,
+    }: Tick,
 ) -> Result<SnapshotPrice> {
     use SnapshotPrice::{Ready, Unavailable};
     if refresh && models.is_none_or(|m| m.rv_run.is_none()) {
         pricing.update_prediction(pricing.prediction_horizon_seconds(snapshot))?;
     }
-    let Some(models) = models else {
-        return Ok(if pricing.can_price_snapshot(snapshot) {
-            Ready(pricing.price(snapshot)?)
-        } else {
-            Unavailable("model_not_ready_or_stale")
-        });
+    let mut frame = if let Some(models) = models {
+        models.request_rv(
+            &snapshots.instruments.context,
+            pricing.prediction_horizon_seconds(snapshot),
+        )?;
+        if !models.prepare(pricing, snapshot)? {
+            return Ok(Unavailable(
+                models
+                    .unavailable_reason(now)
+                    .unwrap_or("model_not_ready_or_stale"),
+            ));
+        }
+        let Some(frame) = models.try_frame(pricing, snapshot)? else {
+            return Ok(Unavailable(
+                models
+                    .unavailable_reason(now)
+                    .unwrap_or("factor_model_input_unavailable"),
+            ));
+        };
+        frame
+    } else if pricing.can_price_snapshot(snapshot) {
+        pricing.price_frame(snapshot)?
+    } else {
+        return Ok(Unavailable("model_not_ready_or_stale"));
     };
-    models.request_rv(market, pricing.prediction_horizon_seconds(snapshot))?;
-    if !models.prepare(pricing, snapshot)? {
-        return Ok(Unavailable(
-            models
-                .unavailable_reason(now)
-                .unwrap_or("model_not_ready_or_stale"),
-        ));
+    // RV 发布代次校验通过后才推进本场状态，交给 Maker 缓存的已经是最终价。
+    if let Some(state) = adjustments {
+        state.apply(
+            &pricing.pricing_artifact,
+            &mut frame,
+            snapshot,
+            snapshots.price_stream(),
+            market_trigger,
+        )?;
     }
-    Ok(match models.try_price(pricing, snapshot)? {
-        Some(price) => Ready(price),
-        None => Unavailable(
-            models
-                .unavailable_reason(now)
-                .unwrap_or("factor_model_input_unavailable"),
-        ),
-    })
+    Ok(Ready(frame.result))
 }

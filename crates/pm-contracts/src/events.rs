@@ -77,6 +77,9 @@ pub struct QuoteEvent {
     pub ask: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obi: Option<f32>,
+    /// 现货买一和卖一的数量之和，供按深度平滑 OBI。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_qty: Option<f64>,
 }
 
 impl Validate for QuoteEvent {
@@ -84,6 +87,9 @@ impl Validate for QuoteEvent {
         require_kind(&self.envelope, EventKind::Quote)?;
         non_empty(&self.instrument_id, "instrument_id")?;
         non_negative(self.bid, "bid")?;
+        if let Some(qty) = self.total_qty {
+            positive(qty, "total_qty")?;
+        }
         non_negative(self.ask, "ask")
     }
 }

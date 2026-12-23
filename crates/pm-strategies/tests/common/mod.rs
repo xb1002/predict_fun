@@ -37,6 +37,7 @@ pub fn context(up: f64, raw_up: f64) -> DecisionContext {
             market_id: "market".into(),
             up_probability: up,
             down_probability: 1.0 - up,
+            base_up_probability: None,
             raw_up_probability: raw_up,
             raw_down_probability: 1.0 - raw_up,
             rv_mean: 1e-8,
