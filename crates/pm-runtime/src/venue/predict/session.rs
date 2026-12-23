@@ -31,6 +31,15 @@ mod recovery_tests;
 pub(super) const INSUFFICIENT_COLLATERAL: &str =
     "predict_validation:create_order_insufficient_collateral_balance";
 
+struct PreparingQuote {
+    market_id: String,
+    side: OrderSide,
+    outcome: Outcome,
+    quantity: f64,
+    post_only: bool,
+    tail_price: Option<f64>,
+}
+
 pub struct Session {
     requests: tokio::task::JoinSet<requests::Response>,
     ladder: Option<requests::LadderQueue>,
@@ -53,7 +62,7 @@ pub struct Session {
     pub markets: BTreeMap<String, ExecutionMarket>,
     instruments: BTreeMap<String, std::sync::Arc<PredictMarket>>,
     preparing: std::collections::BTreeSet<String>,
-    preparing_quotes: BTreeMap<String, (String, OrderSide, Outcome, f64)>,
+    preparing_quotes: BTreeMap<String, PreparingQuote>,
     sequence: u64,
     last_refresh: Instant,
     maker_balance_rejected_at: Option<Instant>,
@@ -2178,9 +2187,9 @@ impl Session {
                 }
             }
         }
-        for (m, side, outcome, _) in self.preparing_quotes.values() {
-            if m == market && *side == OrderSide::Buy {
-                add(*outcome);
+        for q in self.preparing_quotes.values() {
+            if q.market_id == market && q.side == OrderSide::Buy {
+                add(q.outcome);
             }
         }
         let now = Instant::now();
@@ -3329,11 +3338,19 @@ impl Session {
             now,
         )?;
         // 准备中的买单尚未入账，须和对账发现的挂单相加，不能只取两者较大值。
-        for (id, side, outcome, quantity) in self.preparing_quotes.values() {
-            if id == &market.market_id && *side == OrderSide::Buy {
-                match outcome {
-                    Outcome::Yes => snapshot.pending_yes_qty += quantity,
-                    Outcome::No => snapshot.pending_no_qty += quantity,
+        for q in self
+            .preparing_quotes
+            .values()
+            .filter(|q| q.side == OrderSide::Buy)
+        {
+            // 准备中的 tail_v2 两路订单共享全账户余额，派发后由账本接管预留。
+            if let Some(price) = q.tail_price {
+                snapshot.free_collateral = (snapshot.free_collateral - price * q.quantity).max(0.);
+            }
+            if q.market_id == market.market_id {
+                match q.outcome {
+                    Outcome::Yes => snapshot.pending_yes_qty += q.quantity,
+                    Outcome::No => snapshot.pending_no_qty += q.quantity,
                 }
             }
         }
@@ -3543,7 +3560,7 @@ impl Session {
 
     pub async fn cancel_market(&mut self, market_id: &str) -> Result<Vec<OrderUpdate>> {
         self.preparing_quotes
-            .retain(|_, (market, ..)| market != market_id);
+            .retain(|_, q| q.market_id != market_id);
         let ids: Vec<_> = self
             .assembly
             .state

@@ -936,11 +936,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 };
                 if let SelectedStrategy::TailV2(s) = &child.strategy {
                     if let Some(session) = &mut execution {
-                        if !s.entry_confirmed {
-                            session.expire_preparing(id);
-                        } else if let Some(client_id) = s.moved_maker(&context.market) {
-                            session.expire_preparing_quote(client_id);
-                        }
+                        session.recheck_tail_quotes(s, &context);
                     }
                     if let Some(side) = s.locked_side(id) {
                         sides.remember(side_file.as_deref(), &context.market, side)?;
@@ -1351,8 +1347,8 @@ mod tests {
         let start = common::context(0.995, 0.995).market.timestamp_ns;
         for (ms, spot, ask, fair, count) in [
             (0, 100_049., 0.99, 0.995, 0),
-            (1, 100_050., 0.99, 0.995, 1),
-            (2, 100_050., 0.98, 0.995, 2),
+            (1, 100_050., 0.99, 0.995, 2),
+            (2, 100_050., 0.98, 0.995, 3),
             (3, 100_051., 0.98, 0.994, 0),
         ] {
             let t = start + ms * 1_000_000;

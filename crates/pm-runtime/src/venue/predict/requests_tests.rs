@@ -2399,7 +2399,7 @@ async fn tail_maker_bid_move_withdraws_only_an_undispatched_ticket() {
         let pm_strategies::SelectedStrategy::TailV2(tail) = &strategy else {
             unreachable!()
         };
-        s.expire_preparing_quote(tail.moved_maker(&c.market).unwrap());
+        s.recheck_tail_quotes(tail, &c);
         s.sync_quotes(&mut strategy, false).unwrap();
         s.dispatch_ladder(|_| Some((i64::MAX, usize::MAX))).unwrap();
         let updates = s.poll().await.unwrap();
@@ -2423,10 +2423,16 @@ async fn tail_maker_bid_move_withdraws_only_an_undispatched_ticket() {
 }
 
 #[tokio::test]
-async fn tail_v2_prepares_one_price_capped_batch_and_never_sends_an_expired_ticket() {
+async fn tail_v2_dispatches_a_separate_maker_and_ioc_batch_and_expires_both() {
     use pm_contracts::Strategy;
 
-    for (expire, deadline) in [(false, i64::MAX), (true, i64::MAX), (false, 0)] {
+    for (expire, deadline, held_post_only) in [
+        (false, i64::MAX, None),
+        (false, i64::MAX, Some(true)),
+        (false, i64::MAX, Some(false)),
+        (true, i64::MAX, None),
+        (false, 0, None),
+    ] {
         let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
         let server = server(&mut s).await;
         s.enable_ladder();
@@ -2435,6 +2441,14 @@ async fn tail_v2_prepares_one_price_capped_batch_and_never_sends_an_expired_tick
         s.account.collateral = integer("50000000000000000000").unwrap();
         s.account.recompute_available(&s.assembly.state).unwrap();
         let (_, market) = intent(&s, "456", 10.);
+        let metadata = serde_json::from_value(json!({
+            "market_id":"456","slug":"btc","category_id":"1","start_ns":market.start_ns,
+            "expiry_ns":market.expiry_ns,"yes_id":"yes-456","no_id":"no-456",
+            "price_feed_id":1,"symbol":"btc","decimal_precision":2,"trading_enabled":true
+        }))
+        .unwrap();
+        s.start_prepare_market(&metadata).unwrap();
+        until(&mut s, |s| s.requests.is_empty()).await;
         let mut c = common::context(0.995, 0.995);
         c.market.market_id = market.market_id.clone();
         c.market.yes_instrument_id = market.yes_instrument_id.clone();
@@ -2446,20 +2460,27 @@ async fn tail_v2_prepares_one_price_capped_batch_and_never_sends_an_expired_tick
         c.market.min_order_quantity = Some(0.01);
         let mut strategy = pm_strategies::create_strategy(pm_strategies::TAIL_V2, None).unwrap();
         let orders = strategy.decide(&c).unwrap();
-        assert_eq!(orders.len(), 3);
+        assert_eq!(orders.len(), 4);
+        assert!(orders[3].post_only);
         for order in &orders {
             let (id, denial) = s.start_submit(order, &market).unwrap();
             assert!(denial.is_none());
             strategy.register_order(&id, order).unwrap();
         }
-        assert_eq!(s.inflight_counts("456"), [3, 0]);
+        assert_eq!(s.inflight_counts("456"), [4, 0]);
+        let reserved = orders
+            .iter()
+            .map(|o| o.limit_price.unwrap() * o.quantity)
+            .sum::<f64>();
+        let before = s.snapshot(&market, pm_market_data::time::now_ns()).unwrap();
+        common::approx(before.free_collateral, s.account.free_collateral - reserved);
         if expire {
             s.expire_preparing("456");
         }
         let replies = until(&mut s, |s| s.requests.is_empty()).await;
         assert_eq!(server.state.books.load(Ordering::SeqCst), 0);
         if expire {
-            assert_eq!(replies.len(), 3);
+            assert_eq!(replies.len(), 4);
             assert!(
                 replies
                     .iter()
@@ -2468,13 +2489,38 @@ async fn tail_v2_prepares_one_price_capped_batch_and_never_sends_an_expired_tick
             assert_eq!(s.inflight_counts("456"), [0, 0]);
         } else {
             assert!(replies.is_empty());
-            assert_eq!(s.ladder.as_ref().unwrap().ready.len(), 3);
+            assert_eq!(s.ladder.as_ref().unwrap().ready.len(), 4);
+        }
+        if let Some(post_only) = held_post_only {
+            // 模拟其中一笔仍在签名。另一通道可发出，IOC 子单仍须成批派发。
+            let queue = &mut s.ladder.as_mut().unwrap().ready;
+            let id = queue
+                .iter()
+                .find(|(_, q)| q.intent.post_only == post_only)
+                .unwrap()
+                .0
+                .clone();
+            let held = queue.remove(&id).unwrap();
+            s.dispatch_ladder(|_| Some((deadline, usize::MAX))).unwrap();
+            until(&mut s, |s| s.requests.is_empty()).await;
+            assert_eq!(
+                server.state.submits.load(Ordering::SeqCst),
+                usize::from(!post_only)
+            );
+            assert_eq!(
+                server.state.batches.load(Ordering::SeqCst),
+                usize::from(post_only)
+            );
+            s.ladder.as_mut().unwrap().ready.insert(id, held);
         }
         // 签名完成后，新单的派发期限也可能已经过去。
         s.dispatch_ladder(|_| Some((deadline, usize::MAX))).unwrap();
         until(&mut s, |s| s.requests.is_empty()).await;
-        assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
         let sent = !expire && deadline > 0;
+        assert_eq!(
+            server.state.submits.load(Ordering::SeqCst),
+            usize::from(sent)
+        );
         assert_eq!(
             server.state.batches.load(Ordering::SeqCst),
             usize::from(sent)
@@ -2482,8 +2528,13 @@ async fn tail_v2_prepares_one_price_capped_batch_and_never_sends_an_expired_tick
         if !sent {
             assert_eq!(s.inflight_counts("456"), [0, 0]);
         } else {
-            let data = server.state.payloads.lock().unwrap();
+            let payloads = server.state.payloads.lock().unwrap();
+            let data: Vec<_> = payloads
+                .iter()
+                .filter(|p| p["strategy"] == "MARKET")
+                .collect();
             assert_eq!(data.len(), 3);
+            assert!(payloads.iter().any(|p| p["data"]["isPostOnly"] == true));
             for (i, order) in data.iter().enumerate() {
                 assert_eq!(
                     order["pricePerShare"],
@@ -2493,7 +2544,8 @@ async fn tail_v2_prepares_one_price_capped_batch_and_never_sends_an_expired_tick
             assert_eq!(data[1]["order"]["makerAmount"], "2175600000000000000");
             assert_eq!(data[1]["order"]["takerAmount"], "2220000000000000000");
             let snapshot = s.snapshot(&market, pm_market_data::time::now_ns()).unwrap();
-            common::approx(snapshot.pending_yes_qty, 14.44);
+            common::approx(snapshot.pending_yes_qty, 14.44 + orders[3].quantity);
+            common::approx(snapshot.free_collateral, before.free_collateral);
             assert!(strategy.decide(&c).unwrap().is_empty());
         }
     }

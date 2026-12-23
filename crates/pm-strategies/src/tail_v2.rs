@@ -138,6 +138,32 @@ impl TailV2Config {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct IocOrder {
+    quantity: f64,
+    filled: f64,
+}
+
+// 旧快照只有 IOC 编号，未知余量留在账户占用里，等整批终结后再发下一批。
+fn deserialize_ioc<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, IocOrder>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Orders {
+        Current(BTreeMap<String, IocOrder>),
+        Legacy(BTreeSet<String>),
+    }
+    Ok(match Orders::deserialize(d)? {
+        Orders::Current(orders) => orders,
+        Orders::Legacy(ids) => ids
+            .into_iter()
+            .map(|id| (id, IocOrder::default()))
+            .collect(),
+    })
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TailMarket {
@@ -151,7 +177,8 @@ struct TailMarket {
     #[serde(default)]
     last_cancel_ns: i64,
     late_fill: bool,
-    ioc: BTreeSet<String>,
+    #[serde(deserialize_with = "deserialize_ioc")]
+    ioc: BTreeMap<String, IocOrder>,
 }
 
 impl TailMarket {
@@ -164,7 +191,7 @@ impl TailMarket {
             replacement_target: None,
             last_cancel_ns: 0,
             late_fill: false,
-            ioc: BTreeSet::new(),
+            ioc: BTreeMap::new(),
         }
     }
 
@@ -206,20 +233,19 @@ impl TailMarket {
             .all(|qty| qty == 0.)
     }
 
-    // 换价中的两笔挂单按较大的一笔复核。外部挂单按已买入计入每档目标。
-    fn exposure(&self, e: &ExecutionSnapshot) -> (f64, f64) {
+    // 两路共享持仓、回滚风险和外部挂单。本地未成交量只占资金，不重复占用对方的份数。
+    fn held(&self, e: &ExecutionSnapshot) -> f64 {
         let (position, pending) = match self.side {
             Outcome::Yes => (e.yes_position_qty + e.rollback_yes_qty, e.pending_yes_qty),
             Outcome::No => (e.no_position_qty + e.rollback_no_qty, e.pending_no_qty),
         };
-        let local: f64 = self.makers.iter().map(MakerOrder::remaining).sum();
-        let held = position + (pending - local).max(0.);
-        let largest = self
-            .makers
-            .iter()
-            .map(MakerOrder::remaining)
-            .fold(0., f64::max);
-        (held, held + largest)
+        let makers = self.makers.iter().map(MakerOrder::remaining).sum::<f64>();
+        let takers = self
+            .ioc
+            .values()
+            .map(|o| (o.quantity - o.filled).max(0.))
+            .sum::<f64>();
+        position + (pending - makers - takers).max(0.)
     }
 
     // 首挂和签名后复核共用同一个目标价。换价时仅有一笔已确认的旧单。
@@ -249,7 +275,8 @@ impl TailMarket {
                 if external > old.price + EPS {
                     external
                 } else if external > 0. && old.price - external + EPS >= 2. * tick {
-                    ((external / tick).round() + 1.) * tick
+                    // Predict 按十进制字符串校验精度，消除浮点加价的尾数。
+                    ((external + tick) * 10000.).round() / 10000.
                 } else {
                     return None;
                 }
@@ -281,10 +308,16 @@ impl Validate for TailV2State {
                         None => market.makers.iter().filter(|o| !o.retiring).count() <= 1,
                     }
                     && market.ioc.len() <= 5
-                    && !market.ioc.contains("")
+                    && !market.ioc.contains_key("")
+                    && market.ioc.values().all(|o| {
+                        o.quantity.is_finite()
+                            && o.quantity >= 0.
+                            && o.filled.is_finite()
+                            && o.filled >= 0.
+                    })
                     && market
                         .all_makers()
-                        .all(|o| !market.ioc.contains(&o.client_order_id)),
+                        .all(|o| !market.ioc.contains_key(&o.client_order_id)),
                 "tail_v2_markets",
                 "订单或挂单额度无效",
             )?;
@@ -372,6 +405,20 @@ impl TailV2Strategy {
         .then_some(order.client_order_id.as_str())
     }
 
+    /// 即使仍可挂单，卖一消失或该档已买足也要单独拦住未派发的 IOC。
+    pub fn can_dispatch_ioc(&self, ctx: &DecisionContext, price: f64) -> bool {
+        let Some(market) = self.state.tail_v2_markets.get(&ctx.market.market_id) else {
+            return false;
+        };
+        let (ask, fair) = match market.side {
+            Outcome::Yes => (ctx.market.yes_ask, ctx.pricing.up_probability),
+            Outcome::No => (ctx.market.no_ask, ctx.pricing.down_probability),
+        };
+        ask > 0.
+            && ask <= price
+            && market.held(&ctx.execution) + EPS < self.config.target(fair, price)
+    }
+
     /// 仅为复核已有挂单放宽盘口门禁，新单仍按原时限检查。
     pub fn snapshot_limits_ns(&self, market: &str) -> (i64, i64) {
         if self.has_resting_maker(market) {
@@ -456,7 +503,7 @@ impl TailV2Strategy {
             .get_mut(&intent.market_id)
             .unwrap();
         check(
-            !market.ioc.contains(id) && !market.all_makers().any(|o| o.client_order_id == id),
+            !market.ioc.contains_key(id) && !market.all_makers().any(|o| o.client_order_id == id),
             "client_order_id",
             "不能重复",
         )?;
@@ -488,8 +535,24 @@ impl TailV2Strategy {
             }
             market.makers.push(order);
         } else {
-            check(market.ioc.len() < 5, "ioc", "同一批最多 5 单")?;
-            market.ioc.insert(id.into());
+            let total = market.ioc.values().map(|o| o.quantity).sum::<f64>() + intent.quantity;
+            check(
+                if replay {
+                    market.ioc.len() < 5
+                } else {
+                    market.ioc.len() < self.config.max_orders_per_batch
+                        && total <= self.config.max_taker_batch_quantity + EPS
+                },
+                "ioc",
+                "超过单批笔数或份数上限",
+            )?;
+            market.ioc.insert(
+                id.into(),
+                IocOrder {
+                    quantity: intent.quantity,
+                    filled: 0.,
+                },
+            );
         }
         Ok(())
     }
@@ -498,14 +561,18 @@ impl TailV2Strategy {
         let Some(m) = self.state.tail_v2_markets.get_mut(&u.market_id) else {
             return Ok(false);
         };
-        if m.ioc.contains(&u.client_order_id) {
+        if let Some(order) = m.ioc.get_mut(&u.client_order_id) {
             if matches!(
                 u.status,
                 OrderEventStatus::Submitted
                     | OrderEventStatus::Accepted
                     | OrderEventStatus::PartiallyFilled
             ) {
-                return Ok(false);
+                let previous = order.filled;
+                if u.fill_correction.is_some() || u.filled_quantity > previous {
+                    order.filled = u.filled_quantity;
+                }
+                return Ok((order.filled - previous).abs() > EPS);
             }
             m.ioc.remove(&u.client_order_id);
             return Ok(m.ioc.is_empty()
@@ -541,8 +608,10 @@ impl TailV2Strategy {
             && let [old, new] = m.makers.as_mut_slice()
         {
             if i == 1 && (new.acknowledged || filled) {
-                retire(old, &mut self.withdrawal, "replacement_accepted", None);
-                m.maker_target = target;
+                if !new.retiring || filled {
+                    retire(old, &mut self.withdrawal, "replacement_accepted", None);
+                    m.maker_target = target;
+                }
                 m.replacement_target = None;
             } else if i == 0 && filled {
                 retire(new, &mut self.withdrawal, "original_maker_filled", None);
@@ -576,25 +645,26 @@ impl TailV2Strategy {
                 .state
                 .tail_v2_markets
                 .get(&e.market_id)
-                .is_none_or(|m| {
-                    !m.opposite_fill(e) && m.exposure(e).1 <= self.config.hard_cap() + EPS
-                })
+                .is_none_or(|m| !m.opposite_fill(e) && m.held(e) + EPS < self.config.hard_cap())
     }
 
     pub fn recheck_limits(&mut self, e: &ExecutionSnapshot) {
         let Some(m) = self.state.tail_v2_markets.get_mut(&e.market_id) else {
             return;
         };
-        let (held, used) = m.exposure(e);
+        let held = m.held(e);
         let opposite_fill = m.opposite_fill(e);
-        // 后续 IOC 可按更高概率加仓，只有旧挂单的迟到成交才触发原目标复核。
         let late_fill = std::mem::take(&mut m.late_fill);
-        for order in &mut m.makers {
+        for (i, order) in m.makers.iter_mut().enumerate() {
+            let target = if i == 1 {
+                m.replacement_target.unwrap_or(m.maker_target)
+            } else {
+                m.maker_target
+            };
             if !e.opening_allowed
                 || self.config.execution_mode == ExecutionMode::Taker
                 || opposite_fill
-                || used > self.config.hard_cap() + EPS
-                || (late_fill && held + order.remaining() > m.maker_target + EPS)
+                || (late_fill && held + order.remaining() > target + EPS)
             {
                 retire(
                     order,
@@ -602,6 +672,8 @@ impl TailV2Strategy {
                     "position_or_account_risk",
                     None,
                 );
+            } else if held + EPS >= target.min(self.config.hard_cap()) {
+                retire(order, &mut self.withdrawal, "target_reached", None);
             }
         }
     }
@@ -757,31 +829,18 @@ impl TailV2Strategy {
             .entry(m.market_id.clone())
             .or_insert_with(|| TailMarket::new(side));
         market.side = side;
-        if !market.ioc.is_empty() {
-            self.entry_confirmed = can_take;
-            self.last_no_trade_reason = Some("tail_ioc_pending");
-            return Ok(vec![]);
-        }
-
-        let (mut held, used) = market.exposure(e);
-        let mut room = cfg.hard_cap() - used;
-        let mut batch_remaining = cfg.max_taker_batch_quantity;
-        let same = market.makers.iter().find(|o| !o.retiring);
-        let reserved = same.map_or(0., MakerOrder::remaining);
-        let maker_price = market.maker_price(m, &market.makers);
+        let held = market.held(e);
+        let mut batch_qty = 0.;
         let mut collateral = e.free_collateral;
         let mut intents = Vec::new();
         let mut plan = |price: f64, taker: bool| {
-            let available = shares(
-                (cfg.target(fair, price) - held - if taker { reserved } else { 0. })
-                    .min(if taker { room } else { room + reserved })
-                    .min(if taker {
-                        batch_remaining
-                    } else {
-                        cfg.max_maker_order_quantity
-                    })
-                    .min(collateral / price),
-            );
+            let remaining = cfg.target(fair, price) - held;
+            let quantity = if taker {
+                remaining.min(cfg.max_taker_batch_quantity) - batch_qty
+            } else {
+                remaining.min(cfg.max_maker_order_quantity)
+            };
+            let available = shares(quantity.min(collateral / price));
             if available <= 0. || !available.is_finite() {
                 return None;
             }
@@ -805,14 +864,12 @@ impl TailV2Strategy {
                 intent.order_kind = OrderKind::Market;
                 intent.time_in_force = TimeInForce::Ioc;
                 intent.post_only = false;
-                batch_remaining -= qty;
+                batch_qty += qty;
             }
-            held += qty;
-            room -= qty;
             collateral -= qty * price;
             Some(intent)
         };
-        if can_take {
+        if can_take && market.ioc.is_empty() {
             for cent in ((cfg.max_multiplier_price * 100.).round() as u32..=99).rev() {
                 let price = f64::from(cent) / 100.;
                 if price < ask || intents.len() == cfg.max_orders_per_batch {
@@ -823,9 +880,8 @@ impl TailV2Strategy {
                 }
             }
         }
-        if intents.is_empty()
-            && can_make
-            && let Some(price) = maker_price
+        if can_make
+            && let Some(price) = market.maker_price(m, &market.makers)
             && let Some(order) = plan(price, false)
         {
             intents.push(order);

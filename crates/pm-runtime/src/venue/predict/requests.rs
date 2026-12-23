@@ -224,12 +224,16 @@ impl Session {
         if managed_quote(&intent) {
             self.preparing_quotes.insert(
                 id.clone(),
-                (
-                    intent.market_id.clone(),
-                    intent.side,
-                    intent.outcome,
-                    intent.quantity,
-                ),
+                PreparingQuote {
+                    market_id: intent.market_id.clone(),
+                    side: intent.side,
+                    outcome: intent.outcome,
+                    quantity: intent.quantity,
+                    post_only: intent.post_only,
+                    tail_price: intent
+                        .limit_price
+                        .filter(|_| intent.reason == pm_strategies::TAIL_V2),
+                },
             );
         }
         self.requests.spawn(async move {
@@ -326,12 +330,28 @@ impl Session {
 
     // 只撤回未入账的 ticket。已派发的 MARKET IOC 仍需等待真实终态。
     pub(crate) fn expire_preparing(&mut self, market: &str) {
-        self.preparing_quotes.retain(|_, (id, ..)| id != market);
+        self.preparing_quotes.retain(|_, q| q.market_id != market);
     }
 
     // 已派发的单不在准备表中，等待接单回执时也不会被盘口变动撤掉。
-    pub(crate) fn expire_preparing_quote(&mut self, id: &str) {
-        self.preparing_quotes.remove(id);
+    pub(crate) fn recheck_tail_quotes(
+        &mut self,
+        strategy: &pm_strategies::TailV2Strategy,
+        context: &pm_contracts::DecisionContext,
+    ) {
+        let moved = strategy.moved_maker(&context.market);
+        self.preparing_quotes.retain(|id, q| {
+            if q.market_id != context.market.market_id {
+                return true;
+            }
+            strategy.entry_confirmed
+                && if q.post_only {
+                    moved != Some(id.as_str())
+                } else {
+                    q.tail_price
+                        .is_some_and(|price| strategy.can_dispatch_ioc(context, price))
+                }
+        });
     }
 
     pub(crate) fn has_prepared_quotes(&self) -> bool {
@@ -349,7 +369,8 @@ impl Session {
         if queue.ready.is_empty() {
             return Ok(());
         }
-        let mut groups = BTreeMap::<String, Vec<_>>::new();
+        // 同场 IOC 先分配资金，两个通道只等待各自批次的签名。
+        let mut groups = BTreeMap::<(String, bool), Vec<_>>::new();
         let mut updates = Vec::new();
         for (id, quote) in std::mem::take(&mut queue.ready) {
             if !self.preparing_quotes.contains_key(&id) {
@@ -357,18 +378,20 @@ impl Session {
                 continue;
             }
             groups
-                .entry(quote.intent.market_id.clone())
+                .entry((quote.intent.market_id.clone(), quote.intent.post_only))
                 .or_default()
                 .push((id, quote));
         }
-        for (market, mut quotes) in groups {
+        let mut budget = self.rest.limits.submit_capacity();
+        for ((market, post_only), mut quotes) in groups {
             let limits = gate(&market);
             // 同一轮的异步准备可乱序完成，按原报价顺序一次发送，不为凑批另设定时器。
             if limits.is_some()
-                && self
-                    .preparing_quotes
-                    .iter()
-                    .any(|(id, (m, ..))| *m == market && !quotes.iter().any(|(k, _)| k == id))
+                && self.preparing_quotes.iter().any(|(id, q)| {
+                    q.market_id == market
+                        && q.post_only == post_only
+                        && !quotes.iter().any(|(k, _)| k == id)
+                })
             {
                 self.ladder.as_mut().unwrap().ready.extend(quotes);
                 continue;
@@ -381,7 +404,6 @@ impl Session {
             let mut counts = self.inflight_counts(&market);
             let mut batch = Vec::new();
             let mut received = None;
-            let budget = self.rest.limits.submit_capacity();
             for (id, q) in quotes {
                 let side = usize::from(q.intent.outcome == Outcome::No);
                 let blocked = if self.closing || pm_market_data::time::now_ns() >= deadline {
@@ -411,6 +433,7 @@ impl Session {
                     received = received.or(stamp);
                 }
             }
+            budget -= batch.len();
             self.send_orders(batch, received, Some(deadline));
         }
         self.ladder.as_mut().unwrap().updates.extend(updates);

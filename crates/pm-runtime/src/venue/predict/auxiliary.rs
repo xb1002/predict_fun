@@ -341,8 +341,16 @@ mod tests {
         use pm_market_data::sources::{order_book::OrderBooks, predict};
         let m: PredictMarket = serde_json::from_value(json!({"slug":"sample","market_id":"123","category_id":"456","start_ns":1_000_000_000i64,"expiry_ns":301_000_000_000i64,"yes_id":"yes","no_id":"no","price_feed_id":1,"symbol":"btcusdt","decimal_precision":2,"trading_enabled":true})).unwrap();
         for (bids, asks, expected) in [
-            (json!([[0.99, 2]]), json!([]), Some((0.99, 0., 0., 0.01))),
-            (json!([]), json!([[0.98, 2]]), Some((0., 0.98, 0.02, 0.))),
+            (
+                json!([[0.99, 2], [0.91, 8]]),
+                json!([]),
+                Some((0.99, 0., 0., 0.01)),
+            ),
+            (
+                json!([]),
+                json!([[0.98, 2], [0.99, 8]]),
+                Some((0., 0.98, 0.02, 0.)),
+            ),
             (json!([]), json!([]), None),
         ] {
             for name in [pm_strategies::TAIL_V2, pm_strategies::SYMMETRIC_MAKER_V2] {
@@ -399,6 +407,12 @@ mod tests {
                     if tail { expected } else { None }
                 );
                 if let Some(market) = tick {
+                    let depth = market.yes_bid_depth.or(market.no_bid_depth).unwrap();
+                    assert_eq!(depth.quantity, 2.);
+                    assert_eq!(
+                        depth.next_price,
+                        Some(if market.yes_bid > 0. { 0.91 } else { 0.01 })
+                    );
                     let mut c = super::super::common::context(0.995, 0.995);
                     c.market = market;
                     c.pricing.market_id = m.market_id.clone();

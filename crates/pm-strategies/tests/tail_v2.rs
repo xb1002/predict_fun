@@ -184,7 +184,7 @@ fn taker_ladder_uses_incremental_targets_and_does_not_spend_skipped_dust() {
 }
 
 #[test]
-fn small_mixed_orders_skip_subminimum_increments_and_reserve_canceling_shares() {
+fn small_mixed_orders_skip_dust_and_fund_the_taker_first() {
     let mut s = TailV2Strategy::new(TailV2Config {
         execution_mode: Mixed,
         base_quantity: 5.,
@@ -203,7 +203,8 @@ fn small_mixed_orders_skip_subminimum_increments_and_reserve_canceling_shares() 
                 (0.97, 1.11),
                 (0.95, 1.11),
                 (0.93, 1.11),
-                (0.91, 1.11)
+                (0.91, 1.11),
+                (0.89, 10.)
             ]
         );
         c.execution.free_collateral = 6.;
@@ -221,7 +222,7 @@ fn small_mixed_orders_skip_subminimum_increments_and_reserve_canceling_shares() 
     assert!(s.decide(&c).unwrap().is_empty());
     assert_eq!(s.retiring_orders().count(), 0);
     s.retire_all();
-    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.90, 5.)]);
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.90, 10.)]);
     assert_eq!(s.retiring_orders().count(), 1);
     s.on_order_update(&update(Canceled, "old", 1)).unwrap();
     c.execution.pending_yes_qty = 0.;
@@ -246,15 +247,17 @@ fn fifth_increment_matches_september_market_2190306() {
 }
 
 #[test]
-fn mixed_waits_for_whole_batch_then_sizes_from_actual_partial_fill() {
+fn mixed_waits_for_the_whole_batch_only_on_the_taker_side() {
     let mut s = strategy(Mixed);
     let mut c = signal(0.995, 0.97, 0.98);
     let orders = s.decide(&c).unwrap();
-    assert_eq!(amounts(&orders), [(0.99, 10.), (0.98, 2.22)]);
+    assert_eq!(amounts(&orders), [(0.99, 10.), (0.98, 2.22), (0.97, 14.44)]);
+    assert!(orders[2].post_only);
     for (id, order) in ["a", "b"].into_iter().zip(&orders) {
         s.register_order(id, order).unwrap();
     }
-    assert!(s.decide(&c).unwrap().is_empty());
+    c.execution.pending_yes_qty = 12.22;
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.97, 14.44)]);
     assert!(s.entry_confirmed);
     c.market.spot = 100_049.;
     assert!(s.decide(&c).unwrap().is_empty());
@@ -266,17 +269,23 @@ fn mixed_waits_for_whole_batch_then_sizes_from_actual_partial_fill() {
     s.on_order_update(&fill).unwrap();
     s.on_order_update(&update(Accepted, "b", 2)).unwrap();
     c.execution.yes_position_qty = 4.;
-    assert!(s.decide(&c).unwrap().is_empty());
-    assert!(!s.entry_confirmed);
+    c.execution.pending_yes_qty = 8.22 + 1.;
+    let state = serde_json::to_vec(&s.snapshot_state()).unwrap();
+    s.restore_state(serde_json::from_slice(&state).unwrap())
+        .unwrap();
+    // 已成交 4 份及外部 1 份都要扣除，两笔 IOC 未成交余量不占 Maker 目标。
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.97, 9.44)]);
+    assert!(s.entry_confirmed);
     fill.status = Filled;
     s.on_order_update(&fill).unwrap();
-    assert!(s.decide(&c).unwrap().is_empty());
-    s.on_order_update(&update(Canceled, "b", 3)).unwrap();
+    c.execution.pending_yes_qty = 2.22;
+    c.market.yes_ask = 0.98;
     let next = s.decide(&c).unwrap();
     assert_eq!(amounts(&next), [(0.97, 10.44)]);
     assert!(next[0].post_only && next[0].time_in_force == TimeInForce::Gtc);
-    assert_eq!(next[0].ask, None);
-    c.market.yes_ask = 0.98;
+    s.register_order("maker", &next[0]).unwrap();
+    s.on_order_update(&update(Canceled, "b", 3)).unwrap();
+    c.execution.pending_yes_qty = next[0].quantity;
     assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.99, 6.), (0.98, 2.22)]);
 }
 
@@ -434,7 +443,7 @@ fn model_recheck_can_retire_but_never_open_or_select_a_direction() {
 }
 
 #[test]
-fn replacement_counts_canceling_orders_and_late_fills() {
+fn replacement_counts_external_orders_rollback_and_late_fills() {
     let mut s = strategy(Maker);
     let mut c = signal(0.995, 0.99, 0.);
     let first = s.decide(&c).unwrap().remove(0);
@@ -465,7 +474,7 @@ fn replacement_counts_canceling_orders_and_late_fills() {
     c.execution.yes_position_qty = 2.;
     c.execution.rollback_yes_qty = 1.;
     c.execution.no_position_qty = 100.;
-    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.89, 32.)]);
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.89, 52.)]);
 }
 
 #[test]
@@ -556,17 +565,17 @@ fn fill_after_a_flat_direction_switch_blocks_the_opposite_quote() {
 }
 
 #[test]
-fn maker_size_and_ioc_overlap_share_the_same_target() {
+fn maker_and_ioc_ignore_unfilled_shares_and_retire_at_the_filled_target() {
     let mut s = strategy(Mixed);
     let mut c = signal(0.995, 0.98, 0.);
     let maker = s.decide(&c).unwrap().remove(0);
     s.register_order("maker", &maker).unwrap();
     c.execution.pending_yes_qty = maker.quantity;
     c.market.yes_ask = 0.99;
-    assert!(s.decide(&c).unwrap().is_empty());
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.99, 10.)]);
     c.pricing.up_probability = 1.;
     let ioc = s.decide(&c).unwrap().remove(0);
-    assert_eq!(ioc.quantity, 7.78);
+    assert_eq!(ioc.quantity, 20.);
     assert_eq!(s.retiring_orders().count(), 0);
     s.register_order("ioc", &ioc).unwrap();
     let mut fill = update(Filled, "ioc", 1);
@@ -574,8 +583,191 @@ fn maker_size_and_ioc_overlap_share_the_same_target() {
     s.on_order_update(&fill).unwrap();
     c.execution.yes_position_qty = ioc.quantity;
     s.on_order_update(&fill).unwrap();
+    s.recheck_limits(&c.execution);
+    assert_eq!(s.retiring_orders().count(), 1);
+    assert_eq!(s.take_withdrawal().unwrap().reason, "target_reached");
+    assert!(s.decide(&c).unwrap().is_empty());
+}
+
+#[test]
+fn maker_reprices_during_ioc_and_taker_starts_during_replacement() {
+    let mut s = strategy(Mixed);
+    let mut c = signal(0.995, 0.96, 0.99);
+    let orders = s.decide(&c).unwrap();
+    let [ioc, maker] = orders.as_slice() else {
+        panic!("两路都应发单")
+    };
+    s.register_order("ioc", ioc).unwrap();
+    s.register_order("old", maker).unwrap();
+    s.on_order_update(&update(Accepted, "old", 1)).unwrap();
+    c.execution.pending_yes_qty = ioc.quantity + maker.quantity;
+    c.market.yes_bid = 0.98;
+    let replacement = s.decide(&c).unwrap();
+    assert_eq!(amounts(&replacement), [(0.98, 12.22)]);
+    s.register_order("new", &replacement[0]).unwrap();
+    c.execution.pending_yes_qty += replacement[0].quantity;
+    assert!(s.decide(&c).unwrap().is_empty());
+    s.on_order_update(&update(Canceled, "ioc", 2)).unwrap();
+    c.execution.pending_yes_qty -= ioc.quantity;
+    let retry = s.decide(&c).unwrap();
+    assert_eq!(amounts(&retry), [(0.99, 10.)]);
+    s.register_order("retry", &retry[0]).unwrap();
+    c.execution.pending_yes_qty += retry[0].quantity;
+    s.on_order_update(&update(Accepted, "new", 3)).unwrap();
+    assert_eq!(s.retiring_orders().next().unwrap().client_order_id, "old");
+    assert!(s.decide(&c).unwrap().is_empty());
+}
+
+#[test]
+fn five_share_mixed_profile_can_fill_both_makers_and_one_ioc() {
+    let mut s = TailV2Strategy::new(TailV2Config {
+        base_quantity: 5.,
+        max_probability_multiplier: 1.,
+        max_price_multiplier: 2.,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut c = signal(0.995, 0.95, 0.);
+    c.execution.free_collateral = 25.;
+    let old = s.decide(&c).unwrap().remove(0);
+    assert_eq!(old.quantity, 7.22);
+    s.register_order("old", &old).unwrap();
+    s.on_order_update(&update(Accepted, "old", 1)).unwrap();
+    c.execution.pending_yes_qty = old.quantity;
+    c.market.yes_bid = 0.98;
+    c.market.yes_ask = 0.99;
+    c.execution.free_collateral = 8.;
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.99, 5.), (0.98, 3.11)]);
+    c.execution.free_collateral = 25. - old.quantity * 0.95;
+    let orders = s.decide(&c).unwrap();
+    assert_eq!(amounts(&orders), [(0.99, 5.), (0.98, 5.55)]);
+    for (id, order) in ["ioc", "new"].into_iter().zip(&orders) {
+        s.register_order(id, order).unwrap();
+        c.execution.pending_yes_qty += order.quantity;
+        c.execution.free_collateral -= order.quantity * order.limit_price.unwrap();
+    }
+    common::approx(c.execution.pending_yes_qty, 17.77);
+    common::approx(c.execution.free_collateral, 7.752);
     assert!(s.decide(&c).unwrap().is_empty());
     assert_eq!(s.retiring_orders().count(), 0);
+    s.on_order_update(&update(Accepted, "new", 2)).unwrap();
+    assert_eq!(s.retiring_orders().next().unwrap().client_order_id, "old");
+    for (id, qty) in [("ioc", 5.), ("new", 5.55), ("old", 7.22)] {
+        let mut fill = update(Filled, id, 3);
+        fill.filled_quantity = qty;
+        s.on_order_update(&fill).unwrap();
+    }
+    c.execution.yes_position_qty = 17.77;
+    c.execution.pending_yes_qty = 0.;
+    assert!(s.decide(&c).unwrap().is_empty());
+    assert!(!s.within_cap(&c.execution));
+}
+
+#[test]
+fn fixed_limits_allow_overlap_without_a_ratio_cap_but_never_reuse_cash() {
+    let mut s = TailV2Strategy::new(TailV2Config {
+        base_quantity: 3000.,
+        max_price_multiplier: 1.,
+        max_probability_multiplier: 1.,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut c = signal(0.995, 0.98, 0.99);
+    c.execution.free_collateral = 1088.;
+    assert_eq!(
+        amounts(&s.decide(&c).unwrap()),
+        [(0.99, 1000.), (0.98, 100.)]
+    );
+    c.execution.free_collateral = 3000.;
+    assert_eq!(
+        amounts(&s.decide(&c).unwrap()),
+        [(0.99, 1000.), (0.98, 500.)]
+    );
+    c.execution.yes_position_qty = 2950.;
+    let orders = s.decide(&c).unwrap();
+    assert_eq!(amounts(&orders), [(0.99, 50.), (0.98, 50.)]);
+    for (id, order) in ["ioc", "maker"].into_iter().zip(&orders) {
+        s.register_order(id, order).unwrap();
+    }
+    c.execution.pending_yes_qty = 100.;
+    assert!(s.within_cap(&c.execution));
+    assert!(s.decide(&c).unwrap().is_empty());
+    assert_eq!(s.retiring_orders().count(), 0);
+    let mut fill = update(Filled, "ioc", 1);
+    fill.filled_quantity = 50.;
+    s.on_order_update(&fill).unwrap();
+    c.execution.yes_position_qty = 3000.;
+    c.execution.pending_yes_qty = 50.;
+    assert!(s.decide(&c).unwrap().is_empty());
+    assert_eq!(s.retiring_orders().count(), 1);
+    fill.client_order_id = "maker".into();
+    s.on_order_update(&fill).unwrap();
+    c.execution.yes_position_qty = 3050.;
+    c.execution.pending_yes_qty = 0.;
+    assert!(s.decide(&c).unwrap().is_empty());
+}
+
+#[test]
+fn restored_legacy_ioc_reserves_unknown_quantity_and_cannot_start_another_batch() {
+    let mut s = strategy(Mixed);
+    let mut c = signal(0.995, 0.98, 0.99);
+    s.lock_side("market", Outcome::Yes).unwrap();
+    let mut state = serde_json::to_value(s.snapshot_state()).unwrap();
+    state["tail_v2_markets"]["market"]["ioc"] = serde_json::json!(["old"]);
+    s.restore_state(serde_json::from_value(state).unwrap())
+        .unwrap();
+    c.execution.pending_yes_qty = 10.;
+    assert_eq!(amounts(&s.decide(&c).unwrap()), [(0.98, 2.22)]);
+    s.on_order_update(&update(Canceled, "old", 1)).unwrap();
+    c.execution.pending_yes_qty = 0.;
+    assert_eq!(
+        amounts(&s.decide(&c).unwrap()),
+        [(0.99, 10.), (0.98, 12.22)]
+    );
+}
+
+#[test]
+fn reached_replacement_target_does_not_retire_a_valid_original_on_late_ack() {
+    let mut s = strategy(Mixed);
+    let mut c = signal(0.995, 0.96, 0.);
+    let old = s.decide(&c).unwrap().remove(0);
+    s.register_order("old", &old).unwrap();
+    s.on_order_update(&update(Accepted, "old", 1)).unwrap();
+    c.market.yes_bid = 0.99;
+    let new = s.decide(&c).unwrap().remove(0);
+    s.register_order("new", &new).unwrap();
+    c.execution.pending_yes_qty = old.quantity + new.quantity;
+    c.execution.yes_position_qty = new.quantity;
+    s.recheck_limits(&c.execution);
+    s.on_order_update(&update(Accepted, "new", 2)).unwrap();
+    s.snapshot_state().validate().unwrap();
+    let mut retiring = s.retiring_orders();
+    assert_eq!(retiring.next().unwrap().client_order_id, "new");
+    assert!(retiring.next().is_none());
+}
+
+#[test]
+fn custom_batch_caps_clip_the_last_level_and_reject_extra_orders() {
+    let mut s = TailV2Strategy::new(TailV2Config {
+        max_taker_batch_quantity: 11.5,
+        max_maker_order_quantity: 5.,
+        ..Default::default()
+    })
+    .unwrap();
+    let c = signal(0.995, 0.96, 0.97);
+    let orders = s.decide(&c).unwrap();
+    assert_eq!(amounts(&orders), [(0.99, 10.), (0.98, 1.5), (0.96, 5.)]);
+    for (id, o) in ["first", "second", "maker"].into_iter().zip(&orders) {
+        s.register_order(id, o).unwrap();
+    }
+    assert!(s.register_order("extra", &orders[1]).is_err());
+    assert!(s.register_order("duplicate", &orders[2]).is_err());
+    let mut c = c;
+    c.execution.yes_position_qty = 10.;
+    assert!(!s.can_dispatch_ioc(&c, 0.99));
+    assert!(s.can_dispatch_ioc(&c, 0.98));
+    c.market.yes_ask = 0.;
+    assert!(!s.can_dispatch_ioc(&c, 0.98));
 }
 
 #[test]
@@ -818,6 +1010,9 @@ fn maker_never_crosses_the_ask_or_exceeds_the_price_ceiling() {
     assert!(s.decide(&c).unwrap().is_empty());
     c.market.yes_ask = 0.91;
     assert_eq!(s.decide(&c).unwrap()[0].limit_price, Some(0.905));
+    c.market.tick_size = Some(0.01);
+    c.market.yes_bid = 0.69;
+    assert_eq!(s.decide(&c).unwrap()[0].limit_price, Some(0.70));
 }
 
 #[test]
