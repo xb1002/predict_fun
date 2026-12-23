@@ -259,8 +259,13 @@ impl TailMarket {
             [] => bid,
             [old] if old.retiring && (old.price - bid).abs() > EPS => bid,
             [old] if old.acknowledged && !old.retiring => {
-                // 撤单回执可能早于盘口更新，不能追到刚撤掉的自身报价。
-                if self.last_cancel_ns > 0 && m.book_timestamp_ns <= self.last_cancel_ns {
+                // 旧盘口只有同方向、同价的买一可能是刚撤掉的自身报价。
+                if self.last_cancel_ns > 0
+                    && m.book_timestamp_ns <= self.last_cancel_ns
+                    && self.canceled_makers.last().is_some_and(|(side, order)| {
+                        *side == self.side && (order.price - bid).abs() < EPS
+                    })
+                {
                     return None;
                 }
                 let external = if (bid - old.price).abs() < EPS {
@@ -631,8 +636,14 @@ impl TailV2Strategy {
                     u.status,
                     OrderEventStatus::Canceled | OrderEventStatus::Expired
                 ) {
-                    m.last_cancel_ns = m.last_cancel_ns.max(u.ts_init_ns);
-                    m.canceled_makers.push((m.side, order));
+                    // 乱序回放时也要让末项与最近一次撤单时间对应。
+                    if u.ts_init_ns >= m.last_cancel_ns || m.canceled_makers.is_empty() {
+                        m.last_cancel_ns = u.ts_init_ns;
+                        m.canceled_makers.push((m.side, order));
+                    } else {
+                        let before_last = m.canceled_makers.len() - 1;
+                        m.canceled_makers.insert(before_last, (m.side, order));
+                    }
                 }
                 Ok(changed)
             }

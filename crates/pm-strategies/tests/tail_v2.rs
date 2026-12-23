@@ -979,9 +979,11 @@ fn replacement_waits_for_acceptance_and_never_stacks_a_third_maker() {
             s.on_order_update(&update(Canceled, "old", 4)).unwrap();
             let mut after = c.clone();
             after.execution.pending_yes_qty = new.quantity;
-            assert!(s.decide(&after).unwrap().is_empty());
-            after.market.book_timestamp_ns = 5;
-            assert_eq!(s.decide(&after).unwrap()[0].limit_price, Some(0.96));
+            // 撤掉的是 90¢，回执前已看到的 95¢ 买一可以立即用于改价。
+            let next = s.decide(&after).unwrap().remove(0);
+            assert_eq!(next.limit_price, Some(0.96));
+            s.register_order("next", &next).unwrap();
+            assert_eq!(s.moved_maker(&after.market), None);
         } else if canceled.is_none() {
             assert!(s.has_resting_maker("market"));
         }
@@ -993,6 +995,45 @@ fn replacement_waits_for_acceptance_and_never_stacks_a_third_maker() {
     assert_eq!(s.retiring_orders().count(), 2);
     assert_eq!(s.take_withdrawal().unwrap().reason, "fair_below_threshold");
     assert_eq!(s.take_withdrawal().unwrap().reason, "fair_below_threshold");
+}
+
+#[test]
+fn stale_bid_only_blocks_repricing_on_the_last_canceled_side_and_price() {
+    for (initial, stale_98) in [
+        (signal(1., 0.98, 0.), None),
+        (signal(0., 0., 0.02), Some(0.98)),
+    ] {
+        let mut s = strategy(Maker);
+        // 回放时较早的 94¢ 撤单可能后到，不能覆盖最近的 98¢。
+        for (ctx, id, ts) in [
+            (initial, "latest", 30),
+            (signal(1., 0.94, 0.), "earlier", 20),
+        ] {
+            let old = s.decide(&ctx).unwrap().remove(0);
+            s.register_order(id, &old).unwrap();
+            s.retire_all();
+            let mut cancel = update(Canceled, id, ts);
+            cancel.instrument_id = old.instrument_id;
+            s.on_order_update(&cancel).unwrap();
+        }
+
+        let mut c = signal(1., 0.91, 0.);
+        let new = s.decide(&c).unwrap().remove(0);
+        s.register_order("new", &new).unwrap();
+        s.on_order_update(&update(Accepted, "new", 40)).unwrap();
+        c.execution.pending_yes_qty = new.quantity;
+        for (ts, bid, expected) in [
+            (29, 0.98, stale_98),
+            (30, 0.98, stale_98),
+            (30, 0.94, Some(0.94)),
+            (31, 0.98, Some(0.98)),
+        ] {
+            c.market.book_timestamp_ns = ts;
+            c.market.yes_bid = bid;
+            let orders = s.decide(&c).unwrap();
+            assert_eq!(orders.first().and_then(|o| o.limit_price), expected);
+        }
+    }
 }
 
 #[test]
