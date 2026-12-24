@@ -31,6 +31,7 @@ pub struct SymmetricMakerV2Config {
     pub full_cap_edge: Option<f64>,
     pub reduce_edge: Option<f64>,
     pub reduce_levels: Option<usize>,
+    pub flat_tolerance_qty: Option<f64>,
     pub min_pair_profit: Option<f64>,
 }
 
@@ -47,6 +48,7 @@ impl Default for SymmetricMakerV2Config {
             full_cap_edge: None,
             reduce_edge: None,
             reduce_levels: None,
+            flat_tolerance_qty: None,
             min_pair_profit: None,
         }
     }
@@ -106,6 +108,12 @@ impl Validate for SymmetricMakerV2Config {
                 .is_none_or(|n| self.reduce_edge.is_some() && matches!(n, 1 | 3 | 5)),
             "reduce_levels",
             "须指定 reduce_edge，且只支持前 1、3、5 档",
+        )?;
+        check(
+            self.flat_tolerance_qty
+                .is_none_or(|q| self.reduce_edge.is_some() && (0.0..self.net_cap).contains(&q)),
+            "flat_tolerance_qty",
+            "须指定 reduce_edge，且净仓容差必须非负并小于 net_cap",
         )?;
         check(
             self.min_pair_profit
@@ -468,6 +476,8 @@ impl Strategy for SymmetricMakerV2Strategy {
         let mut intents = Vec::new();
         let mut suppressed = false;
         let net = e.yes_position_qty - e.no_position_qty;
+        // 只切换报价规则，硬上限和回滚预留始终使用真实仓位。
+        let flat_tolerance = cfg.flat_tolerance_qty.unwrap_or(0.).max(EPS);
         for (s, (outcome, fair, inventory)) in [
             (Outcome::Yes, ctx.pricing.up_probability, net),
             (Outcome::No, ctx.pricing.down_probability, -net),
@@ -475,7 +485,7 @@ impl Strategy for SymmetricMakerV2Strategy {
         .into_iter()
         .enumerate()
         {
-            let reduce_edge = cfg.reduce_edge.filter(|_| inventory < -EPS);
+            let reduce_edge = cfg.reduce_edge.filter(|_| inventory < -flat_tolerance);
             let reducing = reduce_edge.is_some();
             let dynamic = !reducing && cfg.full_cap_edge.is_some();
             // 同账户未纳入本梯队的挂单没有可靠档位，按全部先成交处理。

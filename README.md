@@ -163,9 +163,12 @@ YES 和 NO 各自取该侧 Fair。将 `Fair - start_edge` 向下取整到 tick�
 | `full_cap_edge` | 0.08 | 从 `start_edge` 允许一单，线性增加到该 Edge 允许全部净仓。取值须大于 `start_edge` 且小于 1，`null` 使用固定上限 |
 | `reduce_edge` | 0.0 | 反向买单的最低 Edge，范围为 [0, 1)。`null` 让两侧都按普通报价规则处理 |
 | `reduce_levels` | 3 | 减仓档数和盘口深度，允许 1、3、5，`null` 跟随 `levels` |
+| `flat_tolerance_qty` | `null` | 按平仓完成处理的净仓份数上限，取值非负且小于 `net_cap`，`null` 沿用原规则 |
 | `min_pair_profit` | 0.01 | 每对要求的最低毛利，范围为 [0, 1)。0 要求至少保本，`null` 只检查减仓 Edge，不检查配对成本 |
 
-后两项需要设置 `reduce_edge`。控制接口可同时更新这些参数，关闭独立减仓时将三项一起设为 `null`。
+后三项需要设置 `reduce_edge`。控制接口可同时更新这些参数，关闭独立减仓时将四项一起设为 `null`。
+
+设置 `flat_tolerance_qty = 1` 时，YES 和 NO 的持仓差绝对值不超过 1 份，两侧均按开仓 Edge、开仓档数和 OBI 条件报价。按每份最高兑付 1 USDT 计算，不随盘口价格变化。超过 1 份时恢复独立减仓。容差仅用于报价分类，实际持仓、回滚风险和在途委托仍占用净仓及单边额度，最低下单金额仍为 1 USDT。
 
 **开仓和加仓。** 使用同一条 Binance 现货 BTCUSDT `bookTicker` 的买一量 B 和卖一量 A，OBI 为 `(B - A) / (B + A)`。YES 取正号，NO 取负号，方向值大于等于门槛时允许挂单。例如门槛 −0.1 时，原始 OBI 在 [−0.1, 0.1] 内两侧都通过。启用过滤后，方向不符、挂量缺失或无效、行情年龄超过 500 ms 时撤回相应增仓报价。定价有效期仍为 100 ms。独立减仓不受 OBI 限制。
 

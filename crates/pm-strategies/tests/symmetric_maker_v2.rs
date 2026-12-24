@@ -465,6 +465,74 @@ fn quotes(strategy: &mut Maker, ctx: &DecisionContext) -> Vec<(Outcome, u32, f64
 }
 
 #[test]
+fn flat_tolerance_switches_both_sides_to_opening_without_releasing_inventory() {
+    use Outcome::{No, Yes};
+    let cfg = Config {
+        levels: 1,
+        net_cap: 5.,
+        side_cap: Some(15.),
+        max_inflight_per_side: 1,
+        obi_threshold: Some(0.),
+        reduce_edge: Some(0.02),
+        flat_tolerance_qty: Some(1.),
+        ..Default::default()
+    };
+    let mut ctx = book(0.50, 0.46, 0.54);
+    ctx.market.spot_obi = Some(0.1);
+    ctx.execution.yes_position_qty = 5.0134600730244925;
+    ctx.execution.no_position_qty = 5.025;
+    let mut legacy = Maker::new(Config {
+        flat_tolerance_qty: None,
+        ..cfg.clone()
+    })
+    .unwrap();
+    assert!(legacy.decide(&ctx).unwrap().is_empty());
+    let mut maker = Maker::new(cfg).unwrap();
+    assert_eq!(quotes(&mut maker, &ctx), [(Yes, 47, 5.)]);
+    ctx.market.spot_obi = Some(-0.1);
+    assert_eq!(quotes(&mut maker, &ctx), [(No, 47, 4.98)]);
+    ctx.execution.pending_no_qty = 1.;
+    assert_eq!(quotes(&mut maker, &ctx), [(No, 47, 3.98)]);
+    ctx.execution.pending_no_qty = 0.;
+    ctx.execution.yes_position_qty = 12.;
+    ctx.execution.no_position_qty = 11.;
+    assert_eq!(quotes(&mut maker, &ctx), [(No, 47, 4.)]);
+    ctx.market.spot_obi = None;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+}
+
+#[test]
+fn one_share_is_flat_but_larger_residuals_keep_the_reduction_rules() {
+    let mut maker = Maker::new(Config {
+        levels: 1,
+        net_cap: 5.,
+        obi_threshold: Some(0.),
+        reduce_edge: Some(0.02),
+        flat_tolerance_qty: Some(1.),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut ctx = book(0.50, 0.46, 0.54);
+    ctx.market.spot_obi = Some(0.1);
+    ctx.execution.no_position_qty = 1.;
+    let opening = maker.decide(&ctx).unwrap().remove(0);
+    assert_eq!(opening.threshold, Some(0.03));
+    assert_eq!(opening.quantity, 5.);
+    ctx.execution.no_position_qty = 1.00001;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    ctx.execution.no_position_qty = 2.5;
+    ctx.market.spot_obi = None;
+    let reduction = maker.decide(&ctx).unwrap().remove(0);
+    assert_eq!(reduction.threshold, Some(0.02));
+    assert_eq!(reduction.quantity, 2.5);
+    maker.register_order("reduce", &reduction).unwrap();
+    maker.observe_order_id("market", "reduce", false);
+    ctx.execution.no_position_qty = 1.;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert_eq!(maker.cancel_orders(), ["reduce"]);
+}
+
+#[test]
 fn single_level_caps_each_outcome_even_when_fully_paired() {
     use Outcome::{No, Yes};
     let cfg = Config {
