@@ -464,6 +464,204 @@ fn quotes(strategy: &mut Maker, ctx: &DecisionContext) -> Vec<(Outcome, u32, f64
         .collect()
 }
 
+fn batch_config(levels: usize) -> Config {
+    Config {
+        levels: 1,
+        opening_batch_levels: Some(levels),
+        net_cap: 5.,
+        max_open_exposure: Some(15.),
+        side_cap: Some(15.),
+        max_inflight_per_side: 3,
+        obi_threshold: Some(0.),
+        reduce_edge: Some(0.02),
+        reduce_levels: Some(1),
+        flat_tolerance_qty: Some(1.),
+        ..Default::default()
+    }
+}
+
+fn batch_maker(levels: usize) -> Maker {
+    Maker::new(batch_config(levels)).unwrap()
+}
+
+fn batch_book(fair: f64) -> DecisionContext {
+    let mut ctx = book(fair, 0.50, 0.51);
+    ctx.market.spot_obi = Some(0.1);
+    ctx
+}
+
+#[test]
+fn opening_batch_checks_each_tick_even_across_the_local_ask() {
+    for (n, fair, expected) in [
+        (2, 0.55, &[50, 51][..]),
+        (3, 0.55, &[50, 51, 52]),
+        (3, 0.5499, &[50, 51]),
+        (3, 0.53, &[50]),
+        (3, 0.5299, &[]),
+    ] {
+        let orders = batch_maker(n).decide(&batch_book(fair)).unwrap();
+        assert_eq!(prices(&orders, Outcome::Yes), expected);
+        assert!(orders.iter().all(|o| o.post_only
+            && o.quantity == 5.
+            && o.time_in_force == pm_contracts::TimeInForce::Gtc
+            && o.edge.unwrap() >= 0.03 - 1e-10));
+    }
+    let mut ctx = book(0.45, 0.49, 0.50);
+    let mut maker = batch_maker(3);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    ctx.market.spot_obi = Some(-0.1);
+    let orders = maker.decide(&ctx).unwrap();
+    assert_eq!(prices(&orders, Outcome::No), [50, 51, 52]);
+    maker.suppress_rejected_quote(&orders[0], true);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+}
+
+#[test]
+fn opening_batch_only_spends_available_full_lots_in_bid_order() {
+    let mut maker = batch_maker(3);
+    let mut ctx = batch_book(0.55);
+    for (yes, no, expected) in [
+        (5., 5., &[50, 51][..]),
+        (5.01, 5.02, &[50]),
+        (10., 10., &[50]),
+        (10.01, 10., &[]),
+        (2., 0., &[]),
+    ] {
+        ctx.execution.yes_position_qty = yes;
+        ctx.execution.no_position_qty = no;
+        let orders = maker.decide(&ctx).unwrap();
+        assert_eq!(prices(&orders, Outcome::Yes), expected);
+        assert!(orders.iter().all(|o| o.quantity == 5.));
+    }
+    let mut ctx = batch_book(0.55);
+    ctx.execution.pending_yes_qty = 0.5;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    ctx.execution.pending_yes_qty = 0.;
+    ctx.execution.rollback_yes_qty = 0.5;
+    assert_eq!(prices(&maker.decide(&ctx).unwrap(), Outcome::Yes), [50, 51]);
+    ctx.execution.free_collateral = 5.04;
+    assert_eq!(quotes(&mut maker, &ctx), [(Outcome::Yes, 50, 5.)]);
+}
+
+fn active_batch() -> Maker {
+    let mut maker = batch_maker(3);
+    let orders = maker.decide(&batch_book(0.55)).unwrap();
+    assert_eq!(orders.len(), 3);
+    for (id, order) in ["a", "b", "c"].into_iter().zip(&orders) {
+        maker.register_order(id, order).unwrap();
+        maker.observe_order_id("market", id, false);
+    }
+    maker
+}
+
+#[test]
+fn opening_batch_caps_potential_net_separately_from_gross_holdings() {
+    let mut maker = Maker::new(Config {
+        max_open_exposure: Some(10.),
+        ..batch_config(3)
+    })
+    .unwrap();
+    let mut ctx = batch_book(0.55);
+    assert_eq!(prices(&maker.decide(&ctx).unwrap(), Outcome::Yes), [50, 51]);
+    ctx.execution.yes_position_qty = 1.;
+    assert_eq!(quotes(&mut maker, &ctx), [(Outcome::Yes, 50, 5.)]);
+    ctx.execution.no_position_qty = 1.;
+    assert_eq!(prices(&maker.decide(&ctx).unwrap(), Outcome::Yes), [50, 51]);
+    maker
+        .restore_state(active_batch().snapshot_state())
+        .unwrap();
+    maker.recheck_limits(&batch_book(0.55).execution);
+    assert_eq!(maker.cancel_orders().len(), 3);
+}
+
+#[test]
+fn opening_batch_rejection_and_edge_loss_are_handled_per_price() {
+    let ctx = batch_book(0.55);
+    let mut maker = active_batch();
+    let orders = batch_maker(3).decide(&ctx).unwrap();
+    maker
+        .on_order_update(&common::update(Status::Rejected, "c", 100))
+        .unwrap();
+    maker.suppress_rejected_quote(&orders[2], true);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert!(maker.cancel_orders().is_empty());
+    assert!(maker.decide(&batch_book(0.53)).unwrap().is_empty());
+    assert_eq!(maker.cancel_orders(), ["b"]);
+    for id in ["a", "b"] {
+        maker
+            .on_order_update(&common::update(Status::Canceled, id, 110))
+            .unwrap();
+    }
+    assert_eq!(prices(&maker.decide(&ctx).unwrap(), Outcome::Yes), [50, 51]);
+    let mut moved = ctx;
+    moved.market.yes_ask = 0.52;
+    moved.market.no_bid = 0.48;
+    assert_eq!(
+        prices(&maker.decide(&moved).unwrap(), Outcome::Yes),
+        [50, 51, 52]
+    );
+}
+
+#[test]
+fn opening_batch_keeps_shared_prices_without_chasing_or_refilling() {
+    let mut maker = active_batch();
+    let mut ctx = book(0.56, 0.51, 0.52);
+    ctx.market.spot_obi = Some(0.1);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert_eq!(maker.cancel_orders(), ["a"]);
+    maker
+        .on_order_update(&common::update(Status::Canceled, "a", 100))
+        .unwrap();
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert!(maker.cancel_orders().is_empty());
+    ctx.market.spot_obi = None;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    let mut canceled = maker.cancel_orders();
+    canceled.sort();
+    assert_eq!(canceled, ["b", "c"]);
+}
+
+#[test]
+fn opening_batch_retires_all_remaining_lots_on_aggregate_partial_fills() {
+    let mut maker = active_batch();
+    let mut ctx = batch_book(0.55);
+    let mut fill = common::update(Status::PartiallyFilled, "a", 100);
+    fill.filled_quantity = 2.;
+    maker.on_order_update(&fill).unwrap();
+    ctx.execution.yes_position_qty = 2.;
+    ctx.execution.pending_yes_qty = 13.;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert!(maker.cancel_orders().is_empty());
+    let mut restored = batch_maker(3);
+    restored.restore_state(maker.snapshot_state()).unwrap();
+    let mut fill = common::update(Status::PartiallyFilled, "b", 110);
+    fill.filled_quantity = 3.;
+    restored.on_order_update(&fill).unwrap();
+    ctx.execution.yes_position_qty = 5.;
+    ctx.execution.pending_yes_qty = 10.;
+    restored.recheck_limits(&ctx.execution);
+    assert_eq!(restored.cancel_orders(), ["a", "b", "c"]);
+}
+
+#[test]
+fn opening_batch_books_racing_fills_and_only_quotes_the_reduction_side() {
+    let mut maker = active_batch();
+    let mut ctx = batch_book(0.55);
+    for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+        let mut fill = common::update(Status::Filled, id, 100);
+        fill.filled_quantity = 5.;
+        maker.on_order_update(&fill).unwrap();
+        ctx.execution.yes_position_qty += 5.;
+        ctx.execution.pending_yes_qty = 15. - ctx.execution.yes_position_qty;
+        maker.recheck_limits(&ctx.execution);
+        assert_eq!(maker.cancel_orders().len(), 2 - i);
+        assert!(maker.decide(&ctx).unwrap().is_empty());
+    }
+    let mut close = book(0.47, 0.48, 0.49);
+    close.execution = ctx.execution;
+    assert_eq!(quotes(&mut maker, &close), [(Outcome::No, 51, 5.)]);
+}
+
 #[test]
 fn flat_tolerance_switches_both_sides_to_opening_without_releasing_inventory() {
     use Outcome::{No, Yes};

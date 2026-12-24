@@ -1,0 +1,34 @@
+{
+  "venue": "predict",
+  "dataConfig": "data.json",
+  "symbol": "btc",
+  "strategyName": "symmetric_maker_v2",
+  "strategy": {
+    "start_edge": 0.03,
+    "levels": 1,
+    "opening_batch_levels": 3,
+    "order_quantity": 5,
+    "net_cap": 5,
+    "max_open_exposure": 15,
+    "side_cap": 15,
+    "max_inflight_per_side": 3,
+    "obi_threshold": 0.0,
+    "reduce_edge": 0.02,
+    "reduce_levels": 1,
+    "flat_tolerance_qty": 1
+  },
+  "signalCollateral": 1000,
+  "traderId": "PREDICT-MAKER-V2-F-BATCH",
+  "executionClientEnabled": false,
+  "orderSubmissionEnabled": false,
+  "predictExecution": {
+    "enabled": false,
+    "dryRun": true
+  },
+  "strategyRecording": {
+    "enabled": true
+  },
+  "logDir": "../logs/maker-v2-f-batch",
+  "stateDir": "../state/maker-v2-f-batch",
+  "pricingConfig": "pricing-v2-f.json"
+}

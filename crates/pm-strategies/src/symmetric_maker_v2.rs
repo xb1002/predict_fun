@@ -22,8 +22,14 @@ const EPS: f64 = 1e-8;
 pub struct SymmetricMakerV2Config {
     pub start_edge: f64,
     pub levels: usize,
+    /// 开仓从买一逐 tick 向上同时报价。未设置时保留原有向下梯队。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening_batch_levels: Option<usize>,
     pub order_quantity: f64,
     pub net_cap: f64,
+    /// 批量开仓的潜在净敞口上限，计入该侧全部未成交余量。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_open_exposure: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub side_cap: Option<f64>,
     pub max_inflight_per_side: usize,
@@ -40,8 +46,10 @@ impl Default for SymmetricMakerV2Config {
         Self {
             start_edge: 0.03,
             levels: 5,
+            opening_batch_levels: None,
             order_quantity: 5.,
             net_cap: 50.,
+            max_open_exposure: None,
             side_cap: None,
             max_inflight_per_side: 10,
             obi_threshold: None,
@@ -71,6 +79,20 @@ impl Validate for SymmetricMakerV2Config {
             "max_inflight_per_side",
             "必须大于零",
         )?;
+        if let Some(n) = self.opening_batch_levels {
+            check(
+                matches!(n, 2 | 3) && n <= self.max_inflight_per_side,
+                "opening_batch_levels",
+                "开仓批次须为 2 或 3 档，且不能超过同向在途上限",
+            )?;
+            check(
+                self.side_cap.is_some()
+                    && self.reduce_edge.is_some()
+                    && self.full_cap_edge.is_none(),
+                "opening_batch_levels",
+                "批量开仓需要单边上限和独立减仓，不支持动态净仓额度",
+            )?;
+        }
         check(
             self.order_quantity.is_finite() && self.order_quantity > 0.,
             "order_quantity",
@@ -80,6 +102,12 @@ impl Validate for SymmetricMakerV2Config {
             self.net_cap.is_finite() && self.net_cap >= self.order_quantity,
             "net_cap",
             "必须为有限数且不小于每单数量",
+        )?;
+        check(
+            self.max_open_exposure
+                .is_none_or(|v| v.is_finite() && v >= self.net_cap),
+            "max_open_exposure",
+            "必须为有限数且不小于 net_cap",
         )?;
         check(
             self.side_cap
@@ -204,6 +232,22 @@ impl SymmetricMakerV2Config {
             return result;
         }
         let bid_tick = (bid / tick).round();
+        if reduce_edge.is_none()
+            && let Some(n) = self.opening_batch_levels
+        {
+            // 只在此模式允许报价碰到本地卖一。交易所按到场盘口判断 Post-only。
+            for (i, target) in result.iter_mut().take(n).enumerate() {
+                let price = ((bid_tick + i as f64) * tick * 1e12).round() / 1e12;
+                if !(price > 0. && price < 1. && price <= ceiling + 1e-10) {
+                    break;
+                }
+                *target = Target {
+                    price,
+                    max_quantity: self.order_quantity,
+                };
+            }
+            return result;
+        }
         let top = (ceiling / tick + 1e-9)
             .floor()
             .min(bid_tick + 1.)
@@ -349,6 +393,7 @@ impl SymmetricMakerV2Strategy {
 
     fn recheck_room(&mut self, e: &ExecutionSnapshot) -> ([f64; 2], [f64; 2]) {
         let mut used = position_exposure(e);
+        let cfg = &self.config;
         let pending = [e.pending_yes_qty, e.pending_no_qty];
         let held = [
             e.yes_position_qty + e.rollback_yes_qty,
@@ -363,14 +408,22 @@ impl SymmetricMakerV2Strategy {
         for (s, side) in orders.iter_mut().enumerate() {
             let local: f64 = side.iter().map(MakerOrder::remaining).sum();
             let reserved = local.max(pending[s]);
+            // 先按净仓判断撤单触发线，再计入在途量。成交回报可在没有新行情时触发撤单。
+            let cap = if cfg.opening_batch_levels.is_some() && used[s] < cfg.net_cap - EPS {
+                cfg.max_open_exposure
+                    .or(cfg.side_cap)
+                    .unwrap_or(cfg.net_cap)
+            } else {
+                cfg.net_cap
+            };
             used[s] += reserved;
-            room[s] = self.config.net_cap - used[s];
-            if let Some(cap) = self.config.side_cap {
+            room[s] = cap - used[s];
+            if let Some(cap) = cfg.side_cap {
                 // 两侧已配平的份数仍占用各自的单边额度，待撤单继续预留。
                 room[s] = room[s].min(cap - held[s] - reserved);
             }
             for order in side {
-                if room[s] < -EPS || order.remaining() > self.config.order_quantity + EPS {
+                if room[s] < -EPS || order.remaining() > cfg.order_quantity + EPS {
                     order.retiring = true;
                 }
             }
@@ -519,6 +572,15 @@ impl Strategy for SymmetricMakerV2Strategy {
                     order.retiring = true;
                 }
             }
+            let batch = !reducing && cfg.opening_batch_levels.is_some();
+            // 一批只发一次。价格移动、拒单或部分成交时保留仍有效的价格，不滚动追加。
+            if batch
+                && (!orders[s].is_empty()
+                    || [e.pending_yes_qty, e.pending_no_qty][s] > EPS
+                    || position[s] > flat_tolerance)
+            {
+                continue;
+            }
             let mut count = orders[s].len();
             let mut sent = 0.;
             if reducing {
@@ -547,6 +609,9 @@ impl Strategy for SymmetricMakerV2Strategy {
                     budget = budget.min(edge_room) + 1e-10;
                 }
                 let qty = quantity(budget, limits, price);
+                if batch && qty + EPS < cfg.order_quantity {
+                    break;
+                }
                 if qty <= EPS {
                     if dynamic {
                         continue;
@@ -558,6 +623,9 @@ impl Strategy for SymmetricMakerV2Strategy {
                 }
                 if self.rejected.contains(&m.market_id, outcome, price, qty) {
                     suppressed = true;
+                    if batch && count == 0 {
+                        break;
+                    }
                     continue;
                 }
                 if orders[1 - s]

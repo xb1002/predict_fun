@@ -10,6 +10,7 @@
 | `configs/predict-maker-v2.json`（多档挂单） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | `configs/predict-maker-v2-obi.json`（动态净仓和配平） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | [`configs/predict-maker-v2-f.json`](configs/predict-maker-v2-f.json)（三档 Maker，组合 F） | Count/Mark RV，动态宽度 | Activity-FHS，周校准、线性 OBI 和历史合约偏差 | `models/v2/` |
+| [`configs/predict-maker-v2-f-batch.json`](configs/predict-maker-v2-f-batch.json)（买一向上双挂或三挂，组合 F） | Count/Mark RV，动态宽度 | Activity-FHS，周校准、线性 OBI 和历史合约偏差 | `models/v2/` |
 
 ## 构建与校验
 
@@ -138,9 +139,11 @@ Maker 每笔最多 `max_maker_order_quantity = 500` 份。Taker 每批最多 `ma
 | 参数 | 默认值 | 含义 |
 | --- | ---: | --- |
 | `start_edge` | 0.03 | 对最终 Fair 要求的最小价差，可设为 0 |
-| `levels` | 5 | 取 1、3 或 5，同时限定每侧目标数和距买一的最远档位 |
-| `order_quantity` | 5 | 每张新单的份数上限，剩余净仓额度不足时缩量，金额低于 1 USDT 时跳过 |
-| `net_cap` | 50 | 每个市场独立限制 YES 与 NO 持仓之差的绝对值 |
+| `levels` | 5 | 常规梯队取 1、3 或 5，同时限定每侧目标数和距买一的最远档位 |
+| `opening_batch_levels` | `null` | 设为 2 或 3 时从买一向上批量开仓。省略或设为 `null` 使用常规梯队 |
+| `order_quantity` | 5 | 每张新单的份数上限。常规梯队可缩量，批量开仓只发整笔，金额低于 1 USDT 时跳过 |
+| `net_cap` | 50 | 常规梯队的净仓上限。批量开仓时为撤回同向余单的净仓触发值 |
+| `max_open_exposure` | `null` | 批量开仓的潜在净敞口上限，含同向在途余量。须不小于 `net_cap`，省略时沿用 `side_cap` |
 | `max_inflight_per_side` | 10 | 每个市场分别限制 YES、NO 在途买单笔数，必须为正整数 |
 
 YES 和 NO 各自取该侧 Fair。将 `Fair - start_edge` 向下取整到 tick，与买一加一格、卖一减一格取最小值。从这个价格逐格向下，最多取 `levels` 个价格，最低为买一减 `levels - 1` 格。空档也计数。只发 Post-only GTC 限价买单，默认全程使用同一个 Edge，反向成交自然减仓，尾盘不缩档。
@@ -152,6 +155,16 @@ YES 和 NO 各自取该侧 Fair。将 `Fair - start_edge` 向下取整到 tick�
 可选参数 `side_cap` 限制每个市场 YES、NO 各自的持仓份数，须为不小于 `net_cap` 的有限数。省略或设为 `null` 时沿用原规则。开仓和配平均从单边额度扣除该侧持仓、回滚风险及同向在途余量，已配平的份数仍计入两侧持仓。例如，`net_cap = 5`、`side_cap = 15` 且已各持 12 份时，两侧分别最多再买 3 份。
 
 例如单笔和净仓上限均为 5 份，NO 已成交 1.818181 份。原单仍在时不重复补挂。原单撤销后，若没有其他占用，按 0.01 份步长最多再买 3.18 份 NO。报价 0.32 时可以买入，报价 0.31 时金额不足，跳过该档。反向 YES 满足报价条件时仍可挂 5 份。
+
+#### 买一向上双挂或三挂
+
+[组合 F 批量开仓示例](configs/predict-maker-v2-f-batch.json)使用独立状态和日志目录，默认关闭执行、发单并启用 dry run。设置 `strategy.opening_batch_levels` 为 `2` 时挂买一、买一加 1 tick，设为 `3` 时再挂买一加 2 ticks。此项可通过 `strategy_patch` 修改。档数须不超过 `max_inflight_per_side`，需要设置 `side_cap` 和 `reduce_edge`，并关闭动态净仓（`full_cap_edge = null`）。
+
+每档独立检查方向 OBI 和开仓价差。示例中买一 0.50、tick 0.01、Fair 0.54 时，0.50 和 0.51 满足 0.03 的开仓要求，0.52 不挂。允许候选价达到或越过本地卖一，只发 Post-only GTC，若到达交易所时仍会立即成交，该档会被拒绝。盘口移动时保留仍符合条件的同价单，撤掉失效单。同向仍有在途单或待撤单时不补挂，也不追着自己的报价抬价。
+
+示例每笔开仓 5 份，潜在净敞口和单边持仓上限均为 15 份。各侧按持仓、回滚预留和在途余量扣减额度，仅发能容纳的整笔，优先买一。已各持 6 份时该侧额度剩 9 份，只能新挂一笔。净仓差不超过 1 份时按已平仓处理，实际持仓仍占用单边额度。超过容差后不再新开同向批次。反向配平沿用单档、0.02 价差、无需 OBI 的规则，每笔最多 5 份且不越过平仓点。
+
+**净仓达到 5 份就撤回同向余单。** 分笔部分成交也累计判断，收到回报即可触发，无需等下一次行情。撤单生效前两笔或三笔可能都成交，空仓起步时净仓可能达到 10 或 15 份。按实际成交记仓并停止同向增仓。回执处理见[下单、撤单和成交确认约定](docs/predict-maker-order-receipts.md)。
 
 #### 方向 OBI、动态净仓与配平
 
@@ -199,7 +212,7 @@ cap(E) = order_quantity + (net_cap - order_quantity) * u
 
 每个[批量撤单请求](https://dev.predict.fun/api/how-tos/remove-orders)最多提交 100 个订单 ID，只扣一次额度，逐个 ID 处理结果。`noop`、锁定、冲突或缺失结果不直接释放余量。撤单失败按各订单的尝试次数安排重试，到期的订单可以再次合批。撤单请求等待满 500 ms 时暂停该市场新增报价，1 秒未收到 HTTP 回执按结果未知处理，保留原单占用并按原订单 ID 重试。账户读请求退避不阻止符合发送条件的撤单。
 
-按 [Predict 限频响应头](https://dev.predict.fun/resources/rate-limits)保留每秒最后 5 次写请求和每分钟最后 20 次交易请求供撤单。响应头的重置时间按整秒给出，两个回报的有效期重叠时按较少的剩余额度放行，同时扣减本地新增请求。任一保护条件触发时，暂停挂单和交易类查单。交易所返回 429 时遵循对应窗口的重置时间。
+按 [Predict 限频响应头](https://dev.predict.fun/resources/rate-limits)保留每秒最后 5 次写请求和每分钟最后 20 次交易请求供撤单。程序按服务端 HTTP `Date` 分别识别自然秒和自然分钟。缺少 `Date` 时，用 `rpm` 倒计时和本地单调时钟判断是否跨窗。确认跨窗后按新余额放行，同窗回执只能收紧余额，迟到的旧窗口回执不能恢复额度。无法判断窗口时，各条余额约束独立到期。触及预留额度时暂停挂单和交易类查单，收到 429 时仍遵守相应的重置及重试等待时间。
 
 钱包 WS 建连和等待订阅确认各限时 10 秒。订阅成功后连续 30 秒收不到[服务端心跳](https://dev.predict.fun/websocket/connection/heartbeat)时按断流处理，暂停新单并撤回报价。重连后需完成账户对账才能恢复报价。
 

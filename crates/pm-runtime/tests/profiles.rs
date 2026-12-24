@@ -124,6 +124,35 @@ fn maker_v2_obi_profile_matches_the_three_level_replay_and_cannot_submit() {
 }
 
 #[test]
+fn maker_v2_opening_batch_profile_is_isolated_and_cannot_submit() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+    let config = RuntimeConfig::load_readonly(dir.join("predict-maker-v2-f-batch.json")).unwrap();
+    assert!(!config.execution_available() && !config.predict_execution.enabled);
+    assert!(!config.order_submission_enabled && config.predict_execution.dry_run);
+    assert!(
+        config
+            .state_dir
+            .as_ref()
+            .unwrap()
+            .ends_with("maker-v2-f-batch")
+    );
+    assert!(config.pricing_adjustments.bias());
+    let pm_strategies::StrategyConfig::MakerV2(c) = config.strategy_config().unwrap() else {
+        panic!("expected Maker V2");
+    };
+    assert_eq!(c.opening_batch_levels, Some(3));
+    assert_eq!(c.max_open_exposure, Some(15.));
+    assert_eq!(
+        (c.order_quantity, c.net_cap, c.side_cap),
+        (5., 5., Some(15.))
+    );
+    assert_eq!((c.start_edge, c.obi_threshold), (0.03, Some(0.)));
+    assert_eq!((c.reduce_levels, c.reduce_edge), (Some(1), Some(0.02)));
+    assert_eq!(c.flat_tolerance_qty, Some(1.));
+    assert_eq!(c.max_inflight_per_side, 3);
+}
+
+#[test]
 fn adjusted_maker_is_opt_in_and_the_gate_is_independent() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
     let legacy = RuntimeConfig::load_readonly(dir.join("predict-maker-v2-obi.json")).unwrap();

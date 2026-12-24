@@ -67,6 +67,7 @@ fn maker_v2_updates_the_ladder_without_loading_v1_parameters() {
     assert_eq!(
         initial.strategy,
         json!({"start_edge":0.03, "levels":5, "order_quantity":5.0, "net_cap":50.0, "max_inflight_per_side":10,
+            "opening_batch_levels":null, "max_open_exposure":null, "side_cap":null,
             "obi_threshold":null, "full_cap_edge":null, "reduce_edge":null, "reduce_levels":null,
             "flat_tolerance_qty":null, "min_pair_profit":null})
     );
@@ -110,6 +111,45 @@ fn maker_v2_updates_the_ladder_without_loading_v1_parameters() {
     ] {
         assert!(change(patch).is_err());
     }
+}
+
+#[test]
+fn maker_v2_can_switch_opening_batches_without_enabling_execution() {
+    let initial = settings(pm_strategies::SYMMETRIC_MAKER_V2);
+    let change = |s: &pm_control::Settings, patch| {
+        let update = serde_json::from_value(json!({
+            "request_id":format!("batch-{}", s.revision), "expected_revision":s.revision,
+            "strategy_patch":patch
+        }))
+        .unwrap();
+        s.candidate(&update, 1, false)
+    };
+    let dual = change(
+        &initial,
+        json!({
+            "levels":1, "opening_batch_levels":2, "max_inflight_per_side":3,
+            "net_cap":5., "max_open_exposure":15., "side_cap":15., "obi_threshold":0., "reduce_edge":0.02
+        }),
+    )
+    .unwrap();
+    assert_eq!(dual.strategy["opening_batch_levels"], 2);
+    let triple = change(&dual, json!({"opening_batch_levels":3})).unwrap();
+    assert_eq!(triple.strategy["opening_batch_levels"], 3);
+    assert!(!triple.order_submission_enabled);
+    for bad in [
+        json!({"opening_batch_levels":1}),
+        json!({"opening_batch_levels":4}),
+        json!({"max_inflight_per_side":2}),
+        json!({"max_open_exposure":4.}),
+        json!({"full_cap_edge":0.08}),
+        json!({"side_cap":null}),
+        json!({"reduce_edge":null}),
+    ] {
+        assert!(change(&triple, bad).is_err());
+    }
+    let original = change(&triple, json!({"opening_batch_levels":null})).unwrap();
+    assert!(original.strategy["opening_batch_levels"].is_null());
+    assert!(!original.order_submission_enabled);
 }
 
 #[test]

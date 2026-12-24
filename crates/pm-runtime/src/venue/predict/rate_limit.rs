@@ -2,6 +2,7 @@
 use super::recovery::{Retryable, retry_after};
 use reqwest::{Method, header::HeaderMap};
 use std::{
+    cmp::Ordering,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -59,14 +60,61 @@ fn limited(wait: Duration) -> anyhow::Error {
     .context(RateLimited)
 }
 
+#[derive(Clone, Copy)]
+struct ResponseTime {
+    received: Instant,
+    date: Option<i64>,
+    minute_ttl: Option<i64>,
+}
+
+impl ResponseTime {
+    fn new(headers: &HeaderMap, received: Instant) -> Self {
+        let date = headers
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| chrono::DateTime::parse_from_rfc2822(v).ok())
+            .map(|date| date.timestamp());
+        let minute_ttl = entries(headers, "ratelimit")
+            .find(|(name, _)| *name == "rpm")
+            .and_then(|(_, fields)| number(fields, "t"))
+            .filter(|n| (1..=60).contains(n))
+            .map(|n| n as i64);
+        Self {
+            received,
+            date,
+            minute_ttl,
+        }
+    }
+
+    fn compare(self, old: Self, second: bool) -> Option<Ordering> {
+        if let (Some(a), Some(b)) = (self.date, old.date) {
+            let width = if second { 1 } else { 60 };
+            return Some(a.div_euclid(width).cmp(&b.div_euclid(width)));
+        }
+        // 缺少 Date 时，分钟倒计时给出秒在分钟内的位置。按单调时间就近还原跨分或迟到的回执。
+        let delta = old.minute_ttl? - self.minute_ttl?;
+        let elapsed = self
+            .received
+            .saturating_duration_since(old.received)
+            .as_secs() as i64;
+        let minutes = (elapsed - delta + 30).div_euclid(60);
+        let advance = minutes * 60 + delta;
+        // 倒计时异常跳变时，不能据此提前补充额度。
+        (advance <= elapsed + 1).then(|| if second { advance } else { minutes }.cmp(&0))
+    }
+}
+
 #[derive(Default)]
 struct Window {
     remaining: u64,
     reset: Option<Instant>,
     policy: Option<(u64, Duration)>,
     estimated: bool,
-    // t 只有整数秒，较晚到期的回报可能已属于下一个窗口。
-    overlap: Option<(Instant, u64)>,
+    last: Option<ResponseTime>,
+    spent: u64,
+    retry_until: Option<Instant>,
+    // 时间信息不足的回执独立到期，不能把旧余额延长到新回执的截止时刻。
+    uncertain: Vec<(Instant, u64)>,
 }
 
 impl Window {
@@ -75,52 +123,90 @@ impl Window {
         if self.reset.is_none_or(|t| t > now) {
             return;
         }
-        if let Some((until, left)) = self.overlap.take().filter(|&(until, _)| until > now) {
-            self.reset = Some(until);
-            self.remaining = left;
-            self.estimated = false;
-        } else if let Some((quota, width)) = self.policy {
+        if let Some((quota, width)) = self.policy {
             self.remaining = quota;
             self.reset = now.checked_add(width);
             self.estimated = true;
+            self.spent = 0;
         }
     }
 
     fn spend(&mut self, cost: u64) {
         self.remaining = self.remaining.saturating_sub(cost);
-        if let Some((_, left)) = &mut self.overlap {
+        self.spent = self.spent.saturating_add(cost);
+        for (_, left) in &mut self.uncertain {
             *left = left.saturating_sub(cost);
         }
     }
 
     fn wait(&self, now: Instant, reserve: u64) -> Option<Duration> {
         let primary = self.reset.filter(|_| self.remaining <= reserve);
-        let overlap = self.overlap.filter(|&(_, n)| n <= reserve).map(|(t, _)| t);
-        primary.max(overlap).filter(|&t| t > now).map(|t| t - now)
+        let overlap = self
+            .uncertain
+            .iter()
+            .filter(|(_, n)| *n <= reserve)
+            .map(|(t, _)| *t)
+            .max();
+        primary
+            .max(overlap)
+            .max(self.retry_until)
+            .filter(|&t| t > now)
+            .map(|t| t - now)
     }
 
-    fn update(&mut self, now: Instant, remaining: u64, seconds: u64, rejected: bool) {
+    fn update(
+        &mut self,
+        time: ResponseTime,
+        second: bool,
+        policy: Option<(u64, Duration)>,
+        remaining: u64,
+        seconds: u64,
+        retry: Option<Duration>,
+    ) {
+        let now = time.received;
+        let order = self.last.and_then(|last| time.compare(last, second));
         let until = now
             .checked_add(Duration::from_secs(seconds.max(1)))
             .unwrap_or(now + Duration::from_secs(1));
+        // 429 的明确等待时间独立于窗口余额，迟到的回执不能倒退窗口或缩短等待。
+        if let Some(delay) = retry
+            && remaining == 0
+        {
+            self.retry_until = self
+                .retry_until
+                .max(Some(until))
+                .max(now.checked_add(delay));
+        }
+        if order == Some(Ordering::Less) {
+            return;
+        }
+        self.policy = policy.or(self.policy);
         self.roll(now);
+        self.uncertain.retain(|&(end, _)| end > now);
+        self.last = Some(time);
+        let spent = std::mem::take(&mut self.spent);
+        if order == Some(Ordering::Greater) && !self.estimated {
+            // 新窗口已由服务端确认。不能把本地尚未收到回执的一批请求也退回。
+            self.remaining = self
+                .policy
+                .map_or(remaining, |(q, _)| remaining.min(q.saturating_sub(spent)));
+            self.reset = Some(until);
+            self.uncertain.clear();
+            return;
+        }
         // 同窗口的响应可能乱序，旧响应不能把已消耗的额度加回来。
         if let Some(reset) = self.reset.filter(|&reset| reset > now) {
             if self.estimated {
                 self.reset = Some(until);
                 self.estimated = false;
-            } else if rejected && remaining == 0 {
-                // 迟到的 429 可能缺少重置头，不能用兜底时间提前打开已耗尽的窗口。
-                self.reset = Some(if self.remaining == 0 {
-                    reset.max(until)
-                } else {
-                    until
-                });
+            } else if retry.is_some() && remaining == 0 {
+                self.reset = Some(until);
+            } else if order == Some(Ordering::Equal) {
+                self.reset = Some(reset.max(until));
             } else if until > reset {
-                // 旧计时器到期前，两份余量都要扣减本地新请求。
-                let (end, left) = self.overlap.get_or_insert((until, remaining));
-                *end = (*end).max(until);
-                *left = (*left).min(remaining);
+                self.uncertain
+                    .retain(|&(end, left)| end > until || left < remaining);
+                self.uncertain.push((until, remaining));
             }
             self.remaining = self.remaining.min(remaining);
         } else {
@@ -207,6 +293,8 @@ impl Windows {
         rejected: bool,
         now: Instant,
     ) -> anyhow::Result<()> {
+        let time = ResponseTime::new(headers, now);
+        let retry = rejected.then(|| retry_after(headers).unwrap_or_default());
         let minute = if route == Route::Other {
             &mut self.other
         } else {
@@ -223,15 +311,19 @@ impl Windows {
                 .find(|(key, _)| *key == name)
                 .map(|(_, fields)| fields);
             let width = policy.and_then(|fields| number(fields, "w"));
-            let bucket = match (name, width) {
-                ("rps", _) | (_, Some(1)) if route.write() => &mut self.writes,
-                ("rpm", _) | (_, Some(60)) => &mut *minute,
-                _ => continue,
+            let second = route.write() && (name == "rps" || width == Some(1));
+            let bucket = if second {
+                &mut self.writes
+            } else if name == "rpm" || width == Some(60) {
+                &mut *minute
+            } else {
+                continue;
             };
-            if let (Some(q), Some(w @ (1 | 60))) = (policy.and_then(|p| number(p, "q")), width) {
-                bucket.policy = Some((q, Duration::from_secs(w)));
-            }
-            bucket.update(now, left, reset, rejected);
+            let policy = policy
+                .and_then(|p| number(p, "q"))
+                .zip(width.filter(|w| matches!(w, 1 | 60)))
+                .map(|(q, w)| (q, Duration::from_secs(w)));
+            bucket.update(time, second, policy, left, reset, retry);
             parsed = true;
             exhausted |= left == 0;
         }
@@ -255,9 +347,9 @@ impl Windows {
             let reset =
                 value("ratelimit-reset").or_else(|| retry_after(headers).map(|v| v.as_secs()));
             if rejected {
-                bucket.update(now, 0, reset.unwrap_or(1), true);
+                bucket.update(time, per_second, None, 0, reset.unwrap_or(1), retry);
             } else if let (Some(left), Some(reset)) = (value("ratelimit-remaining"), reset) {
-                bucket.update(now, left, reset, false);
+                bucket.update(time, per_second, None, left, reset, None);
             }
         }
         if rejected {
@@ -343,6 +435,116 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("ratelimit", value.parse().unwrap());
         h
+    }
+
+    fn budgets(left: u64, minute: u64, seconds: u64) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "ratelimit-policy",
+            r#""rps";q=40;w=1, "rpm";q=500;w=60"#.parse().unwrap(),
+        );
+        h.insert(
+            "ratelimit",
+            format!(r#""rps";r={left};t=1, "rpm";r={minute};t={seconds}"#)
+                .parse()
+                .unwrap(),
+        );
+        h
+    }
+
+    #[test]
+    fn consecutive_seconds_do_not_chain_old_balances_across_resets() {
+        // 5408087，22:30:22 至 24 秒分别消耗 15、18、2 次，第三秒仍可挂单。
+        let mut w = Windows::default();
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        w.observe(Submit, &budgets(39, 370, 38), false, at(333))
+            .unwrap();
+        w.take_units(Submit, at(600), 14).unwrap();
+        w.observe(Submit, &budgets(25, 356, 38), false, at(987))
+            .unwrap();
+        w.take_units(Submit, at(1100), 8).unwrap();
+        w.observe(Submit, &budgets(32, 348, 37), false, at(1292))
+            .unwrap();
+        w.take_units(Submit, at(1600), 10).unwrap();
+        w.observe(Submit, &budgets(22, 338, 37), false, at(1842))
+            .unwrap();
+        w.take(Submit, at(2078)).unwrap();
+        w.observe(Submit, &budgets(39, 337, 36), false, at(2152))
+            .unwrap();
+        w.take(Cancel, at(2152)).unwrap();
+        w.observe(Cancel, &budgets(38, 336, 36), false, at(2174))
+            .unwrap();
+        w.take_units(Submit, at(2174), 3).unwrap();
+    }
+
+    #[test]
+    fn next_minute_releases_old_reserve_and_ignores_late_headers() {
+        let mut w = Windows::default();
+        let now = Instant::now();
+        let next = now + Duration::from_millis(200);
+        w.observe(Submit, &budgets(8, 20, 1), false, now).unwrap();
+        assert!(w.take(Submit, now).is_err());
+        w.take(Cancel, next).unwrap();
+        w.observe(Cancel, &budgets(39, 499, 60), false, next)
+            .unwrap();
+        w.observe(Submit, &budgets(7, 19, 1), false, next).unwrap();
+        w.take_units(Submit, next, 3).unwrap();
+    }
+
+    #[test]
+    fn dated_reset_preserves_concurrent_batches_and_ignores_old_policy() {
+        let mut w = Windows::default();
+        let now = Instant::now();
+        let next = now + Duration::from_millis(100);
+        let mut first = headers(r#""rps";r=39;t=1"#);
+        first.insert("date", "Thu, 24 Dec 2026 12:00:00 GMT".parse().unwrap());
+        first.insert("ratelimit-policy", r#""rps";q=40;w=1"#.parse().unwrap());
+        w.observe(Submit, &first, false, now).unwrap();
+        for _ in 0..2 {
+            w.take_units(Submit, now, 15).unwrap();
+        }
+        let mut current = first.clone();
+        current.insert("date", "Thu, 24 Dec 2026 12:00:01 GMT".parse().unwrap());
+        w.observe(Submit, &current, false, next).unwrap();
+        first.insert("ratelimit", r#""rps";r=0;t=1"#.parse().unwrap());
+        first.insert("ratelimit-policy", r#""rps";q=6;w=1"#.parse().unwrap());
+        w.observe(Submit, &first, false, next).unwrap();
+        w.take_units(Submit, next, 5).unwrap();
+        w.observe(Submit, &current, false, next).unwrap();
+        assert!(w.take(Submit, next).is_err());
+        w.take_units(Submit, next + Duration::from_secs(1), 15)
+            .unwrap();
+    }
+
+    #[test]
+    fn new_second_does_not_bypass_explicit_retry_after() {
+        let mut w = Windows::default();
+        let now = Instant::now();
+        let mut response = budgets(0, 300, 21);
+        response.insert("retry-after", "2".parse().unwrap());
+        assert!(w.observe(Submit, &response, true, now).is_err());
+        let next = now + Duration::from_millis(200);
+        w.observe(Submit, &budgets(39, 299, 20), false, next)
+            .unwrap();
+        assert!(w.take(Cancel, now + Duration::from_secs(1)).is_err());
+        w.take(Submit, now + Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn undated_write_balance_expires_without_chaining_to_later_reports() {
+        let mut w = Windows::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        w.observe(Submit, &headers(r#""rps";r=7;t=1"#), false, now)
+            .unwrap();
+        w.observe(Submit, &headers(r#""rps";r=6;t=1"#), false, at(500))
+            .unwrap();
+        w.take(Submit, at(600)).unwrap();
+        w.observe(Submit, &headers(r#""rps";r=39;t=1"#), false, at(900))
+            .unwrap();
+        assert!(w.take(Submit, at(1100)).is_err());
+        w.take(Submit, at(1500)).unwrap();
     }
 
     #[test]

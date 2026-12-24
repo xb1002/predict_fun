@@ -3075,6 +3075,94 @@ async fn ladder_holds_ready_orders_until_latest_market_and_inventory_checks() {
 }
 
 #[tokio::test]
+async fn opening_batch_submits_three_post_only_orders_then_removes_two_on_first_fill() {
+    use pm_contracts::Strategy;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+    let config =
+        crate::config::RuntimeConfig::load_readonly(dir.join("predict-maker-v2-f-batch.json"))
+            .unwrap();
+    let mut maker = pm_strategies::create_strategy(
+        &config.strategy_name,
+        Some(config.strategy_config().unwrap()),
+    )
+    .unwrap();
+    let (mut s, _dir, fill, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    s.enable_ladder();
+    s.manual_cancels = true;
+    s.account.collateral = integer("50000000000000000000").unwrap();
+    s.account.recompute_available(&s.assembly.state).unwrap();
+    let (_, market) = intent(&s, "456", 5.);
+    let metadata = serde_json::from_value(json!({
+        "market_id":"456","slug":"btc","category_id":"1","start_ns":market.start_ns,
+        "expiry_ns":market.expiry_ns,"yes_id":"yes-456","no_id":"no-456",
+        "price_feed_id":1,"symbol":"btc","decimal_precision":2,"trading_enabled":true
+    }))
+    .unwrap();
+    s.start_prepare_market(&metadata).unwrap();
+    until(&mut s, |s| s.requests.is_empty()).await;
+    let mut ctx = common::context(0.45, 0.45);
+    ctx.market.market_id = market.market_id.clone();
+    ctx.market.yes_instrument_id = market.yes_instrument_id.clone();
+    ctx.market.no_instrument_id = market.no_instrument_id.clone();
+    ctx.pricing.market_id = market.market_id.clone();
+    ctx.market.yes_bid = 0.40;
+    ctx.market.yes_ask = 0.41;
+    ctx.market.no_bid = 0.59;
+    ctx.market.no_ask = 0.60;
+    ctx.market.spot_obi = Some(0.1);
+    ctx.execution.market_id = market.market_id.clone();
+    ctx.market.timestamp_ns = pm_market_data::time::now_ns();
+    ctx.market.expiry_ns = market.expiry_ns;
+    let orders = maker.decide(&ctx).unwrap();
+    assert_eq!(orders.len(), 3);
+    for order in &orders {
+        let (id, denied) = s.start_submit(order, &market).unwrap();
+        assert!(denied.is_none());
+        maker.register_order(&id, order).unwrap();
+    }
+    for update in until(&mut s, |s| s.requests.is_empty()).await {
+        maker.apply_order_update(&update).unwrap();
+        s.observe_quote_id(&mut maker, &update);
+    }
+    let snap = s.snapshot(&market, pm_market_data::time::now_ns()).unwrap();
+    assert_eq!(snap.pending_yes_qty, 15.);
+    maker.recheck_limits(&snap);
+    s.sync_quotes(&mut maker, false).unwrap();
+    s.dispatch_ladder(|_| Some((i64::MAX, 3))).unwrap();
+    let mut updates = s.poll().await.unwrap();
+    updates.extend(until(&mut s, |s| s.requests.is_empty()).await);
+    for update in updates {
+        maker.apply_order_update(&update).unwrap();
+        s.observe_quote_id(&mut maker, &update);
+    }
+    assert_eq!(server.state.batches.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.identities.lock().unwrap().len(), 3);
+    let mut event = maker_match(&server, fill, false);
+    event["details"]["quantity"] = "5.000".into();
+    event["fill"] = json!({"executedSizeWei":"5000000000000000000","executedPriceWei":"400000000000000000","executedValueWei":"2000000000000000000"});
+    for update in deliver(&mut s, event) {
+        maker.apply_order_update(&update).unwrap();
+    }
+    let snap = s.snapshot(&market, pm_market_data::time::now_ns()).unwrap();
+    assert_eq!((snap.yes_position_qty, snap.pending_yes_qty), (5., 10.));
+    maker.recheck_limits(&snap);
+    assert_eq!(maker.cancel_orders().len(), 2);
+    *server.state.removal.lock().unwrap() = "removed".into();
+    s.sync_quotes(&mut maker, false).unwrap();
+    let removed = until(&mut s, |s| s.requests.is_empty()).await;
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(removed.len(), 2);
+    for update in removed {
+        assert_eq!(update.reason, "removed");
+        maker.apply_order_update(&update).unwrap();
+    }
+    ctx.execution = s.snapshot(&market, pm_market_data::time::now_ns()).unwrap();
+    assert_eq!(ctx.execution.pending_yes_qty, 0.);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn ladder_batches_only_available_tokens_in_original_order_and_tracks_each_result() {
     let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
     let server = server(&mut s).await;

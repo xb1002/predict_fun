@@ -256,7 +256,14 @@ pub fn canonical(name: &str, config: Value) -> Result<Value> {
         StrategyConfig::Tail(c) => serde_json::to_value(c)?,
         StrategyConfig::TailV2(c) => serde_json::to_value(c)?,
         StrategyConfig::Maker(c) => serde_json::to_value(c)?,
-        StrategyConfig::MakerV2(c) => serde_json::to_value(c)?,
+        StrategyConfig::MakerV2(c) => {
+            // 旧策略文件可省略这些项，控制接口仍需支持从单挂切换到批量开仓。
+            let mut value = serde_json::to_value(&c)?;
+            value["opening_batch_levels"] = serde_json::to_value(c.opening_batch_levels)?;
+            value["max_open_exposure"] = serde_json::to_value(c.max_open_exposure)?;
+            value["side_cap"] = serde_json::to_value(c.side_cap)?;
+            value
+        }
     })
 }
 impl Settings {
