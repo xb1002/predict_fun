@@ -489,6 +489,10 @@ fn shutdown_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>
     Ok(tokio::signal::ctrl_c())
 }
 
+fn monitor_stale(timeout: Option<Duration>, heartbeat: Option<Instant>) -> bool {
+    timeout.is_some_and(|limit| heartbeat.is_none_or(|last| last.elapsed() >= limit))
+}
+
 pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> {
     ensure!(
         config.venue == crate::config::Venue::Predict,
@@ -613,6 +617,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         let (control_tx,mut control_rx)=tokio::sync::mpsc::channel(256);
         let (_stop,stop_rx)=tokio::sync::watch::channel(false);
         let control_config=config.control.clone();
+        let monitor_timeout = control_config.as_ref().and_then(|c| c.monitor_timeout_seconds)
+            .map(|s| Duration::from_secs(s.get()));
+        let mut heartbeat = None;
         let controlling=async {if let Some(c)=&control_config {crate::control::serve(c,control_tx,stop_rx).await} else {std::future::pending::<Result<()>>().await}};
         tokio::pin!(controlling);
         let mut recorder=config.log_dir.as_ref().map(|d|Recorder::start_with_config(d.join("runtime.jsonl"),config.strategy_recording.clone())).transpose()?;
@@ -704,6 +711,19 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
             }
             let repairing = !waiting_bars.is_empty();
             let now=pm_market_data::time::now_ns();
+            // 心跳只在本次进程内生效。超时先持久化禁单，再走正常停机撤单及账户核对。
+            if settings.order_submission_enabled && monitor_stale(monitor_timeout, heartbeat) {
+                let pause = pm_control::Update {
+                    request_id: format!("monitor-expired-{}", settings.revision),
+                    expected_revision: settings.revision,
+                    order_submission_enabled: Some(false),
+                    strategy_patch: None,
+                    gtc_patch: None,
+                };
+                apply_control(&mut config, &mut settings, &mut markets, &pause, now, &recorder, &run_id,
+                    execution.as_ref().is_some_and(|s| !s.dry_run()))?;
+                break;
+            }
             if last_health.elapsed()>=Duration::from_secs(config.observability.window_seconds) {
                 if let Some(r)=&recorder {r.record_metrics(crate::recording::MetricsRecord {
                     schema_version:2,kind:"metrics_window",run_id:run_id.clone(),timestamp_ns:now,
@@ -804,9 +824,18 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
 
                 match command {
                     crate::control::Command::Status(reply)=>{let _=reply.send(control_snapshot(&settings,&run_id,now,execution.as_ref()));}
-                    crate::control::Command::Maintenance(reply)=>{let _=reply.send(maintenance_snapshot(&settings,&run_id,now,execution.as_ref(),&markets)?);}
+                    crate::control::Command::Maintenance {heartbeat: contact, reply}=>{
+                        let state=maintenance_snapshot(&settings,&run_id,now,execution.as_ref(),&markets)?;
+                        if reply.send(state).is_ok() && contact.is_some() {
+                            heartbeat=contact;
+                        }
+                    }
                     crate::control::Command::Update(update,reply)=>{
-                        let result=apply_control(&mut config,&mut settings,&mut markets,&update,now,&recorder,&run_id,execution.as_ref().is_some_and(|s| !s.dry_run()));
+                        let result=if update.order_submission_enabled == Some(true) && monitor_stale(monitor_timeout, heartbeat) {
+                            Err(anyhow::anyhow!("fresh monitor heartbeat required"))
+                        } else {
+                            apply_control(&mut config,&mut settings,&mut markets,&update,now,&recorder,&run_id,execution.as_ref().is_some_and(|s| !s.dry_run()))
+                        };
                         if result.is_ok() && let Some(session) = &mut execution {
                             recheck_quotes(session, &mut markets, settings.order_submission_enabled, report_withdrawal)?;
                         }
@@ -1781,6 +1810,16 @@ mod tests {
         assert!(!events.take_resume(false));
         assert!(events.take_resume(true));
         assert!(!events.take_resume(true));
+    }
+
+    #[test]
+    fn monitored_execution_needs_a_fresh_contact_in_this_process() {
+        let timeout = Some(Duration::from_secs(30));
+        let now = Instant::now();
+        assert!(!monitor_stale(None, None));
+        assert!(monitor_stale(timeout, None));
+        assert!(!monitor_stale(timeout, Some(now)));
+        assert!(monitor_stale(timeout, Some(now - Duration::from_secs(30))));
     }
 
     #[test]

@@ -465,6 +465,75 @@ fn quotes(strategy: &mut Maker, ctx: &DecisionContext) -> Vec<(Outcome, u32, f64
 }
 
 #[test]
+fn single_level_caps_each_outcome_even_when_fully_paired() {
+    use Outcome::{No, Yes};
+    let cfg = Config {
+        levels: 1,
+        net_cap: 5.,
+        side_cap: Some(15.),
+        max_inflight_per_side: 1,
+        obi_threshold: Some(0.),
+        reduce_edge: Some(0.03),
+        reduce_levels: Some(1),
+        ..Default::default()
+    };
+    for cap in [4.99, f64::INFINITY, f64::NAN] {
+        assert!(
+            Config {
+                side_cap: Some(cap),
+                ..cfg.clone()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    let mut maker = Maker::new(cfg).unwrap();
+    let mut ctx = book(0.50, 0.43, 0.57);
+    ctx.market.spot_obi = Some(0.1);
+    ctx.execution.yes_position_qty = 12.;
+    ctx.execution.no_position_qty = 12.;
+    assert_eq!(quotes(&mut maker, &ctx), [(Yes, 44, 3.)]);
+    ctx.market.spot_obi = Some(-0.1);
+    assert_eq!(quotes(&mut maker, &ctx), [(No, 44, 3.)]);
+    ctx.execution.yes_position_qty = 15.;
+    ctx.market.spot_obi = Some(0.1);
+    assert_eq!(quotes(&mut maker, &ctx), [(No, 44, 3.)]);
+    ctx.execution.no_position_qty = 15.;
+    ctx.market.spot_obi = Some(0.);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+}
+
+#[test]
+fn side_cap_reserves_external_orders_and_retires_over_limit_quotes_before_ack() {
+    let mut maker = Maker::new(Config {
+        side_cap: Some(15.),
+        net_cap: 15.,
+        levels: 3,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut ctx = book(0.65, 0.50, 0.51);
+    ctx.execution.yes_position_qty = 7.;
+    ctx.execution.no_position_qty = 7.;
+    ctx.execution.pending_yes_qty = 4.;
+    ctx.execution.rollback_yes_qty = 1.;
+    let orders = maker.decide(&ctx).unwrap();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].quantity, 3.);
+    maker.register_order("waiting", &orders[0]).unwrap();
+    ctx.execution.pending_yes_qty = 7.;
+    maker.recheck_limits(&ctx.execution);
+    assert!(maker.retiring_orders().next().is_none());
+    // 另一张订单迟到成交，目标价不变也不能恢复这张待撤单。
+    ctx.execution.yes_position_qty += 1.;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert_eq!(maker.retiring_orders().count(), 1);
+    maker.observe_order_id("market", "waiting", false);
+    maker.recheck_limits(&ctx.execution);
+    assert_eq!(maker.cancel_orders(), ["waiting"]);
+}
+
+#[test]
 fn signed_obi_filters_and_retires_opening_orders_even_on_execution_ticks() {
     let mut ctx = book(0.50, 0.43, 0.57);
     let mut maker = Maker::new(Config {

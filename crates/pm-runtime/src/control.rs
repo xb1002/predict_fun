@@ -15,11 +15,16 @@ use tokio::sync::oneshot;
 pub struct Config {
     pub bind: SocketAddr,
     pub token_file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_timeout_seconds: Option<std::num::NonZeroU64>,
 }
 #[derive(Debug)]
 pub enum Command {
     Status(oneshot::Sender<pm_control::Snapshot>),
-    Maintenance(oneshot::Sender<pm_control::MaintenanceSnapshot>),
+    Maintenance {
+        heartbeat: Option<std::time::Instant>,
+        reply: oneshot::Sender<pm_control::MaintenanceSnapshot>,
+    },
     Update(pm_control::Update, oneshot::Sender<pm_control::Reply>),
 }
 
@@ -128,11 +133,15 @@ async fn update(
 async fn maintenance(
     State(s): State<Service>,
     headers: HeaderMap,
+    method: axum::http::Method,
 ) -> Result<Json<pm_control::MaintenanceSnapshot>, StatusCode> {
     authorize(&headers, &s.token)?;
     let (tx, rx) = oneshot::channel();
     s.sender
-        .send(Command::Maintenance(tx))
+        .send(Command::Maintenance {
+            heartbeat: (method == axum::http::Method::POST).then(std::time::Instant::now),
+            reply: tx,
+        })
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(
@@ -160,6 +169,7 @@ pub async fn serve(
     let router = Router::new()
         .route("/status", get(status))
         .route("/maintenance", get(maintenance))
+        .route("/heartbeat", axum::routing::post(maintenance))
         .route("/update", axum::routing::post(update))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         .with_state(service);

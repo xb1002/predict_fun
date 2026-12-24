@@ -24,6 +24,8 @@ pub struct SymmetricMakerV2Config {
     pub levels: usize,
     pub order_quantity: f64,
     pub net_cap: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_cap: Option<f64>,
     pub max_inflight_per_side: usize,
     pub obi_threshold: Option<f64>,
     pub full_cap_edge: Option<f64>,
@@ -39,6 +41,7 @@ impl Default for SymmetricMakerV2Config {
             levels: 5,
             order_quantity: 5.,
             net_cap: 50.,
+            side_cap: None,
             max_inflight_per_side: 10,
             obi_threshold: None,
             full_cap_edge: None,
@@ -75,6 +78,12 @@ impl Validate for SymmetricMakerV2Config {
             self.net_cap.is_finite() && self.net_cap >= self.order_quantity,
             "net_cap",
             "必须为有限数且不小于每单数量",
+        )?;
+        check(
+            self.side_cap
+                .is_none_or(|v| v.is_finite() && v >= self.net_cap),
+            "side_cap",
+            "必须为有限数且不小于 net_cap",
         )?;
         check(
             self.obi_threshold.is_none_or(|x| (-1.0..=1.0).contains(&x)),
@@ -327,8 +336,17 @@ impl SymmetricMakerV2Strategy {
     }
 
     pub fn recheck_limits(&mut self, e: &ExecutionSnapshot) -> [f64; 2] {
+        self.recheck_room(e).0
+    }
+
+    fn recheck_room(&mut self, e: &ExecutionSnapshot) -> ([f64; 2], [f64; 2]) {
         let mut used = position_exposure(e);
         let pending = [e.pending_yes_qty, e.pending_no_qty];
+        let held = [
+            e.yes_position_qty + e.rollback_yes_qty,
+            e.no_position_qty + e.rollback_no_qty,
+        ];
+        let mut room = [0.; 2];
         let orders = self
             .state
             .ladder_markets
@@ -336,16 +354,20 @@ impl SymmetricMakerV2Strategy {
             .or_default();
         for (s, side) in orders.iter_mut().enumerate() {
             let local: f64 = side.iter().map(MakerOrder::remaining).sum();
-            used[s] += local.max(pending[s]);
+            let reserved = local.max(pending[s]);
+            used[s] += reserved;
+            room[s] = self.config.net_cap - used[s];
+            if let Some(cap) = self.config.side_cap {
+                // 两侧已配平的份数仍占用各自的单边额度，待撤单继续预留。
+                room[s] = room[s].min(cap - held[s] - reserved);
+            }
             for order in side {
-                if used[s] > self.config.net_cap + EPS
-                    || order.remaining() > self.config.order_quantity + EPS
-                {
+                if room[s] < -EPS || order.remaining() > self.config.order_quantity + EPS {
                     order.retiring = true;
                 }
             }
         }
-        used
+        (used, room)
     }
 
     pub fn retiring_orders(&self) -> impl Iterator<Item = &MakerOrder> {
@@ -433,7 +455,7 @@ impl Strategy for SymmetricMakerV2Strategy {
             .filter(|v| *v > 0. && *v < 1.)
             .ok_or(StrategyError::MissingTickSize)?;
         let position = position_exposure(e);
-        let mut used = self.recheck_limits(e);
+        let (used, mut room) = self.recheck_room(e);
         let orders = self.state.ladder_markets.get_mut(&m.market_id).unwrap();
         self.rejected.refresh(m);
         let cfg = &self.config;
@@ -480,7 +502,7 @@ impl Strategy for SymmetricMakerV2Strategy {
                     // 仅在还不能发撤单时允许目标价回归。已发撤单必须等终态。
                     if order.remaining() > goals[i].max_quantity + EPS {
                         order.retiring = true;
-                    } else if !order.acknowledged && used[s] <= cfg.net_cap + EPS {
+                    } else if !order.acknowledged && room[s] >= -EPS {
                         order.retiring = false;
                     }
                 } else {
@@ -489,6 +511,9 @@ impl Strategy for SymmetricMakerV2Strategy {
             }
             let mut count = orders[s].len();
             let mut sent = 0.;
+            if reducing {
+                room[s] = room[s].min(-used[s]);
+            }
             for (target, present) in goals.into_iter().zip(matched) {
                 let price = target.price;
                 if price == 0. || count >= cfg.max_inflight_per_side {
@@ -497,15 +522,10 @@ impl Strategy for SymmetricMakerV2Strategy {
                 if present {
                     continue;
                 }
-                let room = if reducing {
-                    -used[s]
-                } else {
-                    cfg.net_cap - used[s]
-                };
-                if !room.is_finite() || room <= EPS {
+                if !room[s].is_finite() || room[s] <= EPS {
                     break;
                 }
-                let mut budget = room.min(target.max_quantity);
+                let mut budget = room[s].min(target.max_quantity);
                 if dynamic {
                     // 梯队外更优价的撤单在途仍占动态额度，所有价格仍受硬上限约束。
                     let ahead: f64 = orders[s]
@@ -540,7 +560,7 @@ impl Strategy for SymmetricMakerV2Strategy {
                     continue;
                 }
                 count += 1;
-                used[s] += qty;
+                room[s] -= qty;
                 sent += qty;
                 collateral -= price * qty;
                 intents.push(buy_quote(
