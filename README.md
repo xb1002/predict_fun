@@ -51,6 +51,10 @@ PM_COUNT_MARK_RV_ARTIFACT="$PWD/models/v2/width" PM_ACTIVITY_FHS_ARTIFACT="$PWD/
 
 YES 最终价为方向修正价减历史偏差、加宽度差值，再按研究规则限幅。NO 取补数。每场独立维护状态，仅有效行情推进。Maker 回执复用缓存，定时复核和 RV 发布后的复核只做试算。日志中的 `base_up_probability` 为调整前的 V2，`raw_up_probability` 仍对应未处理 RV。运行元数据记录组合标识、修正配置和参考表摘要。
 
+Predict Maker V2 在合约盘口缺失、单边、过期或失去同步时仍可计算概率。开盘价须已确认，市场尚未到期或结算，现货和模型输入均须有效。现货更新推进定价状态，行情安静时每 100 ms 试算。交易侧继续撤回失效报价，补算结果不会写入 Maker 报价缓存或触发委托。
+
+查看连续定价时，合并评价流的 `decision` 和 `pricing_only`，按 `context.market.market_id` 分场并按 `context.market.timestamp_ns` 排序，读取 `context.pricing.up_probability`。两类记录按 `sampleIntervalMs` 独立采样。`pricing_only` 用 `book_reason` 标明盘口不可用原因，不含买卖价或交易意图，不计入交易决策或成交评价。
+
 启用宽度时，`dynamicWidth.reference` 必须匹配形状、RV 版本和校准截点。示例使用 [20261122](configs/width-reference-20261122.json)，复现 342 场及新增 239 场用 [20261221](configs/width-reference-20261221.json) 及同期两份模型。离线 `check` 输出已启用的定价配置，版本错配时拒绝加载。
 
 ```sh

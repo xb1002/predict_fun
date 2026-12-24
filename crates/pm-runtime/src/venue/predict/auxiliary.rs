@@ -343,6 +343,48 @@ mod tests {
     }
 
     #[test]
+    fn pricing_only_samples_never_replace_decisions_or_emit_orders() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("runtime.jsonl");
+        let mut r = Recorder::start_with_config(
+            &path,
+            crate::config::StrategyRecordingConfig {
+                enabled: true,
+                sample_interval_ms: 100,
+                ..Default::default()
+            },
+        )?;
+        let mut c = super::super::common::context(0.5, 0.5);
+        let t = 1_000_000_000;
+        c.market.expiry_ns = t + 100_000_000;
+        c.market.timestamp_ns = t;
+        record_decision(&r, "r", 1, t, c.clone(), vec![], None, false, 0, None)?;
+        for offset in [1, 2, 100_000_000] {
+            c.market.timestamp_ns = t + offset;
+            r.record_pricing_only("r", &c.market, &c.pricing, "yes_book_invalid")?;
+        }
+        r.flush_market(&c.market.market_id);
+        let health = r.health().evaluation.unwrap();
+        assert_eq!(health.decisions_seen, 1);
+        assert_eq!(health.signals_accepted, 0);
+        assert_eq!(health.sampled_depth, 0);
+        r.close()?;
+        let data = rows(&pm_archive::input::evaluation_path(&path));
+        assert_eq!(data.len(), 2);
+        assert!(data.iter().any(|w| w["kind"] == "decision"));
+        let price = data.iter().find(|w| w["kind"] == "pricing_only").unwrap();
+        assert_eq!(price["context"]["market"]["timestamp_ns"], t + 2);
+        assert_eq!(
+            price["context"]["pricing"]["up_probability"],
+            c.pricing.up_probability
+        );
+        assert!(price["context"]["market"].get("yes_bid").is_none());
+        assert!(price.get("intents").is_none() && price.get("decision_id").is_none());
+        assert_eq!(price["submission_enabled"], false);
+        Ok(())
+    }
+
+    #[test]
     fn only_tail_v2_can_trade_synced_one_sided_books_and_never_a_gap() {
         use pm_market_data::sources::{order_book::OrderBooks, predict};
         let m: PredictMarket = serde_json::from_value(json!({"slug":"sample","market_id":"123","category_id":"456","start_ns":1_000_000_000i64,"expiry_ns":301_000_000_000i64,"yes_id":"yes","no_id":"no","price_feed_id":1,"symbol":"btcusdt","decimal_precision":2,"trading_enabled":true})).unwrap();
@@ -375,7 +417,12 @@ mod tests {
                     r#"{"stream":"btcusdt@bookTicker","data":{"b":"100","a":"101","B":"1","A":"3"}}"#,
                     "t", t,
                 ).unwrap().remove(0);
+                assert!(snapshots.snapshot_for_pricing_only(t, false).is_none());
                 snapshots.receive(spot.event).unwrap();
+                let (without, why) = snapshots.snapshot_for_pricing_only(t, true).unwrap();
+                assert_eq!(why, "yes_book_missing");
+                assert_eq!(without.spot, 100.5);
+                assert!(snapshots.snapshot(t).unwrap().is_none());
                 assert!(snapshots.take_trigger());
                 let text = json!({"type":"M","topic":"predictOrderbook/123","data":{"marketId":123,"version":1,"updateTimestampMs":1100,"bids":bids,"asks":asks}}).to_string();
                 let predict::Message::Books(records) =
@@ -395,6 +442,23 @@ mod tests {
                 snapshots.ingest_book_freshness(clock.clone()).unwrap();
                 let tick = snapshots.snapshot(t).unwrap();
                 let tail = name == pm_strategies::TAIL_V2;
+                let observed = snapshots.snapshot_for_pricing_only(t + 1, false);
+                assert_eq!(observed.is_some(), tick.is_none());
+                if let Some((p, why)) = observed {
+                    assert_eq!(why, "yes_book_invalid");
+                    assert_eq!(p.timestamp_ns, t + 1);
+                    assert_eq!(p.spot_timestamp_ns, t);
+                    assert_eq!((p.yes_bid, p.yes_ask, p.no_bid, p.no_ask), (0., 0., 0., 0.));
+                    assert!(p.yes_bid_depth.is_none() && p.no_bid_depth.is_none());
+                    assert!(
+                        snapshots
+                            .snapshot_for_pricing_only(m.expiry_ns, false)
+                            .is_none()
+                    );
+                    snapshots.set_resolved(true);
+                    assert!(snapshots.snapshot_for_pricing_only(t + 1, false).is_none());
+                    snapshots.set_resolved(false);
+                }
                 assert_eq!(snapshots.take_trigger(), tail);
                 // 迟到的整簿和互补 NO 不能再次触发定价。
                 let older = text.replace("1100", "1099");
@@ -454,6 +518,11 @@ mod tests {
                         snapshots.market_data_unavailable_reason(next + 1),
                         Some("predict_book_unsynced")
                     );
+                    let (p, reason) = snapshots
+                        .snapshot_for_pricing_only(next + 1, false)
+                        .unwrap();
+                    assert_eq!(reason, "predict_book_unsynced");
+                    assert_eq!((p.yes_bid, p.yes_ask), (0., 0.));
                 }
             }
         }
@@ -525,6 +594,7 @@ mod tests {
         assert!(snapshot.take_trigger());
         let now = received + 30_000_000;
         let tick = snapshot.snapshot(now).unwrap().unwrap();
+        assert!(snapshot.snapshot_for_pricing_only(now, false).is_none());
         assert_eq!(tick.timestamp_ns, received);
         let order = snapshot.snapshot_for_decision(now, true).unwrap().unwrap();
         assert!(!snapshot.take_trigger());
@@ -542,6 +612,17 @@ mod tests {
                 .is_none()
         );
         assert_eq!(snapshot.last_unavailable_reason, Some("predict_book_stale"));
+        let (p, reason) = snapshot
+            .snapshot_for_pricing_only(1_200_000_000, false)
+            .unwrap();
+        assert_eq!(reason, "predict_book_stale");
+        assert_eq!((p.yes_bid, p.yes_ask), (0., 0.));
+        assert_eq!(p.spot_age_ns, 100_000_000);
+        assert!(
+            snapshot
+                .snapshot_for_pricing_only(received + snapshot.config.max_bbo_age_ns + 1, false)
+                .is_none()
+        );
         public
             .quote(&r, &config, "r", &snapshot, 1_200_000_000)
             .unwrap();

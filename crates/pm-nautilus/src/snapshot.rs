@@ -294,7 +294,6 @@ impl SnapshotAssembler {
     ) -> Result<Option<MarketSnapshot>> {
         self.last_unavailable_reason = None;
         self.advance(now)?;
-        let c = &self.instruments.context;
         if self.resolved {
             self.last_unavailable_reason = Some("market_resolved");
             return Ok(None);
@@ -306,15 +305,6 @@ impl SnapshotAssembler {
                 return Ok(None);
             }
         };
-        let BookSnapshot {
-            yes_bid,
-            yes_ask,
-            no_bid,
-            no_ask,
-            book_time,
-            book_source,
-            ..
-        } = books;
         let Some(latest) = self.pricing_input.latest_spot() else {
             self.last_unavailable_reason = Some("spot_missing");
             return Ok(None);
@@ -329,8 +319,64 @@ impl SnapshotAssembler {
             self.last_unavailable_reason = Some(reason);
             return Ok(None);
         }
+        Ok(Some(self.assemble(timestamp, latest.obi, books)))
+    }
+
+    /// 仅在合约盘口不可用时补算模型概率。调用方已 advance，不能消耗交易触发器。
+    pub fn snapshot_for_pricing_only(
+        &self,
+        now: i64,
+        market_trigger: bool,
+    ) -> Option<(MarketSnapshot, &'static str)> {
+        let c = &self.instruments.context;
+        if self.resolved
+            || !(c.start_ns..c.expiry_ns).contains(&now)
+            || self
+                .pricing_input
+                .unavailable_reason(now, self.config.max_bbo_age_ns)
+                .is_some()
+        {
+            return None;
+        }
+        let reason = self
+            .market_quotes
+            .unavailable_reason(&self.instruments, now, self.config.max_book_age_ns)
+            .or_else(|| self.market_quotes.snapshot(&self.instruments).err())?;
+        let latest = self.pricing_input.latest_spot()?;
+        let timestamp = if market_trigger {
+            latest
+                .received
+                .max(self.market_quotes.latest_visible().unwrap_or_default())
+        } else {
+            now
+        };
+        // 缺失侧沿用 0，丢弃两边深度与过期中价，不能拿旧盘口更新偏差。
+        (c.start_ns..=now).contains(&timestamp).then(|| {
+            (
+                self.assemble(timestamp, latest.obi, BookSnapshot::default()),
+                reason,
+            )
+        })
+    }
+
+    fn assemble(
+        &self,
+        timestamp: i64,
+        spot_obi: Option<f32>,
+        books: BookSnapshot,
+    ) -> MarketSnapshot {
+        let c = &self.instruments.context;
         let input = self.pricing_input.snapshot(timestamp);
-        Ok(Some(MarketSnapshot {
+        let BookSnapshot {
+            yes_bid,
+            yes_ask,
+            no_bid,
+            no_ask,
+            book_time,
+            book_source,
+            ..
+        } = books;
+        MarketSnapshot {
             timestamp_ns: timestamp,
             symbol: c.symbol.clone(),
             market_id: c.market_id.clone(),
@@ -338,7 +384,7 @@ impl SnapshotAssembler {
             no_instrument_id: c.no_instrument_id.clone(),
             expiry_ns: c.expiry_ns,
             spot: input.spot,
-            spot_obi: latest.obi,
+            spot_obi,
             strike: c.strike,
             yes_bid_depth: books.yes_bid_depth,
             no_bid_depth: books.no_bid_depth,
@@ -355,6 +401,6 @@ impl SnapshotAssembler {
             tick_size: c.tick_size,
             quantity_increment: c.quantity_increment,
             min_order_quantity: c.min_order_quantity,
-        }))
+        }
     }
 }

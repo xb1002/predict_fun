@@ -103,6 +103,7 @@ pub(crate) struct BookState {
     yes_clock: Option<BookFreshness>,
     pub(crate) policy: BookQuotePolicy,
 }
+#[derive(Default)]
 pub(crate) struct BookSnapshot {
     pub(crate) yes_bid_depth: Option<BidDepth>,
     pub(crate) no_bid_depth: Option<BidDepth>,
@@ -115,6 +116,10 @@ pub(crate) struct BookSnapshot {
     pub(crate) book_source: i64,
 }
 impl BookState {
+    pub(crate) fn latest_visible(&self) -> Option<i64> {
+        self.books.values().filter_map(|b| b.visible).max()
+    }
+
     pub(crate) fn new(policy: BookQuotePolicy) -> Self {
         Self {
             policy,

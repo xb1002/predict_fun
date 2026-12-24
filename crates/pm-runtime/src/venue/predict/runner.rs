@@ -143,6 +143,35 @@ impl Market {
         Some((self.maker.ladder_quote.as_ref()?.entry_until?, cap))
     }
 
+    // 只推进模型，不经过 ladder_price、策略决策或执行。定时复核只读修正状态。
+    fn price_without_book(
+        &mut self,
+        pricing: &mut pm_models::PricingEngine,
+        models: Option<&crate::factor_models::PricingModels>,
+        tick: Tick,
+        recorder: Option<&Recorder>,
+        run: &str,
+    ) -> Result<()> {
+        let Some((snapshot, reason)) = self
+            .snapshots
+            .snapshot_for_pricing_only(tick.now, tick.market_trigger)
+        else {
+            return Ok(());
+        };
+        if let SnapshotPrice::Ready(fair) = price_on_tick(
+            pricing,
+            models,
+            &self.snapshots,
+            &snapshot,
+            self.adjustments.as_mut(),
+            tick,
+        )? && let Some(r) = recorder
+        {
+            r.record_pricing_only(run, &snapshot, &fair, reason)?;
+        }
+        Ok(())
+    }
+
     fn recheck_published_model(
         &mut self,
         snapshot: &mut pm_contracts::MarketSnapshot,
@@ -558,7 +587,8 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
         }
     };
     let tail = config.strategy_name == pm_strategies::TAIL_V2;
-    let ladder = tail || config.strategy_name == pm_strategies::SYMMETRIC_MAKER_V2;
+    let maker = config.strategy_name == pm_strategies::SYMMETRIC_MAKER_V2;
+    let ladder = tail || maker;
     if ladder && let Some(session) = &mut execution {
         session.enable_ladder();
     }
@@ -865,7 +895,14 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 let execution_trigger = order_trigger || resume_trigger;
                 let tail_recheck = maintenance_tick && !market_trigger && !execution_trigger
                     && settings.order_submission_enabled && execution.is_some() && child.needs_tail_recheck(id);
-                if !market_trigger && !execution_trigger && !tail_recheck {continue;}
+                if !market_trigger && !execution_trigger && !tail_recheck {
+                    // 单边或空簿本身不一定触发 Maker，沿用 100ms 定时器复核。
+                    if maintenance_tick && maker && !baseline.conflicted(child.snapshots.instruments.context.start_ns) {
+                        child.price_without_book(&mut pricing, predictions.as_ref(),
+                            Tick {now, refresh:true, market_trigger:false}, recorder.as_ref(), &run_id)?;
+                    }
+                    continue;
+                }
                 if tail_recheck {metrics.increment("tail_timer_recheck");}
                 if order_trigger {metrics.increment("maker_order_trigger");}
                 if resume_trigger {metrics.increment("maker_resume_trigger");}
@@ -884,6 +921,10 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     report_withdrawal(id, &mut child.strategy, reason)?;
                     metrics.increment(reason);
                     record_status(&recorder,&run_id,id,reason,now,&mut statuses)?;
+                    if market_trigger && maker && !baseline.conflicted(child.snapshots.instruments.context.start_ns) {
+                        child.price_without_book(&mut pricing, predictions.as_ref(),
+                            Tick {now, refresh, market_trigger:true}, recorder.as_ref(), &run_id)?;
+                    }
                     continue;
                 };
                 let mut price = || price_on_tick(

@@ -409,13 +409,43 @@ impl Recorder {
         );
         Ok(())
     }
+    /// 与决策共用评价流，独立采样。无盘口时不生成交易上下文或虚构买卖价。
+    pub(crate) fn record_pricing_only(
+        &self,
+        run: &str,
+        m: &pm_contracts::MarketSnapshot,
+        p: &pm_contracts::PricingResult,
+        reason: &'static str,
+    ) -> Result<()> {
+        if m.timestamp_ns >= m.expiry_ns {
+            return Ok(());
+        }
+        self.evaluation.as_deref().unwrap_or(self).enqueue(serde_json::json!({
+            "schema_version": 1, "kind": "pricing_only", "run_id": run,
+            "book_reason": reason, "submission_enabled": false,
+            "context": {
+                "market": {
+                    "market_id": m.market_id, "timestamp_ns": m.timestamp_ns, "expiry_ns": m.expiry_ns,
+                    "spot": m.spot, "strike": m.strike, "spot_obi": m.spot_obi,
+                    "spot_timestamp_ns": m.spot_timestamp_ns, "spot_age_ns": m.spot_age_ns
+                },
+                "pricing": {
+                    "up_probability": p.up_probability, "base_up_probability": p.base_up_probability,
+                    "raw_up_probability": p.raw_up_probability, "rv_mean": p.rv_mean,
+                    "rv_timestamp_ns": p.rv_timestamp_ns
+                }
+            }
+        }))
+    }
     pub(crate) fn flush_market(&self, market: &str) {
         if let Some(evaluation) = &self.evaluation {
             evaluation.flush_market(market);
         }
         let mut queues = self.queues.0.lock().expect("record queue lock");
-        if let Some((_, _, record)) = queues.sampled.remove(&format!("decision:{market}")) {
-            self.enqueue_normal(&mut queues, record);
+        for kind in ["decision", "pricing_only"] {
+            if let Some((_, _, record)) = queues.sampled.remove(&format!("{kind}:{market}")) {
+                self.enqueue_normal(&mut queues, record);
+            }
         }
     }
     pub(crate) fn record_evaluation_quote(&self, value: EvaluationQuoteRecord) -> Result<()> {

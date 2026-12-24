@@ -41,6 +41,7 @@ fn frozen_adjustment_profiles_match_each_tick() -> Result<()> {
         .join("../../configs/width-reference-20261122.json");
     assert!(MarketAdjustments::load(&wrong, &pricing).is_err());
     let mut snap = sources.assembler(instrument_map(&venue, strike, start)?)?;
+    let mut unquoted = MarketAdjustments::load(&cfg, &pricing)?;
     let mut plans = Vec::new();
     for id in ["A", "B", "C", "D", "E", "F"] {
         let mut profile = cfg.clone();
@@ -100,6 +101,31 @@ fn frozen_adjustment_profiles_match_each_tick() -> Result<()> {
         cache.raw_values = cache.values.clone();
         pricing.rv_runtime.apply_cache(cache)?;
         let original = pricing.price(&m)?;
+        // 同一条现货流没有任何合约行情，实际更新与定时复核都应能算出 F。
+        assert!(snap.snapshot(t)?.is_none());
+        let market_trigger = snap.take_trigger();
+        let (only, reason) = snap.snapshot_for_pricing_only(t, market_trigger).unwrap();
+        assert_eq!(reason, "yes_book_missing");
+        let SnapshotPrice::Ready(price) = price_on_tick(
+            &mut pricing,
+            None,
+            &snap,
+            &only,
+            unquoted.as_mut(),
+            Tick {
+                now: t,
+                refresh: false,
+                market_trigger,
+            },
+        )?
+        else {
+            panic!("missing price without book at {t}")
+        };
+        assert_eq!(price.base_up_probability, Some(original.up_probability));
+        assert_eq!(price.down_probability, 1. - price.up_probability);
+        let diag = &price.pricing_diagnostics.as_ref().unwrap()["adjustments"];
+        assert_eq!(diag["mid_missing"], true);
+        assert_eq!(diag["market_bias"], 0.);
         for (id, state) in &mut plans {
             let SnapshotPrice::Ready(p) = price_on_tick(
                 &mut pricing,
