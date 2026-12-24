@@ -356,24 +356,48 @@ mod tests {
         )?;
         let mut c = super::super::common::context(0.5, 0.5);
         let t = 1_000_000_000;
-        c.market.expiry_ns = t + 100_000_000;
+        c.market.expiry_ns = t + 300_000_000;
         c.market.timestamp_ns = t;
         record_decision(&r, "r", 1, t, c.clone(), vec![], None, false, 0, None)?;
-        for offset in [1, 2, 100_000_000] {
+        // 定时试算先到，同一采样桶的真实行情稍晚才从队列中取出。
+        for offset in [1, 3, 2, 300_000_000] {
             c.market.timestamp_ns = t + offset;
             r.record_pricing_only("r", &c.market, &c.pricing, "yes_book_invalid")?;
         }
+        c.market.timestamp_ns = t + 100_000_000;
+        record_decision(
+            &r,
+            "r",
+            2,
+            c.market.timestamp_ns,
+            c.clone(),
+            vec![],
+            None,
+            false,
+            0,
+            None,
+        )?;
+        let pending = r.health().evaluation.unwrap();
+        assert_eq!((pending.diagnostic_dropped, pending.sampled_depth), (0, 1));
+        assert_eq!(pending.sampled_coalesced, 2);
+        // 上一桶已写出，迟到样本不能重新打开该桶。
+        c.market.timestamp_ns = t + 4;
+        r.record_pricing_only("r", &c.market, &c.pricing, "yes_book_invalid")?;
+        assert_eq!(r.health().evaluation.unwrap().diagnostic_dropped, 1);
+        c.market.timestamp_ns = t + 200_000_000;
+        r.record_pricing_only("r", &c.market, &c.pricing, "yes_book_invalid")?;
+        assert_eq!(r.health().evaluation.unwrap().sampled_depth, 1);
         r.flush_market(&c.market.market_id);
         let health = r.health().evaluation.unwrap();
-        assert_eq!(health.decisions_seen, 1);
+        assert_eq!(health.decisions_seen, 2);
         assert_eq!(health.signals_accepted, 0);
         assert_eq!(health.sampled_depth, 0);
         r.close()?;
         let data = rows(&pm_archive::input::evaluation_path(&path));
-        assert_eq!(data.len(), 2);
-        assert!(data.iter().any(|w| w["kind"] == "decision"));
+        assert_eq!(data.len(), 4);
+        assert_eq!(data.iter().filter(|w| w["kind"] == "decision").count(), 2);
         let price = data.iter().find(|w| w["kind"] == "pricing_only").unwrap();
-        assert_eq!(price["context"]["market"]["timestamp_ns"], t + 2);
+        assert_eq!(price["context"]["market"]["timestamp_ns"], t + 3);
         assert_eq!(
             price["context"]["pricing"]["up_probability"],
             c.pricing.up_probability

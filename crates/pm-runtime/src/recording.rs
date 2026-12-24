@@ -119,7 +119,8 @@ struct Queues {
     critical: VecDeque<Record>,
     telemetry: VecDeque<Record>,
     telemetry_dropped: u64,
-    sampled: BTreeMap<String, (i64, i64, Record)>,
+    // 切换定价来源时可先写出上一桶，保留桶号防止迟到事件重复写出。
+    sampled: BTreeMap<String, (i64, i64, Option<Record>)>,
     decisions_seen: u64,
     decisions_coalesced: u64,
     decisions_dropped: u64,
@@ -443,7 +444,7 @@ impl Recorder {
         }
         let mut queues = self.queues.0.lock().expect("record queue lock");
         for kind in ["decision", "pricing_only"] {
-            if let Some((_, _, record)) = queues.sampled.remove(&format!("{kind}:{market}")) {
+            if let Some((_, _, Some(record))) = queues.sampled.remove(&format!("{kind}:{market}")) {
                 self.enqueue_normal(&mut queues, record);
             }
         }
@@ -512,8 +513,17 @@ impl Recorder {
         }
         let decision = matches!(&value, Record::Decision(d) if d.kind == "decision");
         let bucket = timestamp.div_euclid(self.config.sample_interval_ms as i64 * 1_000_000);
-        if let Some((last_bucket, last_timestamp, _)) = queues.sampled.get(&key) {
-            if timestamp < *last_timestamp || bucket < *last_bucket {
+        if let Some((last_bucket, last_timestamp, pending)) = queues.sampled.get(&key) {
+            // 定时试算按墙钟取时，随后到达的同桶行情可能更早。保留时间较新的结果。
+            if bucket == *last_bucket
+                && pending.is_some()
+                && timestamp < *last_timestamp
+                && key.starts_with("pricing_only:")
+            {
+                queues.coalesced += 1;
+                return;
+            }
+            if timestamp < *last_timestamp || (bucket == *last_bucket && pending.is_none()) {
                 queues.dropped += 1;
                 queues.decisions_dropped += u64::from(decision);
                 return;
@@ -521,11 +531,28 @@ impl Recorder {
             if bucket == *last_bucket {
                 queues.coalesced += 1;
                 queues.decisions_coalesced += u64::from(decision);
-                queues.sampled.insert(key, (bucket, timestamp, value));
+                queues.sampled.insert(key, (bucket, timestamp, Some(value)));
                 return;
             }
         }
-        if let Some((_, _, previous)) = queues.sampled.insert(key, (bucket, timestamp, value)) {
+        // 两种样本独立留存，但下一桶到来时都应及时落盘，无需等到再次缺盘或换场。
+        let other = key
+            .strip_prefix("decision:")
+            .map(|m| format!("pricing_only:{m}"))
+            .or_else(|| {
+                key.strip_prefix("pricing_only:")
+                    .map(|m| format!("decision:{m}"))
+            });
+        if let Some(other) = other
+            && let Some((previous, _, pending)) = queues.sampled.get_mut(&other)
+            && *previous < bucket
+            && let Some(record) = pending.take()
+        {
+            self.enqueue_normal(queues, record);
+        }
+        if let Some((_, _, Some(previous))) =
+            queues.sampled.insert(key, (bucket, timestamp, Some(value)))
+        {
             self.enqueue_normal(queues, previous);
         }
     }
@@ -572,7 +599,7 @@ impl Recorder {
             signal_gate_groups_pending: q.signal_gates.len(),
             normal_depth: q.normal.len(),
             critical_depth: q.critical.len(),
-            sampled_depth: q.sampled.len(),
+            sampled_depth: q.sampled.values().filter(|(_, _, r)| r.is_some()).count(),
             normal_high_water: q.normal_high_water,
             critical_high_water: q.critical_high_water,
             diagnostic_dropped: q.dropped,
@@ -698,7 +725,7 @@ fn write_records<S: RecordSink>(
                 let sampled = std::mem::take(&mut queues.sampled);
                 queues
                     .normal
-                    .extend(sampled.into_values().map(|(_, _, value)| value));
+                    .extend(sampled.into_values().filter_map(|(_, _, value)| value));
             }
             while batch.len() < config.batch_size {
                 let next = queues
