@@ -10,7 +10,7 @@
   "predictPublic": {
     "enabled": true,
     "wsUrls": ["wss://ws.predict.fun/ws", "wss://ws.predict.fun/ws"],
-    "apiBaseUrl": "https://api.predict.fun/v1",
+    "apiBaseUrl": "https://api.d.predict.fun/v1",
     "apiKeyEnv": "PREDICT_API_KEY",
     "discoveryIntervalSeconds": 10
   }

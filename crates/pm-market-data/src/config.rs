@@ -117,8 +117,9 @@ fn predict_ws_url() -> String {
 fn predict_ws_urls() -> Vec<String> {
     vec![predict_ws_url(), predict_ws_url()]
 }
+const PREDICT_API_BASE_URL: &str = "https://api.d.predict.fun/v1";
 fn predict_api_base_url() -> String {
-    "https://api.predict.fun/v1".into()
+    PREDICT_API_BASE_URL.into()
 }
 fn predict_api_key_env() -> String {
     "PREDICT_API_KEY".into()
@@ -135,7 +136,10 @@ impl PredictConfig {
                     .ws_urls
                     .iter()
                     .all(|url| url == "wss://ws.predict.fun/ws")
-                && self.api_base_url == "https://api.predict.fun/v1"
+                && matches!(
+                    self.api_base_url.as_str(),
+                    PREDICT_API_BASE_URL | "https://api.predict.fun/v1"
+                )
                 && self.page_url == "https://predict.fun",
             "Predict requires verified public endpoints",
         )?;

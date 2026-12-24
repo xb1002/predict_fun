@@ -3,6 +3,36 @@ use pm_runtime::config::{ModelKind, RuntimeConfig};
 use serde_json::{Value, json};
 
 #[test]
+fn predict_public_rest_defaults_to_dedicated_api_and_keeps_verified_hosts() {
+    use pm_market_data::config::PredictConfig;
+
+    let dedicated = "https://api.d.predict.fun/v1";
+    let mut public: PredictConfig = serde_json::from_value(json!({"enabled":true})).unwrap();
+    public.validate().unwrap();
+    assert_eq!(public.api_base_url, dedicated);
+    assert_eq!(public.ws_url, "wss://ws.predict.fun/ws");
+    let data: pm_market_data::LiveConfig =
+        serde_json::from_str(include_str!("../../../configs/data.json")).unwrap();
+    let configured = data.predict_public.unwrap();
+    configured.validate().unwrap();
+    assert_eq!(configured.api_base_url, dedicated);
+    assert_eq!(
+        pm_live_evaluation::settlement::predict::Config::default().api_url,
+        dedicated
+    );
+    public.api_base_url = "https://api.predict.fun/v1".into();
+    public.validate().unwrap();
+    for url in [
+        "http://api.d.predict.fun/v1",
+        "https://api.d.predict.fun.example.org/v1",
+        "https://api.d.predict.fun/v1?key=1",
+    ] {
+        public.api_base_url = url.into();
+        assert!(public.validate().is_err());
+    }
+}
+
+#[test]
 fn profiles_select_independent_point_models_with_trading_disabled() {
     for (version, raw, kind) in [
         (

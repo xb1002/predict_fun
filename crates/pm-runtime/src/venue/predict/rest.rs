@@ -31,7 +31,9 @@ pub(super) async fn with_input<T>(
 // 响应原文可含签名和认证信息，任何错误都只返回固定类别。
 #[derive(Clone)]
 pub struct PredictRest {
-    client: Client,
+    submit_client: Client,
+    cancel_client: Client,
+    query_client: Client,
     pub(super) limits: Limits,
     base: String,
     headers: HeaderMap,
@@ -186,14 +188,7 @@ impl RemoteOrder {
 impl PredictRest {
     #[cfg(test)]
     pub(crate) fn mock(base: String) -> Self {
-        Self {
-            client: Client::new(),
-            limits: Limits::default(),
-            base,
-            headers: HeaderMap::new(),
-            auth_token: None,
-            api_key: None,
-        }
+        Self::build(base, HeaderMap::new(), None).unwrap()
     }
     pub fn new(config: &PredictExecutionConfig, secrets: &PredictExecutionSecrets) -> Result<Self> {
         ensure!(config.enabled, "Predict REST execution is disabled");
@@ -205,17 +200,27 @@ impl PredictRest {
         if let Some(jwt) = &secrets.jwt {
             headers.insert("authorization", secret_header(&format!("Bearer {jwt}"))?);
         }
-        Ok(Self {
-            limits: Limits::default(),
-            client: Client::builder()
+        Self::build(config.api_origin()?, headers, secrets.api_key.clone())
+    }
+
+    fn build(base: String, headers: HeaderMap, api_key: Option<String>) -> Result<Self> {
+        // 分别建池。克隆 PredictRest 时复用各自的连接，三类请求仍共用限频额度。
+        let client = || {
+            Client::builder()
                 .timeout(HTTP_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .map_err(|_| anyhow::anyhow!("Predict HTTP client initialization failed"))?,
-            base: config.api_origin()?,
+                .map_err(|_| anyhow::anyhow!("Predict HTTP client initialization failed"))
+        };
+        Ok(Self {
+            submit_client: client()?,
+            cancel_client: client()?,
+            query_client: client()?,
+            limits: Limits::default(),
+            base,
             headers,
             auth_token: None,
-            api_key: secrets.api_key.clone(),
+            api_key,
         })
     }
 
@@ -241,8 +246,12 @@ impl PredictRest {
         let route = Route::new(&method, path);
         let private_read = method == Method::GET && path != "/auth/message";
         let retryable_request = method == Method::GET || matches!(path, "/auth" | "/orders/remove");
-        let mut request = self
-            .client
+        let client = match route {
+            Route::Submit => &self.submit_client,
+            Route::Cancel => &self.cancel_client,
+            Route::TradingRead | Route::Other => &self.query_client,
+        };
+        let mut request = client
             .request(method, format!("{}/v1{path}", self.base))
             .headers(self.headers.clone())
             .query(query);
@@ -1242,6 +1251,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn submit_cancel_and_query_reuse_separate_connections_with_shared_limits() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        let app = Router::new().fallback(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
+            Json(json!({"port": peer.port()}))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rest = PredictRest::mock(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        async fn port(rest: &PredictRest, method: Method, path: &str) -> u64 {
+            let (_, body) = rest.request(method, path, &[], None).await.unwrap();
+            body["port"].as_u64().unwrap()
+        }
+        let submit = port(&rest, Method::POST, "/orders").await;
+        let cancel = port(&rest, Method::POST, "/orders/remove").await;
+        let query = port(&rest, Method::GET, "/orders").await;
+        assert!(submit != cancel && submit != query && cancel != query);
+        let clone = rest.clone();
+        assert_eq!(port(&clone, Method::POST, "/orders/batch").await, submit);
+        assert_eq!(port(&clone, Method::POST, "/orders/remove").await, cancel);
+        assert_eq!(
+            port(&clone, Method::GET, "/markets/123/orderbook").await,
+            query
+        );
+        assert_eq!(port(&clone, Method::GET, "/account").await, query);
+        let mut h = HeaderMap::new();
+        h.insert("ratelimit", r#""rpm";r=20;t=60"#.parse().unwrap());
+        rest.limits.observe(Route::TradingRead, &h, false).unwrap();
+        assert!(!clone.limits.allows(Route::Submit));
+        assert!(!clone.limits.allows(Route::TradingRead));
+        assert!(clone.limits.allows(Route::Cancel));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn book_freshness_uses_response_receipt_and_limits_request_time() {
         let hits = Arc::new(AtomicUsize::new(0));
         let source_ms = pm_market_data::time::now_ns() / 1_000_000 - 60_000;
@@ -1343,7 +1395,7 @@ mod tests {
         })).with_state(hits.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rest = PredictRest {
-            client: Client::builder()
+            submit_client: Client::builder()
                 .timeout(Duration::from_secs(1))
                 .build()
                 .unwrap(),

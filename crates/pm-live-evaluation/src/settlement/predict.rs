@@ -18,7 +18,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            api_url: "https://api.predict.fun/v1".into(),
+            api_url: "https://api.d.predict.fun/v1".into(),
             rpc_url: None,
             api_key_env: Some("PREDICT_API_KEY".into()),
             confirmations: 12,

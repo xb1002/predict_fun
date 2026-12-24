@@ -65,9 +65,11 @@ PM_ADJUSTMENT_CONFIG=/path/to/maker-f-20261221.json \
   cargo test --locked -p pm-runtime --lib frozen_adjustment_profiles_match_each_tick -- --ignored
 ```
 
-## 交易 REST 地址
+## Predict REST 地址与连接复用
 
-主网执行默认使用做市商专线 `https://api.d.predict.fun/v1`。升级后，未设置 `predictExecution.apiBaseUrl` 的实例将在下次启动时使用专线。已有的显式配置优先，切换地址不会启用交易或发单。
+主网交易、公开市场发现和结算结果查询默认使用做市商专线 `https://api.d.predict.fun/v1`。已有的显式配置优先，切换地址不会启用交易或发单。
+
+执行客户端为下单（含批量）、撤单和查询分别建立连接池。同一类请求复用已有连接，登录、查单、账户对账使用查询池。三个池共享鉴权和限频额度。公开市场发现单独复用自己的连接池，行情和钱包 WebSocket 仍连接 `wss://ws.predict.fun/ws`。
 
 如需切回公网，在已有的 `predictExecution` 对象中设置以下字段并重启实例，保留原有账户和执行开关。
 
@@ -77,7 +79,7 @@ PM_ADJUSTMENT_CONFIG=/path/to/maker-f-20261221.json \
 }
 ```
 
-地址可带或省略末尾的 `/v1`。登录、下单、撤单、查单和账户对账共用该地址。测试网仅允许 `https://api-testnet.predict.fun`。行情发现仍使用 `configs/data.json` 中的 `predictPublic.apiBaseUrl`，行情和钱包 WebSocket 保持原地址。
+执行地址可带或省略末尾的 `/v1`。测试网仅允许 `https://api-testnet.predict.fun`。公开市场发现使用数据配置中的 `predictPublic.apiBaseUrl`，只接受上述两个主网地址，须带 `/v1`。旧实例若已显式填写公网地址，需同时调整该字段并重启。
 
 ## Tail V2 尾盘双重确认
 
