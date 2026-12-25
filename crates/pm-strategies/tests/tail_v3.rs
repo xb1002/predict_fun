@@ -209,3 +209,57 @@ fn wait_for_original_terminal_then_hedge_only_and_never_reopen() {
         assert!(restored.decide(&start).unwrap().is_empty());
     }
 }
+
+#[test]
+fn after_cancel_only_demonstrably_external_depth_can_be_reused() {
+    let mut s = strategy(Maker, 0.90);
+    let mut c = signal(0.995, 0.98, 0.99);
+    let first = s.decide(&c).unwrap().remove(0);
+    assert_eq!(first.quantity, 7.5);
+    s.register_order("m", &first).unwrap();
+    ack(&mut s, "m", 0.);
+    c.execution.yes_position_qty = 5.;
+    s.decide(&c).unwrap();
+    assert_eq!(s.take_withdrawal().unwrap().reason, "target_reached");
+    s.on_order_update(&update(Canceled, "m", 30)).unwrap();
+    assert!(s.decide(&c).unwrap().is_empty());
+    c.market.yes_bid_depth = Some(BidDepth {
+        quantity: 7.5,
+        next_price: Some(0.97),
+    });
+    assert!(s.decide(&c).unwrap().is_empty());
+    c.market.yes_bid_depth.as_mut().unwrap().quantity = 278.66;
+    assert_eq!(prices(&s.decide(&c).unwrap()), [(0.98, 2.5)]);
+}
+
+#[test]
+fn accumulated_fill_roundoff_does_not_lose_a_step() {
+    let mut s = strategy(Maker, 0.90);
+    let mut c = signal(0.95, 0.89, 0.90);
+    c.execution.yes_position_qty = 2.00000000000003;
+    assert_eq!(prices(&s.decide(&c).unwrap()), [(0.89, 3.)]);
+    c.execution.yes_position_qty = 2.00001;
+    assert_eq!(prices(&s.decide(&c).unwrap()), [(0.89, 2.99)]);
+}
+
+#[test]
+fn rejected_maker_does_not_block_taker_at_the_same_price() {
+    let mut s = strategy(Mixed, 0.90);
+    let mut c = signal(0.995, 0.94, 0.96);
+    c.execution.yes_position_qty = 10.;
+    let maker = s
+        .decide(&c)
+        .unwrap()
+        .into_iter()
+        .find(|o| o.post_only)
+        .unwrap();
+    assert_eq!(prices(std::slice::from_ref(&maker)), [(0.95, 5.)]);
+    s.suppress_rejected_quote(&maker, false);
+    c.market.yes_ask = 0.95;
+    assert!(
+        s.decide(&c)
+            .unwrap()
+            .iter()
+            .any(|o| !o.post_only && o.limit_price == Some(0.95) && o.quantity == 5.)
+    );
+}

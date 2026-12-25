@@ -164,7 +164,7 @@ struct Market {
     maker: Option<MakerOrder>,
     maker_target: f64,
     ioc: BTreeMap<String, Ioc>,
-    last_cancel: Option<(Outcome, f64, i64)>,
+    last_cancel: Option<(Outcome, f64, f64, i64)>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -183,8 +183,9 @@ impl Validate for TailV3State {
                     && m.maker
                         .as_ref()
                         .is_none_or(|o| m.maker_target > 0. && ids.insert(&o.client_order_id))
-                    && m.last_cancel
-                        .is_none_or(|(_, price, ns)| price > 0. && price < 1. && ns >= 0)
+                    && m.last_cancel.is_none_or(|(_, price, qty, ns)| {
+                        price > 0. && price < 1. && qty.is_finite() && qty > 0. && ns >= 0
+                    })
                     && m.ioc.len() <= MAX_IOC
                     && m.ioc.iter().all(|(id, o)| {
                         !id.is_empty()
@@ -372,7 +373,7 @@ pub struct TailV3Strategy {
     config: TailV3Config,
     state: TailV3State,
     withdrawal: Vec<MakerWithdrawal>,
-    rejected: Rejections,
+    rejected: [Rejections; 2],
     input_limits: (i64, i64),
     pub entry_confirmed: bool,
     pub last_no_trade_reason: Option<&'static str>,
@@ -455,8 +456,11 @@ impl TailV3Strategy {
         }
     }
     pub fn suppress_rejected_quote(&mut self, intent: &TradeIntent, until_book_moves: bool) {
-        self.rejected
-            .suppress(intent, until_book_moves, until_book_moves);
+        self.rejected[usize::from(!intent.post_only)].suppress(
+            intent,
+            until_book_moves,
+            until_book_moves,
+        );
     }
     pub fn recheck_limits(&mut self, e: &ExecutionSnapshot) {
         if let Some(m) = self.state.tail_v3_markets.get_mut(&e.market_id) {
@@ -600,12 +604,12 @@ impl TailV3Strategy {
         match o.apply(u)? {
             OrderChange::Keep(changed) => Ok(changed),
             OrderChange::Remove(changed) => {
-                let price = o.price;
+                let (price, quantity) = (o.price, o.quantity);
                 if matches!(
                     u.status,
                     OrderEventStatus::Canceled | OrderEventStatus::Expired
                 ) {
-                    m.last_cancel = Some((m.side(), price, u.ts_init_ns));
+                    m.last_cancel = Some((m.side(), price, quantity, u.ts_init_ns));
                 }
                 m.maker = None;
                 Ok(changed)
@@ -696,7 +700,9 @@ impl TailV3Strategy {
             "market_id",
             "快照须属于同一市场",
         )?;
-        self.rejected.refresh(book);
+        for lane in &mut self.rejected {
+            lane.refresh(book);
+        }
         let was_confirmed = self.entry_confirmed;
         self.entry_confirmed = false;
         self.last_no_trade_reason = None;
@@ -819,10 +825,11 @@ impl TailV3Strategy {
                 .quantity_increment
                 .max(0.01)
                 .max(10_f64.powf(available.log10().floor() - 4.));
-            let n = (floor_quantity(available, step) * 100.).round() / 100.;
+            // 多笔部分成交相减后，消除整档边界上的浮点残差。
+            let n = (floor_quantity(available + 1e-10, step) * 100.).round() / 100.;
             if n < limits.min_quantity
                 || n * price < 1. - EPS
-                || self.rejected.contains(&book.market_id, q.side, price, n)
+                || self.rejected[usize::from(taker)].contains(&book.market_id, q.side, price, n)
             {
                 return 0.;
             }
@@ -860,13 +867,16 @@ impl TailV3Strategy {
                 }
             }
         }
-        // 单 Maker 必须等旧单终态。撤单前的同价快照不能被误当成新外部买一。
+        // 单 Maker 必须等旧单终态。旧快照同价且不能确认仍有外部买量时，等待新盘口。
         if cfg.execution_mode != ExecutionMode::Taker
             && m.maker.is_none()
             && q.bid > 0.
             && (m.phase == Phase::Opening || cfg.execution_mode == ExecutionMode::Maker)
-            && !m.last_cancel.is_some_and(|(s, px, t)| {
-                s == q.side && (px - q.bid).abs() <= EPS && book.book_timestamp_ns <= t
+            && !m.last_cancel.is_some_and(|(s, px, qty, t)| {
+                s == q.side
+                    && (px - q.bid).abs() <= EPS
+                    && book.book_timestamp_ns <= t
+                    && q.depth.is_none_or(|d| d.quantity <= qty + EPS)
             })
         {
             for price in [q.bid + q.tick, q.bid] {
