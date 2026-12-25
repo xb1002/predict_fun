@@ -1,6 +1,6 @@
 # Tail V3 尾盘策略
 
-[默认配置](../configs/predict-tail-v3.json) · [策略代码](../crates/pm-strategies/src/tail_v3.rs) · [订单测试](../crates/pm-strategies/tests/tail_v3.rs)
+[1,950 场回放核对](tail-v3-replay.md) · [默认配置](../configs/predict-tail-v3.json) · [策略代码](../crates/pm-strategies/src/tail_v3.rs) · [订单测试](../crates/pm-strategies/tests/tail_v3.rs)
 
 V3 使用 V2 的 Count/Mark RV 宽度和 Activity-FHS 周校准概率。默认从 **90% + 5 bps** 开始，使用混合模式。配置关闭执行客户端与发单，保留 dry run。观察时按空仓生成候选单，不模拟成交。日志与状态分别写入 `logs/tail-v3/` 和 `state/tail-v3/`。
 
