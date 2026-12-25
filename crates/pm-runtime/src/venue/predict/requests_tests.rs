@@ -2872,6 +2872,9 @@ async fn five_quotes(s: &mut Session) -> (pm_strategies::SelectedStrategy, Marke
     s.account.recompute_available(&s.assembly.state).unwrap();
     let (mut order, market) = intent(s, "456", 5.);
     order.post_only = true;
+    if s.rest.pools.is_some() {
+        order.reason = pm_strategies::SYMMETRIC_MAKER_V2.into();
+    }
     let mut maker =
         pm_strategies::create_strategy(pm_strategies::SYMMETRIC_MAKER_V2, None).unwrap();
     for price in 36..=40 {
@@ -3161,6 +3164,94 @@ async fn opening_batch_submits_three_post_only_orders_then_removes_two_on_first_
     ctx.execution = s.snapshot(&market, pm_market_data::time::now_ns()).unwrap();
     assert_eq!(ctx.execution.pending_yes_qty, 0.);
     assert!(maker.decide(&ctx).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn maker_dispatches_ready_singles_and_batches_removals_while_submits_are_busy() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    *server.state.removal.lock().unwrap() = "removed".into();
+    s.config.http.submit_connections = 3;
+    s.rest.enable_maker_http(&s.config).unwrap();
+    s.enable_ladder();
+    five_quotes(&mut s).await;
+    assert_eq!(server.state.gets.load(Ordering::SeqCst), 1);
+    let target = |_: &str| Some((i64::MAX, 5));
+    // 只完成第一笔准备，让它的 POST 回执晚于第二、三笔。
+    let ready = &mut s.ladder.as_mut().unwrap().ready;
+    let mut later = std::mem::take(ready);
+    let (first, quote) = later.pop_first().unwrap();
+    ready.insert(first.clone(), quote);
+    server.state.submit_blocked.store(true, Ordering::SeqCst);
+    s.dispatch_ladder(target).unwrap();
+    until(&mut s, |_| server.state.submits.load(Ordering::SeqCst) == 1).await;
+    server.state.submit_blocked.store(false, Ordering::SeqCst);
+    s.ladder.as_mut().unwrap().ready = later;
+    s.dispatch_ladder(target).unwrap();
+    assert_eq!(s.ladder.as_ref().unwrap().ready.len(), 2);
+    let replies = until(&mut s, |s| s.pending_submit_batches == 1).await;
+    let ids: Vec<_> = replies
+        .into_iter()
+        .map(|u| {
+            assert_eq!(u.status, OrderEventStatus::Submitted);
+            assert_ne!(u.client_order_id, first);
+            u.client_order_id
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    server.state.submit_blocked.store(true, Ordering::SeqCst);
+    s.dispatch_ladder(target).unwrap();
+    until(&mut s, |_| server.state.submits.load(Ordering::SeqCst) == 5).await;
+    assert_eq!(s.pending_submit_batches, 3);
+    assert_eq!(s.inflight_counts("456"), [5, 0]);
+    assert_eq!(server.state.batches.load(Ordering::SeqCst), 0);
+    s.start_cancels(&ids).unwrap();
+    let removed = until(&mut s, |s| s.pending_cancel_results == 0).await;
+    assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(removed.len(), 2);
+    assert!(
+        removed
+            .iter()
+            .all(|u| u.reason == "removed" && ids.contains(&u.client_order_id))
+    );
+    assert_eq!(s.inflight_counts("456"), [3, 0]);
+    server.submit_gate.add_permits(3);
+    let last = until(&mut s, |s| s.requests.is_empty()).await;
+    assert_eq!(last.len(), 3);
+    assert!(last.iter().any(|u| u.client_order_id == first));
+    assert_eq!(s.pending_submit_batches, 0);
+    assert!(s.preparing_quotes.is_empty());
+}
+
+#[tokio::test]
+async fn maker_waiting_for_connections_rechecks_deadline_and_reserves_capacity() {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    s.config.http.submit_connections = 2;
+    s.rest.enable_maker_http(&s.config).unwrap();
+    s.enable_ladder();
+    let (_, market) = five_quotes(&mut s).await;
+    server.state.submit_blocked.store(true, Ordering::SeqCst);
+    s.dispatch_ladder(|_| Some((i64::MAX, 5))).unwrap();
+    until(&mut s, |_| server.state.submits.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(s.ladder.as_ref().unwrap().ready.len(), 3);
+    assert_eq!(s.inflight_counts("456"), [5, 0]);
+    let snap = s.snapshot(&market, pm_market_data::time::now_ns()).unwrap();
+    assert_eq!(snap.pending_yes_qty, 25.);
+    server.submit_gate.add_permits(2);
+    until(&mut s, |s| s.requests.is_empty()).await;
+    s.dispatch_ladder(|_| Some((0, 5))).unwrap();
+    let updates = s.poll().await.unwrap();
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|u| u.reason == "quote_retired_before_dispatch")
+            .count(),
+        3
+    );
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 2);
+    assert_eq!(s.inflight_counts("456"), [2, 0]);
+    assert!(s.preparing_quotes.is_empty() && !s.has_prepared_quotes());
 }
 
 #[tokio::test]

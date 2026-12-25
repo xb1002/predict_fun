@@ -2,6 +2,7 @@ use super::super::{
     account::{apply_remote, integer},
     account_stream::WalletEvent,
     execution_state::{OrderDetails, PredictRecoveryRecord},
+    http_pool::Lease,
     rest::{Lookup, MAX_REMOVALS, Submission},
 };
 use super::*;
@@ -53,10 +54,12 @@ struct ReadyQuote {
 #[derive(Default)]
 pub(super) struct LadderQueue {
     ready: BTreeMap<String, ReadyQuote>,
+    market_reads: BTreeMap<String, std::sync::Weak<tokio::sync::OnceCell<serde_json::Value>>>,
     pub(super) updates: Vec<OrderUpdate>,
 }
 
 pub(super) enum Response {
+    Warmed,
     AuthMessage(Result<String>),
     Authenticated(Result<PredictRest>),
     Prepared {
@@ -98,6 +101,25 @@ pub(super) enum Response {
 }
 
 impl Session {
+    pub(crate) fn maintain_http(&mut self) {
+        if !self.closing
+            && self.requests.len() < MAX_REQUESTS / 2
+            && !self.has_prepared_quotes()
+            && self.rest.limits.allows(Route::Other)
+            && let Some(slot) = self
+                .rest
+                .pools
+                .as_ref()
+                .and_then(|p| p.next_probe(Instant::now()))
+        {
+            let rest = self.rest.clone();
+            self.requests.spawn(async move {
+                rest.probe(slot).await;
+                Response::Warmed
+            });
+        }
+    }
+
     pub(super) fn start_reauthentication(&mut self) {
         if self.reauth_attempted || self.requests.len() >= MAX_REQUESTS {
             return;
@@ -211,6 +233,26 @@ impl Session {
         let slippage_bps = self.config.slippage_bps;
         let instrument = self.instruments.get(&intent.market_id).cloned();
         let cached = self.markets.get(&intent.market_id).cloned();
+        // 同轮冷启动只拉一次元数据，各档仍单独验证合约、有效期和金额。
+        let market_read = if self.rest.pools.is_some()
+            && cached.is_none()
+            && let Some(queue) = &mut self.ladder
+        {
+            queue
+                .market_reads
+                .retain(|_, read| read.strong_count() != 0);
+            let read = queue
+                .market_reads
+                .entry(intent.market_id.clone())
+                .or_default();
+            Some(read.upgrade().unwrap_or_else(|| {
+                let cell = Arc::new(tokio::sync::OnceCell::new());
+                *read = Arc::downgrade(&cell);
+                cell
+            }))
+        } else {
+            None
+        };
         let permissions = self.wallet.permission_snapshot(&self.assembly.state)?;
         let (rest, rpc, account) = (
             self.rest.clone(),
@@ -230,9 +272,12 @@ impl Session {
                     outcome: intent.outcome,
                     quantity: intent.quantity,
                     post_only: intent.post_only,
-                    tail_price: intent
-                        .limit_price
-                        .filter(|_| intent.reason == pm_strategies::TAIL_V2),
+                    reserved_price: intent.limit_price.filter(|_| {
+                        matches!(
+                            intent.reason.as_str(),
+                            pm_strategies::TAIL_V2 | pm_strategies::SYMMETRIC_MAKER_V2
+                        )
+                    }),
                 },
             );
         }
@@ -252,10 +297,13 @@ impl Session {
                     Some(m) => m,
                     None => {
                         telemetry::diagnostic("predict_submit", &response_id, "market_start");
-                        let data = rest.market(market_id).await?;
+                        let data = match &market_read {
+                            Some(read) => read.get_or_try_init(|| rest.market(market_id)).await?,
+                            None => &rest.market(market_id).await?,
+                        };
                         telemetry::diagnostic("predict_submit", &response_id, "market_received");
                         ExecutionMarket::from_response(
-                            &data,
+                            data,
                             market_id,
                             chain_id,
                             [
@@ -348,7 +396,7 @@ impl Session {
                 && if q.post_only {
                     moved != Some(id.as_str())
                 } else {
-                    q.tail_price
+                    q.reserved_price
                         .is_some_and(|price| strategy.can_dispatch_ioc(context, price))
                 }
         });
@@ -369,7 +417,8 @@ impl Session {
         if queue.ready.is_empty() {
             return Ok(());
         }
-        // 同场 IOC 先分配资金，两个通道只等待各自批次的签名。
+        let parallel = self.rest.pools.is_some();
+        // 保留原有 IOC/尾盘分组。Maker 准备完成即可单笔派发。
         let mut groups = BTreeMap::<(String, bool), Vec<_>>::new();
         let mut updates = Vec::new();
         for (id, quote) in std::mem::take(&mut queue.ready) {
@@ -382,11 +431,14 @@ impl Session {
                 .or_default()
                 .push((id, quote));
         }
-        let mut budget = self.rest.limits.submit_capacity(15);
+        let mut budget = self
+            .rest
+            .limits
+            .submit_capacity(if parallel { MAX_REQUESTS } else { 15 });
         for ((market, post_only), mut quotes) in groups {
             let limits = gate(&market);
-            // 同一轮的异步准备可乱序完成，按原报价顺序一次发送，不为凑批另设定时器。
-            if limits.is_some()
+            if !parallel
+                && limits.is_some()
                 && self.preparing_quotes.iter().any(|(id, q)| {
                     q.market_id == market
                         && q.post_only == post_only
@@ -398,10 +450,13 @@ impl Session {
             }
             quotes.sort_by_key(|(_, q)| q.prepared.order.order.salt);
             let (deadline, cap) = limits.unwrap_or_default();
-            for (id, _) in &quotes {
-                self.preparing_quotes.remove(id);
-            }
             let mut counts = self.inflight_counts(&market);
+            // 本轮待派发订单已在准备表中计数。按报价顺序重新分配名额。
+            for (_, q) in &quotes {
+                if q.intent.side == OrderSide::Buy {
+                    counts[usize::from(q.intent.outcome == Outcome::No)] -= 1;
+                }
+            }
             let mut batch = Vec::new();
             let mut received = None;
             for (id, q) in quotes {
@@ -412,15 +467,32 @@ impl Session {
                     Some("maker_inflight_limit")
                 } else if batch.len() >= budget {
                     Some("predict_rate_limit")
+                } else if parallel {
+                    self.submit_block_reason(true, &market)
                 } else if self.requests.len() >= MAX_REQUESTS {
                     Some("request_queue_full")
                 } else {
                     None
                 };
                 if let Some(reason) = blocked {
+                    self.preparing_quotes.remove(&id);
                     updates.push(self.deny(&id, &q.intent, reason)?);
                     continue;
                 }
+                let slot = if let Some(pools) = &self.rest.pools {
+                    let Some(slot) = (self.requests.len() < MAX_REQUESTS)
+                        .then(|| pools.try_write(Route::Submit))
+                        .flatten()
+                    else {
+                        // 只保留可被 sync_quotes 撤回的准备单，绝不排队发送旧签名。
+                        self.ladder.as_mut().unwrap().ready.insert(id, q);
+                        continue;
+                    };
+                    Some(slot)
+                } else {
+                    None
+                };
+                self.preparing_quotes.remove(&id);
                 let stamp = q.prepared.input_received;
                 let prior = batch.len();
                 if let Some(u) =
@@ -430,11 +502,16 @@ impl Session {
                 }
                 if batch.len() > prior {
                     counts[side] += 1;
-                    received = received.or(stamp);
+                    if parallel {
+                        budget -= 1;
+                        self.send_orders(std::mem::take(&mut batch), stamp, Some(deadline), slot);
+                    } else {
+                        received = received.or(stamp);
+                    }
                 }
             }
             budget -= batch.len();
-            self.send_orders(batch, received, Some(deadline));
+            self.send_orders(batch, received, Some(deadline), None);
         }
         self.ladder.as_mut().unwrap().updates.extend(updates);
         Ok(())
@@ -445,6 +522,7 @@ impl Session {
         batch: Vec<(OrderIdentity, SignedOrder)>,
         received: Option<u64>,
         deadline: Option<i64>,
+        slot: Option<Lease>,
     ) {
         if batch.is_empty() {
             return;
@@ -468,7 +546,11 @@ impl Session {
                         batch.len()
                     ]
                 } else if let [(id, signed)] = batch.as_slice() {
-                    vec![rest.submit(id, signed).await.unwrap_or(Submission::Unknown)]
+                    vec![
+                        rest.submit_on(id, signed, slot)
+                            .await
+                            .unwrap_or(Submission::Unknown),
+                    ]
                 } else {
                     rest.submit_batch(&batch).await
                 }
@@ -874,10 +956,18 @@ impl Session {
                     .saturating_sub(self.command_updates.len() + self.pending_cancel_results)
                     / 2
             };
-            let n = if slots > 0
-                && self.requests.len() < MAX_REQUESTS
-                && self.rest.limits.take(Route::Cancel).is_ok()
-            {
+            // Maker 的撤单任务由独立池限并发，发单和普通查询不能耗尽其任务名额。
+            let slot = self
+                .rest
+                .pools
+                .as_ref()
+                .and_then(|p| p.try_write(Route::Cancel));
+            let available = if self.rest.pools.is_some() {
+                slot.is_some()
+            } else {
+                self.requests.len() < MAX_REQUESTS
+            };
+            let n = if slots > 0 && available && self.rest.limits.take(Route::Cancel).is_ok() {
                 slots.min(batch.len())
             } else {
                 0
@@ -911,7 +1001,7 @@ impl Session {
             self.revision = self.revision.wrapping_add(1);
             let rest = self.rest.clone();
             self.requests.spawn(async move {
-                let result = rest.remove_admitted(venue_ids).await;
+                let result = rest.remove_on(venue_ids, slot).await;
                 Response::Cancelled {
                     commands,
                     result,
@@ -1211,6 +1301,7 @@ impl Session {
                 break;
             };
             match response.context("Predict request task failed; journal retained")? {
+                Response::Warmed => {}
                 Response::AuthMessage(result) => {
                     match result.and_then(|message| self.wallet.auth_proof(&message)) {
                         Ok(payload) => {
@@ -1272,7 +1363,7 @@ impl Session {
                             {
                                 updates.push(u);
                             }
-                            self.send_orders(batch, stamp, None);
+                            self.send_orders(batch, stamp, None, None);
                         }
                         Err(error) => {
                             let reason = if error.downcast_ref::<&str>() == Some(&INVALID_ORDER) {

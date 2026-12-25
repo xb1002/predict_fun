@@ -1102,7 +1102,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 }
             }
             if let Some(session)=&mut execution {
-                // 行情和停止信号可能同时就绪。批量派发前再检查一次，保留主循环的公平调度。
+                // 行情和停止信号可能同时就绪。派发前再检查一次，保留主循环的公平调度。
                 if session.has_prepared_quotes()
                     && let Some(result) = futures_util::FutureExt::now_or_never(stop_request.as_mut())
                 {
@@ -1114,6 +1114,9 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                     markets.get(id)?.dispatch_limits()
                 })?;
                 session.flush_idle_controls()?;
+                if maintenance_tick {
+                    session.maintain_http();
+                }
             }
         }
         if let Some(r)=&recorder {r.record_critical(serde_json::json!({"kind":"run_stopped","run_id":run_id,"timestamp_ns":pm_market_data::time::now_ns(),"cancel_open_orders":true}))?;}

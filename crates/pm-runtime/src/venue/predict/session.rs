@@ -37,7 +37,7 @@ struct PreparingQuote {
     outcome: Outcome,
     quantity: f64,
     post_only: bool,
-    tail_price: Option<f64>,
+    reserved_price: Option<f64>,
 }
 
 pub struct Session {
@@ -2065,6 +2065,9 @@ impl Session {
         let rpc = PredictRpc::new(&execution, &assembly.secrets)?;
         wallet.verify(&rpc).await?;
         let mut rest = PredictRest::new(&execution, &assembly.secrets)?;
+        if config.strategy_name == pm_strategies::SYMMETRIC_MAKER_V2 && !execution.dry_run {
+            rest.enable_maker_http(&execution)?;
+        }
         rest.authenticate(&wallet).await?;
         let sequence = u64::try_from(pm_market_data::time::now_ns())?;
         let mut session = Self {
@@ -2131,6 +2134,7 @@ impl Session {
         if let Err(error) = session.refresh().await {
             session.defer_read_error(error)?;
         }
+        session.rest.warmup().await;
         Ok(Some(session))
     }
 
@@ -3343,8 +3347,8 @@ impl Session {
             .values()
             .filter(|q| q.side == OrderSide::Buy)
         {
-            // 准备中的 tail_v2 两路订单共享全账户余额，派发后由账本接管预留。
-            if let Some(price) = q.tail_price {
+            // 准备中的限价单共享全账户余额，派发后由账本接管预留。
+            if let Some(price) = q.reserved_price {
                 snapshot.free_collateral = (snapshot.free_collateral - price * q.quantity).max(0.);
             }
             if q.market_id == market.market_id {
