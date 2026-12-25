@@ -15,7 +15,7 @@ impl PricingAssembly {
     pub fn for_runtime(config: &crate::config::RuntimeConfig) -> Self {
         Self {
             snapshot: config.snapshot_config(),
-            policy: if config.strategy_name == pm_strategies::TAIL_V2 {
+            policy: if pm_strategies::registry::is_managed_tail(&config.strategy_name) {
                 BookQuotePolicy::PredictOneSided
             } else {
                 BookQuotePolicy::default()

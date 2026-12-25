@@ -371,3 +371,25 @@ fn cancel_mode_is_compatible_validated_and_persisted() {
     save(dir.path(), &strict).unwrap();
     assert_eq!(latest(dir.path()).unwrap().unwrap(), strict);
 }
+
+#[test]
+fn tail_v3_threshold_patch_keeps_price_curve_and_cancel_tolerance_independent() {
+    let initial = settings(pm_strategies::TAIL_V3);
+    let patch = serde_json::from_value(json!({"request_id":"higher","expected_revision":0,
+        "strategy_patch":{"probability_threshold":0.995}}))
+    .unwrap();
+    let next = initial.candidate(&patch, 1, false).unwrap();
+    let mut expected = initial.strategy.clone();
+    expected["probability_threshold"] = json!(0.995);
+    assert_eq!(next.strategy, expected);
+    assert_eq!(next.strategy["min_distance_bps"], 5.);
+    assert_eq!(next.strategy["maker_cancel_probability_tolerance"], 0.005);
+    assert!(!next.order_submission_enabled);
+    assert!(
+        canonical(
+            pm_strategies::TAIL_V3,
+            json!({"cancel_probability_threshold":0.99})
+        )
+        .is_err()
+    );
+}

@@ -697,7 +697,7 @@ impl ModelService {
             config.lightgbm_library.clone(),
             config.model_runtime.rv_max_age_ms,
             activity_group,
-            config.strategy_name == pm_strategies::TAIL_V2,
+            pm_strategies::registry::is_managed_tail(&config.strategy_name),
         )
     }
     pub fn start(

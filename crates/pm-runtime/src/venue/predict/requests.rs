@@ -232,7 +232,7 @@ impl Session {
                     post_only: intent.post_only,
                     tail_price: intent
                         .limit_price
-                        .filter(|_| intent.reason == pm_strategies::TAIL_V2),
+                        .filter(|_| pm_strategies::registry::is_managed_tail(&intent.reason)),
                 },
             );
         }
@@ -336,21 +336,27 @@ impl Session {
     // 已派发的单不在准备表中，等待接单回执时也不会被盘口变动撤掉。
     pub(crate) fn recheck_tail_quotes(
         &mut self,
-        strategy: &pm_strategies::TailV2Strategy,
+        strategy: &pm_strategies::SelectedStrategy,
         context: &pm_contracts::DecisionContext,
     ) {
-        let moved = strategy.moved_maker(&context.market);
+        use pm_strategies::SelectedStrategy;
         self.preparing_quotes.retain(|id, q| {
             if q.market_id != context.market.market_id {
                 return true;
             }
-            strategy.entry_confirmed
-                && if q.post_only {
-                    moved != Some(id.as_str())
-                } else {
-                    q.tail_price
-                        .is_some_and(|price| strategy.can_dispatch_ioc(context, price))
+            match strategy {
+                SelectedStrategy::TailV2(s) => {
+                    s.entry_confirmed
+                        && if q.post_only {
+                            s.moved_maker(&context.market) != Some(id.as_str())
+                        } else {
+                            q.tail_price
+                                .is_some_and(|price| s.can_dispatch_ioc(context, price))
+                        }
                 }
+                SelectedStrategy::TailV3(s) => s.can_dispatch(context, id),
+                _ => unreachable!("expected managed tail"),
+            }
         });
     }
 

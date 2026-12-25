@@ -3343,7 +3343,7 @@ impl Session {
             .values()
             .filter(|q| q.side == OrderSide::Buy)
         {
-            // 准备中的 tail_v2 两路订单共享全账户余额，派发后由账本接管预留。
+            // 准备中的尾盘两路订单共享全账户余额，派发后由账本接管预留。
             if let Some(price) = q.tail_price {
                 snapshot.free_collateral = (snapshot.free_collateral - price * q.quantity).max(0.);
             }

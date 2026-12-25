@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use pm_contracts::Validate;
 use pm_strategies::{
-    SYMMETRIC_MAKER_V1, SYMMETRIC_MAKER_V2, StrategyConfig, TAIL_IOC_V1, TAIL_V2, TAKER_IOC_V1,
+    SYMMETRIC_MAKER_V1, SYMMETRIC_MAKER_V2, StrategyConfig, TAIL_IOC_V1, TAIL_V2, TAIL_V3,
+    TAKER_IOC_V1,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -170,6 +171,11 @@ pub fn strategy(name: &str, config: Value) -> Result<StrategyConfig> {
             c.validate()?;
             Ok(StrategyConfig::TailV2(c))
         }
+        TAIL_V3 => {
+            let c: pm_strategies::TailV3Config = serde_json::from_value(config)?;
+            c.validate()?;
+            Ok(StrategyConfig::TailV3(c))
+        }
         SYMMETRIC_MAKER_V1 => {
             let c: pm_strategies::SymmetricMakerV1Config = serde_json::from_value(config)?;
             c.validate()?;
@@ -210,6 +216,7 @@ pub fn strategy_descriptions() -> Result<Vec<Value>> {
                 TAKER_IOC_V1 => "Taker · 普通吃单",
                 TAIL_IOC_V1 => "Tail · 高概率吃单",
                 TAIL_V2 => "Tail V2 · 概率与价格双重确认",
+                TAIL_V3 => "Tail V3 · 动态仓位与撤单",
                 SYMMETRIC_MAKER_V1 => "Maker · 对称挂单",
                 SYMMETRIC_MAKER_V2 => "Maker V2 · 对称多档挂单",
                 _ => name,
@@ -255,6 +262,7 @@ pub fn canonical(name: &str, config: Value) -> Result<Value> {
         }
         StrategyConfig::Tail(c) => serde_json::to_value(c)?,
         StrategyConfig::TailV2(c) => serde_json::to_value(c)?,
+        StrategyConfig::TailV3(c) => serde_json::to_value(c)?,
         StrategyConfig::Maker(c) => serde_json::to_value(c)?,
         StrategyConfig::MakerV2(c) => serde_json::to_value(c)?,
     })

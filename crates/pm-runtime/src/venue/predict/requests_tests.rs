@@ -2396,10 +2396,7 @@ async fn tail_maker_bid_move_withdraws_only_an_undispatched_ticket() {
         }
         c.market.yes_bid = 0.98;
         assert!(strategy.decide(&c).unwrap().is_empty());
-        let pm_strategies::SelectedStrategy::TailV2(tail) = &strategy else {
-            unreachable!()
-        };
-        s.recheck_tail_quotes(tail, &c);
+        s.recheck_tail_quotes(&strategy, &c);
         s.sync_quotes(&mut strategy, false).unwrap();
         s.dispatch_ladder(|_| Some((i64::MAX, usize::MAX))).unwrap();
         let updates = s.poll().await.unwrap();
@@ -2424,7 +2421,17 @@ async fn tail_maker_bid_move_withdraws_only_an_undispatched_ticket() {
 
 #[tokio::test]
 async fn tail_v2_dispatches_a_separate_maker_and_ioc_batch_and_expires_both() {
+    tail_dispatch_batch(pm_strategies::TAIL_V2).await;
+}
+
+#[tokio::test]
+async fn tail_v3_signs_each_tier_at_its_own_cap_and_reserves_both_routes() {
+    tail_dispatch_batch(pm_strategies::TAIL_V3).await;
+}
+
+async fn tail_dispatch_batch(name: &str) {
     use pm_contracts::Strategy;
+    let v3 = name == pm_strategies::TAIL_V3;
 
     for (expire, deadline, held_post_only) in [
         (false, i64::MAX, None),
@@ -2455,10 +2462,10 @@ async fn tail_v2_dispatches_a_separate_maker_and_ioc_batch_and_expires_both() {
         c.pricing.market_id = market.market_id.clone();
         c.execution.market_id = market.market_id.clone();
         c.market.spot = 100_050.;
-        c.market.yes_bid = 0.96;
-        c.market.yes_ask = 0.97;
+        c.market.yes_bid = if v3 { 0.93 } else { 0.96 };
+        c.market.yes_ask = if v3 { 0.95 } else { 0.97 };
         c.market.min_order_quantity = Some(0.01);
-        let mut strategy = pm_strategies::create_strategy(pm_strategies::TAIL_V2, None).unwrap();
+        let mut strategy = pm_strategies::create_strategy(name, None).unwrap();
         let orders = strategy.decide(&c).unwrap();
         assert_eq!(orders.len(), 4);
         assert!(orders[3].post_only);
@@ -2538,13 +2545,21 @@ async fn tail_v2_dispatches_a_separate_maker_and_ioc_batch_and_expires_both() {
             for (i, order) in data.iter().enumerate() {
                 assert_eq!(
                     order["pricePerShare"],
-                    format!("{}0000000000000000", 99 - i)
+                    format!("{}0000000000000000", 99 - i * if v3 { 2 } else { 1 })
                 );
             }
-            assert_eq!(data[1]["order"]["makerAmount"], "2175600000000000000");
-            assert_eq!(data[1]["order"]["takerAmount"], "2220000000000000000");
+            if v3 {
+                assert_eq!(data[1]["order"]["makerAmount"], "4850000000000000000");
+                assert_eq!(data[1]["order"]["takerAmount"], "5000000000000000000");
+            } else {
+                assert_eq!(data[1]["order"]["makerAmount"], "2175600000000000000");
+                assert_eq!(data[1]["order"]["takerAmount"], "2220000000000000000");
+            }
             let snapshot = s.snapshot(&market, pm_market_data::time::now_ns()).unwrap();
-            common::approx(snapshot.pending_yes_qty, 14.44 + orders[3].quantity);
+            common::approx(
+                snapshot.pending_yes_qty,
+                if v3 { 30. } else { 14.44 + orders[3].quantity },
+            );
             common::approx(snapshot.free_collateral, before.free_collateral);
             assert!(strategy.decide(&c).unwrap().is_empty());
         }

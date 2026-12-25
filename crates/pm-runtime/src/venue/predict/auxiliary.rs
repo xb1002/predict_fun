@@ -337,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn only_tail_v2_can_trade_synced_one_sided_books_and_never_a_gap() {
+    fn managed_tail_can_trade_synced_one_sided_books_and_never_a_gap() {
         use pm_market_data::sources::{order_book::OrderBooks, predict};
         let m: PredictMarket = serde_json::from_value(json!({"slug":"sample","market_id":"123","category_id":"456","start_ns":1_000_000_000i64,"expiry_ns":301_000_000_000i64,"yes_id":"yes","no_id":"no","price_feed_id":1,"symbol":"btcusdt","decimal_precision":2,"trading_enabled":true})).unwrap();
         for (bids, asks, expected) in [
@@ -353,7 +353,11 @@ mod tests {
             ),
             (json!([]), json!([]), None),
         ] {
-            for name in [pm_strategies::TAIL_V2, pm_strategies::SYMMETRIC_MAKER_V2] {
+            for name in [
+                pm_strategies::TAIL_V2,
+                pm_strategies::TAIL_V3,
+                pm_strategies::SYMMETRIC_MAKER_V2,
+            ] {
                 let mut config: RuntimeConfig = serde_json::from_str(include_str!(
                     "../../../../../configs/predict-tail-v2.json"
                 ))
@@ -388,7 +392,7 @@ mod tests {
                 let mut clock = clock.unwrap();
                 snapshots.ingest_book_freshness(clock.clone()).unwrap();
                 let tick = snapshots.snapshot(t).unwrap();
-                let tail = name == pm_strategies::TAIL_V2;
+                let tail = pm_strategies::registry::is_managed_tail(name);
                 assert_eq!(snapshots.take_trigger(), tail);
                 // 迟到的整簿和互补 NO 不能再次触发定价。
                 let older = text.replace("1100", "1099");

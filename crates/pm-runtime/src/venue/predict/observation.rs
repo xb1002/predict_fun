@@ -73,7 +73,7 @@ pub fn decide(
     if context.market.timestamp_ns >= context.market.expiry_ns {
         return Ok((vec![], Some("market_expired")));
     }
-    let tail = matches!(strategy, SelectedStrategy::TailV2(_));
+    let tail = strategy.is_managed_tail();
     if !tail
         && (context.market.yes_bid <= 0.
             || context.market.yes_ask <= 0.
@@ -94,7 +94,7 @@ pub fn decide(
             && context.execution.pending_no_qty == 0.,
         "observation assumes zero positions and no live orders"
     );
-    // Tail V2 在观察模式也锁定首个可交易方向，不登记虚拟订单。
+    // 尾盘策略在观察模式也复用状态，不登记虚拟订单。
     if tail {
         let intents = strategy.decide(context)?;
         return Ok((intents, strategy.no_trade_reason()));
