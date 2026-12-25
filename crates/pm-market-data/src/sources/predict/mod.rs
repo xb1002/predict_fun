@@ -1,5 +1,5 @@
 mod metadata;
-mod protocol;
+pub(crate) mod protocol;
 
 pub use metadata::{Discovery, PredictMarket, parse_category_response};
 pub use protocol::{

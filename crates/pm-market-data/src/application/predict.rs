@@ -247,8 +247,19 @@ fn handle_message(
         return Ok(());
     }
     s.sync_partitions();
+    let message = predict::parse_message(&raw.text, &s.markets, track, raw.received_at_ns)?;
+    accept_message(&mut s, feed, track, raw.received_at_ns, message)
+}
+
+fn accept_message(
+    s: &mut State,
+    feed: &LiveDataFeed,
+    track: &str,
+    received: i64,
+    message: predict::Message,
+) -> Result<()> {
     let ingestion = s.ingestion.clone();
-    match predict::parse_message(&raw.text, &s.markets, track, raw.received_at_ns)? {
+    match message {
         predict::Message::Oracle(record) => {
             let lease = s.leases["oracle:1"].clone();
             let unit = SourceUnit::record(&lease, &record)?;
@@ -258,9 +269,9 @@ fn handle_message(
                 if a.accepted.is_empty() {
                     return Ok(());
                 }
-                validate_source_time(ts, raw.received_at_ns)?;
+                validate_source_time(ts, received)?;
                 if s.oracle_timestamp.is_some_and(|t| ts <= t)
-                    || raw.received_at_ns.saturating_sub(ts) > ORDINARY_TTL_NS as i64
+                    || received.saturating_sub(ts) > ORDINARY_TTL_NS as i64
                 {
                     late = true;
                     feed.capture_event(record.clone());
@@ -279,8 +290,8 @@ fn handle_message(
             source_ns,
             payload,
         } => {
-            validate_source_time(source_ns, raw.received_at_ns)?;
-            if raw.received_at_ns.saturating_sub(source_ns) > ORDINARY_TTL_NS as i64 {
+            validate_source_time(source_ns, received)?;
+            if received.saturating_sub(source_ns) > ORDINARY_TTL_NS as i64 {
                 for id in &instruments {
                     ingestion.diagnose(&s.leases[id], "late_drop");
                 }
@@ -314,7 +325,7 @@ fn handle_message(
                     feed.publish_book_freshness(&BookFreshness {
                         instrument_id: instrument.clone(),
                         source_ns,
-                        received_ns: raw.received_at_ns,
+                        received_ns: received,
                         valid: false,
                     });
                 }
@@ -327,22 +338,15 @@ fn handle_message(
                     key: instruments[0].clone(),
                     event_id: format!("crossed:{}:{source_ns}", instruments[0]),
                     ts_event_ns: source_ns,
-                    ts_init_ns: raw.received_at_ns,
+                    ts_init_ns: received,
                     server_time_source: "predict_update_timestamp_ms".into(),
                     ingest_track: Some(track.into()),
-                    payload,
+                    payload: payload.clone(),
                 });
                 Ok(())
             })?;
             if !conflicts.is_empty() {
-                capture_conflict(
-                    feed,
-                    track,
-                    raw.received_at_ns,
-                    source_ns,
-                    &instruments[0],
-                    serde_json::from_str(&raw.text)?,
-                );
+                capture_conflict(feed, track, received, source_ns, &instruments[0], payload);
             }
             for i in conflicts {
                 ingestion.diagnose(&s.leases[&instruments[i]], "conflict_first_wins");
@@ -350,8 +354,8 @@ fn handle_message(
         }
         predict::Message::Books(records) => {
             let source_ns = records[0].envelope().ts_event_ns;
-            validate_source_time(source_ns, raw.received_at_ns)?;
-            if raw.received_at_ns.saturating_sub(source_ns) > ORDINARY_TTL_NS as i64 {
+            validate_source_time(source_ns, received)?;
+            if received.saturating_sub(source_ns) > ORDINARY_TTL_NS as i64 {
                 for r in &records {
                     if let CanonicalEvent::OrderBookSnapshot(b) = &r.event {
                         ingestion.diagnose(&s.leases[&b.instrument_id], "late_drop");
@@ -368,17 +372,21 @@ fn handle_message(
                     SourceUnit::record(&s.leases[&b.instrument_id], r)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            for record in &records {
-                let CanonicalEvent::OrderBookSnapshot(b) = &record.event else {
-                    unreachable!()
-                };
-                if s.timestamps.get(&b.instrument_id).is_none_or(|last| {
-                    source_ns > *last || source_ns == *last && s.books.is_synced(&b.instrument_id)
-                }) {
-                    s.ready
-                        .entry(track.into())
-                        .or_default()
-                        .insert(b.instrument_id.clone());
+            // 只有真实的 WSS 会话能维持同步。REST 抢先时，迟到的同帧 WSS 仍可标记就绪。
+            if s.sessions.contains_key(track) {
+                for record in &records {
+                    let CanonicalEvent::OrderBookSnapshot(b) = &record.event else {
+                        unreachable!()
+                    };
+                    if s.timestamps.get(&b.instrument_id).is_none_or(|last| {
+                        source_ns > *last
+                            || source_ns == *last && s.books.is_synced(&b.instrument_id)
+                    }) {
+                        s.ready
+                            .entry(track.into())
+                            .or_default()
+                            .insert(b.instrument_id.clone());
+                    }
                 }
             }
             let mut conflicts = Vec::new();
@@ -414,7 +422,7 @@ fn handle_message(
                 capture_conflict(
                     feed,
                     track,
-                    raw.received_at_ns,
+                    received,
                     source_ns,
                     &records[0].envelope().key,
                     records[0].raw_payload.clone(),
@@ -577,6 +585,78 @@ mod tests {
                 .rev()
                 .take(2)
                 .all(|f| f.valid)
+        );
+    }
+
+    #[test]
+    fn hybrid_sources_publish_one_batch_with_first_receipt_and_only_ws_keeps_sync() {
+        let state = Mutex::new(State {
+            markets: vec![market()],
+            ..Default::default()
+        });
+        let feed = LiveDataFeed::new(100, None).unwrap();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let log = batches.clone();
+        feed.subscribe_batch_callback(move |events| {
+            log.lock().unwrap().push(
+                events
+                    .iter()
+                    .filter_map(|e| {
+                        let CanonicalEvent::OrderBookSnapshot(book) = e else {
+                            return None;
+                        };
+                        Some(book.envelope.clone())
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        });
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let log = updates.clone();
+        feed.subscribe_book_callback(move |u| log.lock().unwrap().push(u.valid));
+        let rest = |ms: i64, delay: i64| {
+            let received = (ms + delay) * 1_000_000;
+            let v = json!({"success":true,"data":{"marketId":1,"updateTimestampMs":ms,
+                "bids":[[0.4,3]],"asks":[[0.6,4]]}});
+            let msg =
+                predict::protocol::parse_book(v, &market(), "predict-rest", received).unwrap();
+            accept_message(
+                &mut state.lock().unwrap(),
+                &feed,
+                "predict-rest",
+                received,
+                msg,
+            )
+            .unwrap();
+        };
+        change_session(&state, &feed, TRACK_A, Some(1));
+        change_session(&state, &feed, TRACK_B, Some(2));
+        handle_message(frame(1, BASE_MS), TRACK_A, &state, &feed).unwrap();
+        rest(BASE_MS, 101);
+        rest(BASE_MS + 150, 3);
+        rest(BASE_MS + 150, 10);
+        handle_message(frame(2, BASE_MS + 150), TRACK_B, &state, &feed).unwrap();
+        handle_message(frame(1, BASE_MS + 150), TRACK_A, &state, &feed).unwrap();
+        rest(BASE_MS + 100, 180);
+        let batches = batches.lock().unwrap();
+        assert_eq!(batches.len(), 2);
+        for (batch, track, ms, delay) in [
+            (&batches[0], TRACK_A, BASE_MS, 100),
+            (&batches[1], "predict-rest", BASE_MS + 150, 3),
+        ] {
+            assert_eq!(batch.len(), 2);
+            for e in batch {
+                assert_eq!(e.source, "predict_public");
+                assert_eq!(e.ingest_track.as_deref(), Some(track));
+                assert_eq!(e.ts_event_ns, ms * 1_000_000);
+                assert_eq!(e.ts_init_ns, (ms + delay) * 1_000_000);
+            }
+        }
+        change_session(&state, &feed, TRACK_A, None);
+        assert_eq!(updates.lock().unwrap().len(), 4);
+        change_session(&state, &feed, TRACK_B, None);
+        assert_eq!(
+            *updates.lock().unwrap(),
+            [true, true, true, true, false, false]
         );
     }
 

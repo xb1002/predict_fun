@@ -180,73 +180,84 @@ pub fn parse_message(
         let Some(m) = markets.iter().find(|m| m.market_id == id) else {
             return Ok(Message::Ignored);
         };
-        ensure(
-            d["marketId"].as_u64().map(|i| i.to_string()).as_deref() == Some(id),
-            "Predict book market mismatch",
-        )?;
         ensure(d["version"] == 1, "unknown Predict book schema version")?;
-        let ts = d["updateTimestampMs"]
-            .as_i64()
-            .and_then(|t| t.checked_mul(1_000_000))
-            .filter(|t| *t > 0)
-            .ok_or_else(|| crate::Error::Invalid("Predict book timestamp missing".into()))?;
-        let mut bids = levels(&d["bids"], m.decimal_precision)?;
-        let mut asks = levels(&d["asks"], m.decimal_precision)?;
-        bids.sort_by(|a, b| b.price.total_cmp(&a.price));
-        asks.sort_by(|a, b| a.price.total_cmp(&b.price));
-        ensure(
-            !bids.windows(2).any(|w| w[0].price == w[1].price)
-                && !asks.windows(2).any(|w| w[0].price == w[1].price),
-            "duplicate Predict levels",
-        )?;
-        if bids
-            .first()
-            .zip(asks.first())
-            .is_some_and(|(b, a)| b.price >= a.price)
-        {
-            return Ok(Message::UnavailableBook {
-                instruments: [m.yes_id.clone(), m.no_id.clone()],
-                source_ns: ts,
-                payload: v,
-            });
-        }
-        let scale = 10_f64.powi(m.decimal_precision as i32);
-        let complement = |levels: &[BookLevel]| {
-            levels
-                .iter()
-                .map(|l| BookLevel {
-                    price: (scale - (l.price * scale).round()) / scale,
-                    quantity: l.quantity,
-                })
-                .collect::<Vec<_>>()
-        };
-        let no_bids = complement(&asks);
-        let no_asks = complement(&bids);
-        let mut out = Vec::new();
-        for (instrument, bids, asks) in [(&m.yes_id, bids, asks), (&m.no_id, no_bids, no_asks)] {
-            let event = CanonicalEvent::OrderBookSnapshot(OrderBookSnapshotEvent {
-                envelope: envelope(
-                    (SOURCE, "orderbook", id),
-                    format!("book:{id}:{ts}:{instrument}"),
-                    EventKind::OrderBookSnapshot,
-                    (ts, received),
-                    "predict_update_timestamp_ms",
-                    track,
-                ),
-                instrument_id: instrument.clone(),
-                bids,
-                asks,
-                sequence: None,
-            });
-            event.validate()?;
-            out.push(NormalizedEvent {
-                event,
-                raw_payload: v.clone(),
-            });
-        }
-        return Ok(Message::Books(out));
+        return parse_book(v, m, track, received);
     }
     Err(crate::Error::Invalid(format!(
         "unsubscribed Predict topic: {topic}"
     )))
+}
+
+pub(crate) fn parse_book(
+    v: Value,
+    m: &PredictMarket,
+    track: &str,
+    received: i64,
+) -> Result<Message> {
+    let d = &v["data"];
+    let id = &m.market_id;
+    ensure(
+        d["marketId"].as_u64().map(|i| i.to_string()).as_deref() == Some(id.as_str()),
+        "Predict book market mismatch",
+    )?;
+    let ts = d["updateTimestampMs"]
+        .as_i64()
+        .and_then(|t| t.checked_mul(1_000_000))
+        .filter(|t| *t > 0)
+        .ok_or_else(|| crate::Error::Invalid("Predict book timestamp missing".into()))?;
+    let mut bids = levels(&d["bids"], m.decimal_precision)?;
+    let mut asks = levels(&d["asks"], m.decimal_precision)?;
+    bids.sort_by(|a, b| b.price.total_cmp(&a.price));
+    asks.sort_by(|a, b| a.price.total_cmp(&b.price));
+    ensure(
+        !bids.windows(2).any(|w| w[0].price == w[1].price)
+            && !asks.windows(2).any(|w| w[0].price == w[1].price),
+        "duplicate Predict levels",
+    )?;
+    if bids
+        .first()
+        .zip(asks.first())
+        .is_some_and(|(b, a)| b.price >= a.price)
+    {
+        return Ok(Message::UnavailableBook {
+            instruments: [m.yes_id.clone(), m.no_id.clone()],
+            source_ns: ts,
+            payload: v,
+        });
+    }
+    let scale = 10_f64.powi(m.decimal_precision as i32);
+    let complement = |levels: &[BookLevel]| {
+        levels
+            .iter()
+            .map(|l| BookLevel {
+                price: (scale - (l.price * scale).round()) / scale,
+                quantity: l.quantity,
+            })
+            .collect::<Vec<_>>()
+    };
+    let no_bids = complement(&asks);
+    let no_asks = complement(&bids);
+    let mut out = Vec::new();
+    for (instrument, bids, asks) in [(&m.yes_id, bids, asks), (&m.no_id, no_bids, no_asks)] {
+        let event = CanonicalEvent::OrderBookSnapshot(OrderBookSnapshotEvent {
+            envelope: envelope(
+                (SOURCE, "orderbook", id),
+                format!("book:{id}:{ts}:{instrument}"),
+                EventKind::OrderBookSnapshot,
+                (ts, received),
+                "predict_update_timestamp_ms",
+                track,
+            ),
+            instrument_id: instrument.clone(),
+            bids,
+            asks,
+            sequence: None,
+        });
+        event.validate()?;
+        out.push(NormalizedEvent {
+            event,
+            raw_payload: v.clone(),
+        });
+    }
+    Ok(Message::Books(out))
 }
