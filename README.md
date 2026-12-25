@@ -259,3 +259,26 @@ cargo run --locked -p pm-live-evaluation --bin pm-live-evaluate -- replay --inpu
 ```
 
 勿提交凭据、模型、运行数据和状态。部署时从 Git 检出代码，单独配置模型和动态库。
+
+### Predict 混合盘口
+
+`configs/data.json` 默认只用 WSS。多个进程共用配置时，在同目录复制一份给唯一的行情实例，用该实例的 `dataConfig` 指向副本，单独设置 `dataDir`，在副本的 `predictPublic` 中启用以下配置。
+
+```json
+{
+  "restPolling": {
+    "enabled": true,
+    "intervalMs": 10,
+    "timeoutMs": 100
+  }
+}
+```
+
+- 在行情实例的环境中设置 `PREDICT_API_KEY_POOL`，按账号顺序填写逗号分隔的 Key，不得重复或包含市场发现用的 `PREDICT_API_KEY`。每个 Key 预热一个独立 HTTP 连接，按列表顺序循环，跳过忙碌、暂停或认证失败的 Key。10 ms 是整池发起请求的目标间隔。
+- `PREDICT_REST_SOURCE_IPS` 留空时走系统默认出口。指定时填网卡已绑定的本地 IPv4，用逗号分隔。在 AWS 上填写弹性 IP 对应的私网地址。默认每两个相邻 Key 属于同一账号，可用 `PREDICT_API_KEYS_PER_ACCOUNT` 修改。配置三个地址时，第 1、2 个 Key 走第一个地址，第 3、4 个走第二个，第 5、6 个走第三个，第 7、8 个回到第一个。指定出口绑定或传输失败时整池暂停，2 秒后重试原出口，禁止回退到默认出口。
+- 按响应头里的剩余额度和重置时间调度，余额用尽或收到 429 时暂停对应 Key。全部不可用时等最早可用的额度恢复后探测。仅在确认多个 Key 共用额度时，在 `restPolling` 内加 `"sharedQuotaGroups": [[1, 2], [3, 4]]`，序号从 1 开始。同出口的 Key 默认各自计量。
+- 同一主机、同一临时目录下用文件锁保证独占。后启动的实例显示 `pool_in_use`，仅运行 WSS，需重启才能重新争用。跨主机或隔离临时目录时，须确保只有一个实例启用该池。
+
+当前市场的 WSS 盘口同步后才启动轮询。两个来源先到的有效新盘口只发布一次，重复、冲突和旧帧不再次触发策略。采集和归档继续使用 `ts_event_ns` 记录交易所更新时间，`ts_init_ns` 记录首次接收时间。运行时通过 `predict_rest` 查看各 Key 的 `last_response_ns` 和余额，以及轮询状态、延迟统计。WSS 的最近收包时间仍在 `tracks[].last_received_ns`，通信时间不写入盘口事件。
+
+离线回放时将 `PM_PREDICT_BOOK_REPLAY` 指向含 `round*.json.gz` 的双源采样目录，再运行 `cargo test --locked -p pm-market-data replay_hybrid_books -- --ignored --nocapture`。

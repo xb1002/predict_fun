@@ -325,3 +325,124 @@ async fn http_reuses_per_key_connections_and_recovers_without_waiting_for_a_slow
     task.await.unwrap().unwrap();
     server.abort();
 }
+
+// 本地采集的 round*.json.gz 含原始 WS 与 REST 接收时刻，不随代码提交。
+#[tokio::test]
+#[ignore = "需要 PM_PREDICT_BOOK_REPLAY 指向含 round*.json.gz 的行情采样目录"]
+async fn replay_hybrid_books() {
+    use std::collections::BTreeMap;
+    let root = std::env::var("PM_PREDICT_BOOK_REPLAY").unwrap();
+    let mut count = 0;
+    let mut batches = 0;
+    let mut stats = BTreeMap::<i64, (usize, usize, i64, usize)>::new();
+    let number = |v: &Value| v.as_i64().unwrap();
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        if !name.starts_with("round") || !name.ends_with(".json.gz") {
+            continue;
+        }
+        let data: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(File::open(&path).unwrap()))
+                .unwrap();
+        let epoch = (data["epoch"].as_f64().unwrap() * 1e6).round() as i64;
+        let ws = data["ws"].as_array().unwrap();
+        let mut timeline: Vec<_> = ws.iter().map(|v| (number(&v[0]), false, &v[1])).collect();
+        for v in data["rest"].as_array().unwrap() {
+            timeline.push((number(&v[2]["at"]), true, &v[2]["book"]));
+            count += 1;
+        }
+        timeline.sort_by_key(|&(t, rest, _)| (t, rest));
+        let mut m = market();
+        m.market_id = data["id"].to_string();
+        m.start_ns = 0;
+        m.expiry_ns = i64::MAX;
+        let state = Mutex::new(State {
+            markets: vec![m.clone()],
+            ..Default::default()
+        });
+        let feed = LiveDataFeed::new(100, None).unwrap();
+        let seen = Arc::new(Mutex::new(BTreeMap::new()));
+        let received = seen.clone();
+        feed.subscribe_batch_callback(move |events| {
+            let mut books = events.iter().filter_map(|e| match e {
+                pm_contracts::CanonicalEvent::OrderBookSnapshot(b) => Some(&b.envelope),
+                _ => None,
+            });
+            let a = books.next().unwrap();
+            let b = books.next().unwrap();
+            assert!(books.next().is_none());
+            assert_eq!((a.ts_event_ns, a.ts_init_ns), (b.ts_event_ns, b.ts_init_ns));
+            assert!(
+                received
+                    .lock()
+                    .unwrap()
+                    .insert(a.ts_event_ns, a.ts_init_ns)
+                    .is_none()
+            );
+        });
+        change_session(&state, &feed, "ws", Some(1));
+        let mut expected = BTreeMap::new();
+        for (us, rest, book) in timeline {
+            let t = epoch + us * 1000;
+            let ts = number(&book["updateTimestampMs"]) * 1_000_000;
+            if expected.last_key_value().is_none_or(|(&last, _)| ts > last) {
+                expected.insert(ts, t);
+            }
+            if rest {
+                let msg = protocol::parse_book(json!({"success":true,"data":book}), &m, TRACK, t)
+                    .unwrap();
+                accept_message(&mut state.lock().unwrap(), &feed, TRACK, t, msg).unwrap();
+            } else {
+                let mut raw = frame(1, 0);
+                raw.received_at_ns = t;
+                raw.text = json!({
+                    "type": "M",
+                    "topic": format!("predictOrderbook/{}", m.market_id),
+                    "data": book
+                })
+                .to_string();
+                handle_message(raw, "ws", &state, &feed).unwrap();
+            }
+        }
+        let actual = seen.lock().unwrap();
+        assert_eq!(actual.len(), expected.len(), "{name}");
+        for (ts, t) in expected {
+            assert_eq!(actual.get(&ts), Some(&t), "{name} {ts}");
+        }
+        batches += actual.len();
+        for period in data["periods"].as_array().unwrap() {
+            let (n, wins, lead, superseded) = stats.entry(number(&period[0])).or_default();
+            let window = number(&period[1])..number(&period[2]);
+            for row in ws.iter().filter(|w| window.contains(&number(&w[0]))) {
+                let t = epoch + number(&row[0]) * 1000;
+                let ts = number(&row[1]["updateTimestampMs"]) * 1_000_000;
+                // 更晚版本的 REST 已先到时，这条 WSS 必须被丢弃；同版本提前量按零计。
+                let age = if let Some(first) = actual.get(&ts) {
+                    t - first
+                } else {
+                    assert!(
+                        actual
+                            .range(ts..)
+                            .next()
+                            .is_some_and(|(_, first)| *first <= t)
+                    );
+                    *superseded += 1;
+                    0
+                };
+                assert!(age >= 0);
+                *n += 1;
+                *wins += usize::from(age > 0);
+                *lead += age;
+            }
+        }
+    }
+    assert!(count > 0 && batches > 0);
+    eprintln!("REST={count}, batches={batches}");
+    for (period, (n, wins, lead, superseded)) in stats {
+        eprintln!(
+            "interval={period} ms, WS={n}, wins={wins}, superseded={superseded}, mean_lead={:.3} ms",
+            lead as f64 / n as f64 / 1e6
+        );
+    }
+}
