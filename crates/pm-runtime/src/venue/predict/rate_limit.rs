@@ -389,15 +389,15 @@ fn number(fields: &str, name: &str) -> Option<u64> {
 pub(super) struct Limits(Arc<Mutex<Windows>>);
 
 impl Limits {
-    pub(super) fn submit_capacity(&self) -> usize {
+    pub(super) fn submit_capacity(&self, maximum: usize) -> usize {
         let mut windows = self.0.lock().unwrap();
         let now = Instant::now();
         windows.writes.roll(now);
         windows.trading.roll(now);
-        (1..=15)
+        (1..=maximum)
             .rev()
-            .find(|n| windows.wait_for(Route::Submit, now, *n).is_none())
-            .unwrap_or(0) as usize
+            .find(|n| windows.wait_for(Route::Submit, now, *n as u64).is_none())
+            .unwrap_or(0)
     }
 
     pub(super) fn take_submits(&self, n: usize) -> anyhow::Result<()> {
@@ -405,6 +405,14 @@ impl Limits {
             .lock()
             .unwrap()
             .take_units(Route::Submit, Instant::now(), n as u64)
+    }
+
+    // 保留普通查询池的鉴权和持仓核对机会，探测不使用交易额度。
+    pub(super) fn take_probe(&self) -> bool {
+        let mut windows = self.0.lock().unwrap();
+        let now = Instant::now();
+        windows.other.roll(now);
+        windows.other.wait(now, 2).is_none() && windows.take(Route::Other, now).is_ok()
     }
 
     pub(super) fn allows(&self, route: Route) -> bool {
@@ -430,6 +438,39 @@ impl Limits {
 mod tests {
     use super::*;
     use Route::*;
+
+    #[test]
+    fn single_submissions_share_headroom_without_the_batch_size_limit() {
+        let limits = Limits::default();
+        assert_eq!(limits.submit_capacity(32), 32);
+        limits
+            .observe(
+                Submit,
+                &headers(r#""rps";r=26;t=20, "rpm";r=39;t=60"#),
+                false,
+            )
+            .unwrap();
+        assert_eq!(limits.submit_capacity(32), 19);
+        assert_eq!(limits.submit_capacity(15), 15);
+        limits.take(Submit).unwrap();
+        assert_eq!(limits.submit_capacity(32), 18);
+        limits.take(Cancel).unwrap();
+        assert_eq!(limits.submit_capacity(32), 17);
+    }
+
+    #[test]
+    fn probes_leave_other_budget_for_auth_and_do_not_spend_trading_quota() {
+        let limits = Limits::default();
+        limits
+            .observe(Other, &headers(r#""rpm";r=3;t=60"#), false)
+            .unwrap();
+        assert!(limits.take_probe());
+        assert!(!limits.take_probe());
+        limits.take(Other).unwrap();
+        limits.take(Other).unwrap();
+        assert!(!limits.allows(Other));
+        assert!(limits.allows(Submit) && limits.allows(Cancel));
+    }
 
     fn headers(value: &'static str) -> HeaderMap {
         let mut h = HeaderMap::new();

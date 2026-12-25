@@ -382,7 +382,7 @@ impl Session {
                 .or_default()
                 .push((id, quote));
         }
-        let mut budget = self.rest.limits.submit_capacity();
+        let mut budget = self.rest.limits.submit_capacity(15);
         for ((market, post_only), mut quotes) in groups {
             let limits = gate(&market);
             // 同一轮的异步准备可乱序完成，按原报价顺序一次发送，不为凑批另设定时器。

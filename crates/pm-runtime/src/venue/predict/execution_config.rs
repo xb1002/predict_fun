@@ -36,7 +36,53 @@ pub enum PredictWalletMode {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionHttpConfig {
+    pub submit_connections: usize,
+    pub cancel_connections: usize,
+    pub order_query_connections: usize,
+    pub general_query_connections: usize,
+    pub warmup_enabled: bool,
+    pub keep_warm_idle_ms: u64,
+}
+
+impl Default for ExecutionHttpConfig {
+    fn default() -> Self {
+        Self {
+            submit_connections: 10,
+            cancel_connections: 3,
+            order_query_connections: 3,
+            general_query_connections: 2,
+            warmup_enabled: true,
+            keep_warm_idle_ms: 15_000,
+        }
+    }
+}
+
+impl ExecutionHttpConfig {
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            [
+                self.submit_connections,
+                self.cancel_connections,
+                self.order_query_connections,
+                self.general_query_connections,
+            ]
+            .into_iter()
+            .all(|n| (1..=32).contains(&n)),
+            "Predict HTTP connection counts must be in 1..=32"
+        );
+        ensure!(
+            (1_000..=60_000).contains(&self.keep_warm_idle_ms),
+            "Predict HTTP keepWarmIdleMs must be in 1000..=60000"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct PredictExecutionConfig {
+    pub http: ExecutionHttpConfig,
     pub enabled: bool,
     pub network: PredictNetwork,
     pub chain_id: Option<u64>,
@@ -62,6 +108,7 @@ pub struct PredictExecutionConfig {
 impl Default for PredictExecutionConfig {
     fn default() -> Self {
         Self {
+            http: ExecutionHttpConfig::default(),
             enabled: false,
             network: PredictNetwork::Mainnet,
             chain_id: Some(56),
@@ -110,6 +157,7 @@ impl PredictExecutionConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.http.validate()?;
         ensure!(
             self.slippage_bps <= 10_000,
             "Predict slippageBps exceeds 10000"

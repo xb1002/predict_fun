@@ -10,6 +10,7 @@ pub mod execution;
 pub mod execution_config;
 pub mod execution_state;
 pub mod fills;
+mod http_pool;
 mod instruments;
 mod inventory;
 pub mod maintenance;

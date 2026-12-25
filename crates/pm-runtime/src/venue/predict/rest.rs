@@ -1,5 +1,6 @@
 use super::execution_config::{PredictExecutionConfig, PredictExecutionSecrets};
 use super::execution_state::{PredictExecutionState, PredictRecoveryRecord, RecoveryStatus};
+use super::http_pool::{HttpPools, Lease};
 use super::rate_limit::{Limits, RateLimited, Route};
 use crate::telemetry;
 use anyhow::{Result, ensure};
@@ -31,6 +32,7 @@ pub(super) async fn with_input<T>(
 // 响应原文可含签名和认证信息，任何错误都只返回固定类别。
 #[derive(Clone)]
 pub struct PredictRest {
+    pub(super) pools: Option<std::sync::Arc<HttpPools>>,
     submit_client: Client,
     cancel_client: Client,
     query_client: Client,
@@ -213,6 +215,7 @@ impl PredictRest {
                 .map_err(|_| anyhow::anyhow!("Predict HTTP client initialization failed"))
         };
         Ok(Self {
+            pools: None,
             submit_client: client()?,
             cancel_client: client()?,
             query_client: client()?,
@@ -224,6 +227,29 @@ impl PredictRest {
         })
     }
 
+    pub(super) fn enable_maker_http(&mut self, config: &PredictExecutionConfig) -> Result<()> {
+        self.pools = Some(std::sync::Arc::new(HttpPools::new(&config.http)?));
+        Ok(())
+    }
+
+    pub(super) async fn warmup(&self) {
+        if let Some(pools) = &self.pools {
+            futures_util::future::join_all(
+                pools.startup().into_iter().map(|slot| self.probe(slot)),
+            )
+            .await;
+        }
+    }
+
+    // 只读账户接口使用普通额度，连接复用指定槽位。保温失败不改变账户状态。
+    pub(super) async fn probe(&self, slot: Lease) {
+        if !self.limits.take_probe() {
+            return;
+        }
+        let request = self.request_on(Method::GET, "/account", &[], None, Some(slot), true);
+        let _ = tokio::time::timeout(Duration::from_millis(500), request).await;
+    }
+
     async fn request(
         &self,
         method: Method,
@@ -231,9 +257,8 @@ impl PredictRest {
         query: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<(StatusCode, Value)> {
-        let route = Route::new(&method, path);
-        self.limits.take(route)?;
-        self.request_admitted(method, path, query, body).await
+        self.request_on(method, path, query, body, None, false)
+            .await
     }
 
     async fn request_admitted(
@@ -243,14 +268,34 @@ impl PredictRest {
         query: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<(StatusCode, Value)> {
+        self.request_on(method, path, query, body, None, true).await
+    }
+
+    async fn request_on(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+        body: Option<&Value>,
+        mut slot: Option<Lease>,
+        admitted: bool,
+    ) -> Result<(StatusCode, Value)> {
         let route = Route::new(&method, path);
+        if let Some(pools) = &self.pools
+            && slot.is_none()
+        {
+            slot = Some(pools.acquire(route, path).await);
+        }
+        if !admitted {
+            self.limits.take(route)?;
+        }
         let private_read = method == Method::GET && path != "/auth/message";
         let retryable_request = method == Method::GET || matches!(path, "/auth" | "/orders/remove");
-        let client = match route {
+        let client = slot.as_mut().map(Lease::begin).unwrap_or(match route {
             Route::Submit => &self.submit_client,
             Route::Cancel => &self.cancel_client,
             Route::TradingRead | Route::Other => &self.query_client,
-        };
+        });
         let mut request = client
             .request(method, format!("{}/v1{path}", self.base))
             .headers(self.headers.clone())
@@ -324,6 +369,9 @@ impl PredictRest {
             .map(str::to_owned);
         let body = match response.bytes().await {
             Ok(bytes) => {
+                if let Some(slot) = &mut slot {
+                    slot.received();
+                }
                 if let Some(observed) = &observed {
                     observed.checkpoint("http_body", status.as_u16());
                 }
@@ -402,6 +450,15 @@ impl PredictRest {
         identity: &OrderIdentity,
         signed: &SignedOrder,
     ) -> Result<Submission> {
+        self.submit_on(identity, signed, None).await
+    }
+
+    pub(super) async fn submit_on(
+        &self,
+        identity: &OrderIdentity,
+        signed: &SignedOrder,
+        slot: Option<Lease>,
+    ) -> Result<Submission> {
         ensure!(
             valid_client_id(&identity.client_order_id)
                 && identity.order_hash == signed.hash.to_string(),
@@ -409,7 +466,14 @@ impl PredictRest {
         );
         telemetry::scope(vec![identity.order_hash.clone()], "submit", async {
             let result = match self
-                .request(Method::POST, "/orders", &[], Some(&signed.payload()))
+                .request_on(
+                    Method::POST,
+                    "/orders",
+                    &[],
+                    Some(&signed.payload()),
+                    slot,
+                    false,
+                )
                 .await
             {
                 Ok((status, body)) => {
@@ -890,6 +954,14 @@ impl PredictRest {
 
     // Session 在写入撤单派发证据前已取得一次请求许可，整批只扣一次。
     pub(super) async fn remove_admitted(&self, ids: Vec<String>) -> Result<Vec<Removal>> {
+        self.remove_on(ids, None).await
+    }
+
+    pub(super) async fn remove_on(
+        &self,
+        ids: Vec<String>,
+        slot: Option<Lease>,
+    ) -> Result<Vec<Removal>> {
         ensure!(
             (1..=MAX_REMOVALS).contains(&ids.len())
                 && ids.iter().all(|id| !id.is_empty() && id.len() <= 128),
@@ -897,11 +969,13 @@ impl PredictRest {
         );
         telemetry::scope(ids.clone(), "cancel", async {
             let (status, body) = self
-                .request_admitted(
+                .request_on(
                     Method::POST,
                     "/orders/remove",
                     &[],
                     Some(&json!({"data":{"ids":ids}})),
+                    slot,
+                    true,
                 )
                 .await?;
             let mut results = vec![Removal::Unknown; ids.len()];
@@ -1255,9 +1329,19 @@ mod tests {
         use axum::extract::ConnectInfo;
         use std::net::SocketAddr;
 
-        let app = Router::new().fallback(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
-            Json(json!({"port": peer.port()}))
-        });
+        use std::collections::BTreeSet;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let peers = seen.clone();
+        let app = Router::new().fallback(
+            move |ConnectInfo(peer): ConnectInfo<SocketAddr>, req: axum::extract::Request| {
+                peers.lock().unwrap().push((
+                    req.method().clone(),
+                    req.uri().path().to_owned(),
+                    u64::from(peer.port()),
+                ));
+                async move { Json(json!({"port": peer.port()})) }
+            },
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rest = PredictRest::mock(format!("http://{}", listener.local_addr().unwrap()));
         let server = tokio::spawn(async move {
@@ -1290,6 +1374,38 @@ mod tests {
         assert!(!clone.limits.allows(Route::Submit));
         assert!(!clone.limits.allows(Route::TradingRead));
         assert!(clone.limits.allows(Route::Cancel));
+
+        let mut maker = PredictRest::mock(rest.base.clone());
+        let mut config = PredictExecutionConfig::default();
+        config.http.submit_connections = 2;
+        config.http.cancel_connections = 1;
+        config.http.order_query_connections = 1;
+        config.http.general_query_connections = 1;
+        maker.enable_maker_http(&config).unwrap();
+        seen.lock().unwrap().clear();
+        maker.warmup().await;
+        let warm = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(warm.len(), 4);
+        assert!(
+            warm.iter()
+                .all(|(m, p, _)| *m == Method::GET && p == "/v1/account")
+        );
+        let ports: BTreeSet<_> = warm.into_iter().map(|(_, _, port)| port).collect();
+        assert_eq!(ports.len(), 4);
+        let a = port(&maker, Method::POST, "/orders").await;
+        let b = port(&maker, Method::POST, "/orders").await;
+        assert_eq!(a, port(&maker.clone(), Method::POST, "/orders").await);
+        let c = port(&maker, Method::POST, "/orders/remove").await;
+        let d = port(&maker, Method::GET, "/orders/matches").await;
+        assert_eq!(d, port(&maker, Method::GET, "/orders/123").await);
+        assert_eq!(ports, BTreeSet::from([a, b, c, d]));
+        let general = port(&maker, Method::GET, "/account").await;
+        assert!(!ports.contains(&general));
+        assert_eq!(general, port(&maker, Method::GET, "/markets/123").await);
+        assert_eq!(
+            general,
+            port(&maker, Method::GET, "/markets/123/orderbook").await
+        );
         server.abort();
     }
 
