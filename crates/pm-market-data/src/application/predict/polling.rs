@@ -497,7 +497,9 @@ impl Pool {
         };
         let limited = status == StatusCode::TOO_MANY_REQUESTS;
         q.observe(&headers, limited, now);
-        h.keys[key].last_response_ns = Some(received);
+        if !matches!(&payload, Err(crate::Error::Http(_))) {
+            h.keys[key].last_response_ns = Some(received);
+        }
         h.keys[key].remaining = q.remaining;
         if !status.is_success() || payload.is_err() {
             h.keys[key].errors += 1;
@@ -566,11 +568,11 @@ impl Pool {
                     let active = {
                         let s = state.lock().unwrap();
                         s.markets.iter().find(|m| m.active_at(now) && s.books.is_synced(&m.yes_id))
-                            .map(|m| (m.clone(),s.epoch))
+                            .map(|m| (m.clone(), s.epoch))
                     };
                     let Some((market, epoch)) = active else {
                         tick = Instant::now() + Duration::from_millis(100);
-                        self.pause("waiting_for_ws",tick);
+                        self.pause("waiting_for_ws", tick);
                         continue;
                     };
                     if needs_warmup {
@@ -586,14 +588,14 @@ impl Pool {
                         tick = Instant::now();
                         if !ready {
                             tick += RETRY;
-                            self.pause("source_unavailable",tick);
+                            self.pause("source_unavailable", tick);
                         }
                         continue;
                     }
                     let now = Instant::now();
                     if let Some(key) = self.next_slot(now) {
                         let url = format!("{}/markets/{}/orderbook", self.base, market.market_id);
-                        tasks.spawn(fetch(self.slots[key].client.clone(),url,key,market,epoch));
+                        tasks.spawn(fetch(self.slots[key].client.clone(), url, key, market, epoch));
                         // 保持固定相位，错过的时点跳过，禁止补发。
                         tick += self.interval;
                         if tick <= now {

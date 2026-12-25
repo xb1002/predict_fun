@@ -238,6 +238,33 @@ async fn response_order_and_market_rotation_do_not_leak_a_previous_book() {
 }
 
 #[tokio::test]
+async fn truncated_body_debits_quota_and_pauses_the_bound_pool_without_refreshing_health() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let mut p = pool(slots(&cfg(), "alpha", "main", "127.0.0.1", 2).unwrap());
+    let (state, feed, m) = live(&p);
+    assert_eq!(p.next_slot(Instant::now()), Some(0));
+    let server = async {
+        let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+        let mut line = String::new();
+        while socket.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+            line.clear();
+        }
+        socket
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nRateLimit-Remaining: 7\r\n\r\n{")
+            .await
+            .unwrap();
+    };
+    let (_, reply) = tokio::join!(server, fetch(p.slots[0].client.clone(), url, 0, m, 0));
+    assert!(p.finish(reply, &state, &feed));
+    let health = p.health.lock().unwrap();
+    assert_eq!(health.keys[0].remaining, Some(7));
+    assert_eq!(health.keys[0].last_response_ns, None);
+    assert_eq!(health.keys[0].errors, 1);
+}
+
+#[tokio::test]
 async fn http_reuses_per_key_connections_and_recovers_without_waiting_for_a_slow_request() {
     use tokio::sync::{mpsc, oneshot};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

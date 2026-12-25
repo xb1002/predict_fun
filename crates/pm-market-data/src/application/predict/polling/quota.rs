@@ -29,10 +29,10 @@ impl Quota {
 
     pub fn observe(&mut self, headers: &HeaderMap, limited: bool, now: Instant) {
         let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-        let minute = headers
+        let date = headers
             .get(DATE)
-            .and_then(|v| chrono::DateTime::parse_from_rfc2822(v.to_str().ok()?).ok())
-            .map(|d| d.timestamp().div_euclid(60));
+            .and_then(|v| chrono::DateTime::parse_from_rfc2822(v.to_str().ok()?).ok());
+        let minute = date.map(|d| d.timestamp().div_euclid(60));
         if let (Some(previous), Some(current)) = (self.minute, minute) {
             if current < previous && !limited {
                 return;
@@ -56,13 +56,20 @@ impl Quota {
             .or_else(|| get(name)?.trim().parse().ok())
         };
         let left = number("r=", "ratelimit-remaining");
-        let mut seconds = number("t=", "ratelimit-reset").unwrap_or(60).max(1);
+        let mut delay = number("t=", "ratelimit-reset");
         if limited {
-            let retry = headers
-                .get(RETRY_AFTER)
-                .and_then(|v| v.to_str().ok()?.parse().ok());
-            seconds = seconds.max(retry.unwrap_or_default());
+            let retry = headers.get(RETRY_AFTER).and_then(|v| {
+                let value = v.to_str().ok()?.trim();
+                value.parse::<u64>().ok().or_else(|| {
+                    let end = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+                    let start =
+                        date.map_or_else(|| chrono::Utc::now().timestamp(), |d| d.timestamp());
+                    Some((end.timestamp() - start).max(0) as u64)
+                })
+            });
+            delay = delay.max(retry);
         }
+        let seconds = delay.unwrap_or(60).max(1);
         let until = now
             .checked_add(Duration::from_secs(seconds))
             .unwrap_or(now + Duration::from_secs(60));
@@ -108,6 +115,26 @@ mod tests {
         h.insert(DATE, "Fri, 25 Dec 2026 13:22:55 GMT".parse().unwrap());
         q.observe(&h, false, now + Duration::from_secs(19));
         assert_eq!(q.reset, Some(now + Duration::from_secs(78)));
+    }
+
+    #[test]
+    fn retry_after_controls_the_pause_without_a_reset_header() {
+        let now = Instant::now();
+        let mut q = Quota::default();
+        let mut h = HeaderMap::new();
+        h.insert(RETRY_AFTER, "3".parse().unwrap());
+        q.observe(&h, true, now);
+        assert_eq!(q.blocked_until(now), Some(now + Duration::from_secs(3)));
+        h.insert(DATE, "Fri, 25 Dec 2026 13:22:42 GMT".parse().unwrap());
+        h.insert(
+            RETRY_AFTER,
+            "Fri, 25 Dec 2026 13:22:49 GMT".parse().unwrap(),
+        );
+        q.observe(&h, true, now);
+        assert_eq!(q.blocked_until(now), Some(now + Duration::from_secs(7)));
+        h.insert("ratelimit-reset", "11".parse().unwrap());
+        q.observe(&h, true, now);
+        assert_eq!(q.blocked_until(now), Some(now + Duration::from_secs(11)));
     }
 
     #[test]
