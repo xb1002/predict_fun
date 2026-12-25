@@ -23,7 +23,15 @@
   "orderSubmissionEnabled": false,
   "predictExecution": {
     "enabled": false,
-    "dryRun": true
+    "dryRun": true,
+    "http": {
+      "submitConnections": 10,
+      "cancelConnections": 3,
+      "orderQueryConnections": 3,
+      "generalQueryConnections": 2,
+      "warmupEnabled": true,
+      "keepWarmIdleMs": 15000
+    }
   },
   "strategyRecording": {
     "enabled": true
