@@ -6,6 +6,7 @@
 | --- | --- | --- | --- |
 | `configs/predict.json`（默认） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | `configs/predict-v1.json` | 原生 RV | HAR-FHS | `models/v1/` |
+| [`configs/predict-tail-v3`](configs/predict-tail-v3.json)（尾盘动态仓位） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | [`configs/predict-tail-v2.json`](configs/predict-tail-v2.json)（尾盘双重确认） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | `configs/predict-maker-v2.json`（多档挂单） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
 | `configs/predict-maker-v2-obi.json`（动态净仓和配平） | Count/Mark RV | Activity-FHS，周校准 | `models/v2/` |
@@ -20,6 +21,7 @@ cargo build --locked --release -p pm-runtime --bin pm-live
 export PM_LIGHTGBM_LIBRARY=/opt/lightgbm/lib_lightgbm.so
 target/release/pm-live check
 target/release/pm-live check --config configs/predict-v1.json
+target/release/pm-live check --config configs/predict-tail-v3.json
 target/release/pm-live check --config configs/predict-tail-v2.json
 target/release/pm-live check --config configs/predict-maker-v2.json
 target/release/pm-live check --config configs/predict-maker-v2-obi.json
@@ -42,6 +44,12 @@ PM_COUNT_MARK_RV_ARTIFACT="$PWD/models/v2/width" PM_ACTIVITY_FHS_ARTIFACT="$PWD/
 ```
 
 地址可带或省略末尾的 `/v1`。登录、下单、撤单、查单和账户对账共用该地址。测试网仅允许 `https://api-testnet.predict.fun`。行情发现仍使用 `configs/data.json` 中的 `predictPublic.apiBaseUrl`，行情和钱包 WebSocket 保持原地址。
+
+## Tail V3 尾盘动态仓位
+
+[独立配置](configs/predict-tail-v3.json)使用 V2 周校准概率，默认 90% + 5 bps、基础 5 份、目标最高 3 倍，混合执行且关闭发单。**退化为 99.5% + 5 bps 双重确认**只需将 `strategy.probability_threshold` 改为 `0.995`，保持 `strategy.min_distance_bps = 5.0`。Edge 映射和折算无需改动。V3 保留动态仓位、单笔 Maker 和只对冲的反向处理。
+
+见 [V3 配置、分批限价和动态撤单示例](docs/tail-v3.md)。复现原版 V2 的全部行为请继续使用下方 Tail V2 配置。
 
 ## Tail V2 尾盘双重确认
 
