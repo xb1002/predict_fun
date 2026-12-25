@@ -9,6 +9,8 @@ use crate::{
 };
 use pm_contracts::BookFreshness;
 
+pub(super) mod polling;
+
 #[derive(Default)]
 struct State {
     markets: Vec<PredictMarket>,
@@ -19,6 +21,8 @@ struct State {
     leases: HashMap<String, Lease>,
     ready: HashMap<String, HashSet<String>>,
     oracle_timestamp: Option<i64>,
+    epoch: u64,
+    rest: Option<polling::Monitor>,
 }
 impl State {
     fn sync_partitions(&mut self) {
@@ -127,6 +131,22 @@ impl MarketDataApplication {
                 ))
             },
         )?;
+        if config.rest_polling.enabled {
+            let monitor = polling::Monitor::default();
+            state.lock().unwrap().rest = Some(monitor.clone());
+            self.predict_rest = Some(monitor.clone());
+            match polling::Pool::open(&config, &api_key, monitor.clone()) {
+                Ok(pool) => self.tasks.push(tokio::spawn(pool.run(
+                    state.clone(),
+                    self.feed.clone(),
+                    self.stop.subscribe(),
+                ))),
+                Err(reason) => {
+                    monitor.lock().unwrap().status = reason;
+                    tracing::warn!(reason, "Predict REST 未启动，继续使用 WSS");
+                }
+            }
+        }
         let controllers: Vec<_> = handles.iter().map(|h| h.settings.clone()).collect();
         self.tracks.extend(handles);
         let (feed, mut stop) = (self.feed.clone(), self.stop.subscribe());
@@ -141,6 +161,7 @@ impl MarketDataApplication {
                         let mut s = state.lock().unwrap();
                         if s.markets != markets {
                             capture(&feed, &markets);
+                            s.epoch = s.epoch.wrapping_add(1);
                             s.markets = markets.clone();
                             s.sync_partitions();
                             let ids: HashSet<_> = markets.iter().flat_map(|m| [m.yes_id.clone(), m.no_id.clone()]).collect();
@@ -204,6 +225,7 @@ fn change_session(state: &Mutex<State>, feed: &LiveDataFeed, track: &str, sessio
     if invalid.is_empty() {
         return;
     }
+    s.epoch = s.epoch.wrapping_add(1);
     for (id, _) in &invalid {
         s.books.remove(id);
     }
@@ -391,6 +413,7 @@ fn accept_message(
             }
             let mut conflicts = Vec::new();
             let mut late = Vec::new();
+            let mut published = false;
             ingestion.ingest(SourceBatch { units }, track, |a| {
                 conflicts = a.conflicts.clone();
                 let mut batch = Vec::new();
@@ -412,12 +435,20 @@ fn accept_message(
                     batch.extend(update.quotes);
                     freshness.extend(update.freshness);
                 }
-                feed.publish_batch_ready(batch);
+                published = feed.publish_batch_ready(batch);
                 for update in freshness {
                     feed.publish_book_freshness(&update);
                 }
                 Ok(())
             })?;
+            if let Some(health) = &s.rest {
+                health.lock().unwrap().book(
+                    records[0].envelope(),
+                    published,
+                    !conflicts.is_empty(),
+                    !late.is_empty(),
+                );
+            }
             if !conflicts.is_empty() {
                 capture_conflict(
                     feed,
@@ -512,7 +543,7 @@ mod tests {
     const TRACK_B: &str = "predict-public-track-2";
     const BASE_MS: i64 = 1_700_000_000_000;
 
-    fn market() -> PredictMarket {
+    pub(super) fn market() -> PredictMarket {
         PredictMarket {
             condition_id: None,
             yes_token_id: None,
@@ -532,7 +563,7 @@ mod tests {
         }
     }
 
-    fn frame(session: u64, ms: i64) -> RawMessage {
+    pub(super) fn frame(session: u64, ms: i64) -> RawMessage {
         RawMessage {
             text: json!({"type":"M","topic":"predictOrderbook/1","data":{"marketId":1,"version":1,"updateTimestampMs":ms,"bids":[[0.4,3]],"asks":[[0.6,4]]}}).to_string(),
             received_at_ns: (ms + 100) * 1_000_000,

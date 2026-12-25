@@ -12,6 +12,11 @@
     "wsUrls": ["wss://ws.predict.fun/ws", "wss://ws.predict.fun/ws"],
     "apiBaseUrl": "https://api.d.predict.fun/v1",
     "apiKeyEnv": "PREDICT_API_KEY",
-    "discoveryIntervalSeconds": 10
+    "discoveryIntervalSeconds": 10,
+    "restPolling": {
+      "enabled": false,
+      "intervalMs": 10,
+      "timeoutMs": 100
+    }
   }
 }

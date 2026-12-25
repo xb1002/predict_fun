@@ -288,7 +288,8 @@ pub fn load_secrets(
 }
 
 fn valid_env_name(name: &str) -> bool {
-    name.starts_with("PREDICT_")
+    name != "PREDICT_API_KEY_POOL"
+        && name.starts_with("PREDICT_")
         && name
             .bytes()
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
@@ -493,6 +494,8 @@ mod tests {
         config.api_base_url = Some(PredictNetwork::Testnet.api_base_url().into());
         assert!(config.validate().is_err());
         config.api_base_url = Some(PredictNetwork::Mainnet.api_base_url().into());
+        config.api_key_env = "PREDICT_API_KEY_POOL".into();
+        assert!(config.validate().is_err());
         config.api_key_env = "OTHER_API_KEY".into();
         assert!(config.validate().is_err());
         config.api_key_env = "PREDICT_API_KEY".into();

@@ -110,6 +110,29 @@ pub struct PredictConfig {
     pub page_url: String,
     #[serde(default = "ten")]
     pub discovery_interval_seconds: f64,
+    #[serde(default)]
+    pub rest_polling: RestPollingConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct RestPollingConfig {
+    pub enabled: bool,
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    /// 仅在已确认共用 App 额度时配置，序号从 1 开始，与 IP 分组无关。
+    pub shared_quota_groups: Vec<Vec<usize>>,
+}
+
+impl Default for RestPollingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_ms: 10,
+            timeout_ms: 100,
+            shared_quota_groups: vec![],
+        }
+    }
 }
 fn predict_ws_url() -> String {
     "wss://ws.predict.fun/ws".into()
@@ -144,7 +167,8 @@ impl PredictConfig {
             "Predict requires verified public endpoints",
         )?;
         ensure(
-            self.api_key_env.starts_with("PREDICT_")
+            self.api_key_env != "PREDICT_API_KEY_POOL"
+                && self.api_key_env.starts_with("PREDICT_")
                 && self.api_key_env.len() > "PREDICT_".len()
                 && self
                     .api_key_env
@@ -152,6 +176,12 @@ impl PredictConfig {
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
             "Predict discovery requires a PREDICT_ API key environment variable name",
         )?;
+        if self.rest_polling.enabled {
+            ensure(
+                self.rest_polling.interval_ms > 0 && self.rest_polling.timeout_ms > 0,
+                "Predict REST polling intervalMs and timeoutMs must be positive",
+            )?;
+        }
         ensure(
             self.discovery_interval_seconds.is_finite() && self.discovery_interval_seconds >= 1.0,
             "invalid Predict discovery interval",

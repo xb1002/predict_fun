@@ -35,6 +35,7 @@ pub struct MarketDataApplication {
     last_kline: ClosedKlines,
     failure: Arc<Mutex<Option<String>>>,
     pub ingestion: crate::ingestion::Ingestion,
+    predict_rest: Option<predict::polling::Monitor>,
 }
 impl MarketDataApplication {
     /// 运行层按 failure poll 检查；不能等待统计窗口或 close 才发现历史线程退出。
@@ -83,7 +84,7 @@ impl MarketDataApplication {
                 |(partition, metrics)| serde_json::json!({"partition":partition,"metrics":metrics}),
             )
             .collect();
-        serde_json::json!({"feed":self.feed.metrics(),"tracks":tracks,"ingestion":partitions,
+        serde_json::json!({"predict_rest":self.predict_rest.as_ref().map(|h| h.lock().unwrap().snapshot()),"feed":self.feed.metrics(),"tracks":tracks,"ingestion":partitions,
             "closed_klines":self.last_kline.health(),"fatal_error":self.failed()})
     }
     pub async fn start(config: LiveConfig) -> Result<Self> {
@@ -138,6 +139,7 @@ impl MarketDataApplication {
             last_kline: ClosedKlines::new(last_closed_klines),
             failure: Arc::new(Mutex::new(None)),
             ingestion: crate::ingestion::Ingestion::default(),
+            predict_rest: None,
         };
         app.tasks.push(tokio::spawn(
             app.ingestion.clone().run_cleanup(app.stop.subscribe()),
