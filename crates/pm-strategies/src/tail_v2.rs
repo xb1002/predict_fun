@@ -343,7 +343,7 @@ pub struct MakerWithdrawal {
     pub fair: Option<f64>,
 }
 
-fn retire(
+pub(crate) fn retire(
     order: &mut MakerOrder,
     message: &mut Vec<MakerWithdrawal>,
     reason: &'static str,
@@ -716,7 +716,7 @@ impl TailV2Strategy {
     }
 }
 
-fn age_deadline(timestamp: i64, age: i64, limit: i64) -> i64 {
+pub(crate) fn age_deadline(timestamp: i64, age: i64, limit: i64) -> i64 {
     timestamp
         .saturating_sub(age)
         .saturating_add(limit)

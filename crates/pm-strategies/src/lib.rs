@@ -22,6 +22,7 @@ pub mod symmetric_maker_v1;
 pub mod symmetric_maker_v2;
 pub mod tail_ioc_v1;
 pub mod tail_v2;
+pub mod tail_v3;
 pub mod taker_ioc_v1;
 
 /// Predict 的 V2 策略从最新有效行情起算的新单定价有效期。
@@ -45,4 +46,5 @@ pub use symmetric_maker_v2::{
 };
 pub use tail_ioc_v1::TailIocV1Strategy;
 pub use tail_v2::{TAIL_V2, TailV2Config, TailV2State, TailV2Strategy};
+pub use tail_v3::{TAIL_V3, TailV3Config, TailV3State, TailV3Strategy};
 pub use taker_ioc_v1::TakerIocV1Strategy;
