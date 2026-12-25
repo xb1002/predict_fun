@@ -666,6 +666,7 @@ async fn ladder_reprices_after_post_without_a_wallet_ack_and_releases_only_remov
     let updates = until(&mut session, |s| s.requests.is_empty()).await;
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].reason, "removed");
+    assert_eq!(session.inflight_counts("456"), [4, 0]);
     assert!(strategy.apply_order_update(&updates[0]).unwrap());
     assert_eq!(server.state.cancels.load(Ordering::SeqCst), 1);
     assert_eq!(

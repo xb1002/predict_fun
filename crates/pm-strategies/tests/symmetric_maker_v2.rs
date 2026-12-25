@@ -251,6 +251,46 @@ fn improves_and_lowers_in_parallel_without_replacing_shared_prices() {
 }
 
 #[test]
+fn first_ack_checks_the_latest_book_once_and_preserves_retirement() {
+    for returns in [true, false] {
+        let mut strategy = maker(1);
+        let ctx = book(0.54, 0.50, 0.52);
+        let id = &ctx.market.market_id;
+        let order = strategy.decide(&ctx).unwrap().remove(0);
+        strategy.register_order("a", &order).unwrap();
+        strategy.decide(&book(0.50, 0.50, 0.52)).unwrap();
+        if returns {
+            strategy.decide(&ctx).unwrap();
+        }
+        assert!(strategy.observe_order_id(id, "a", false));
+        assert!(strategy.reconcile_acknowledgements(id, ctx.market.timestamp_ns));
+        assert_eq!(strategy.cancel_orders().is_empty(), returns);
+        assert!(!strategy.observe_order_id(id, "a", false));
+        assert!(!strategy.reconcile_acknowledgements(id, ctx.market.timestamp_ns));
+    }
+}
+
+#[test]
+fn local_ack_requires_clean_capacity_and_current_targets() {
+    let ctx = book(0.54, 0.50, 0.52);
+    let id = &ctx.market.market_id;
+    let mut strategy = maker(3);
+    let orders = strategy.decide(&ctx).unwrap();
+    strategy.register_order("a", &orders[0]).unwrap();
+    strategy.register_order("b", &orders[1]).unwrap();
+    strategy.register_order("c", &orders[2]).unwrap();
+    assert!(strategy.observe_order_id(id, "a", false));
+    assert!(!strategy.reconcile_acknowledgements(id, ctx.market.timestamp_ns));
+    assert!(strategy.decide(&ctx).unwrap().is_empty());
+    let ack = common::update(Status::Accepted, "b", 100);
+    assert!(strategy.apply_order_update(&ack).unwrap());
+    assert!(!strategy.reconcile_acknowledgements(id, ctx.market.expiry_ns));
+    let reject = common::update(Status::Rejected, "a", 101);
+    strategy.apply_order_update(&reject).unwrap();
+    assert!(!strategy.reconcile_acknowledgements(id, ctx.market.timestamp_ns));
+}
+
+#[test]
 fn price_can_reenter_before_ack_and_partial_fills_are_not_topped_up() {
     let mut strategy = maker(1);
     let mut ctx = book(0.54, 0.50, 0.52);

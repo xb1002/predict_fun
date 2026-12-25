@@ -158,6 +158,30 @@ struct Target {
     max_quantity: f64,
 }
 
+// 仅缓存最近一次完整决策。恢复账户后必须用新行情重建，不写入快照。
+#[derive(Default)]
+struct TargetBook {
+    levels: [[Target; 5]; 2],
+    valid_until: i64,
+    reusable: bool,
+    capacity: [f64; 3],
+    // 首次确认可能与成交同轮到达。合并完回报后再决定能否只核对本单。
+    acknowledgements: Vec<(String, bool)>,
+}
+
+impl TargetBook {
+    fn capacity(e: &ExecutionSnapshot) -> [f64; 3] {
+        [e.pending_yes_qty, e.pending_no_qty, e.free_collateral]
+    }
+
+    fn acknowledge(&mut self, order: &MakerOrder) {
+        if self.reusable {
+            self.acknowledgements
+                .push((order.client_order_id.clone(), order.retiring));
+        }
+    }
+}
+
 fn quantity(room: f64, limits: OrderConstraints, price: f64) -> f64 {
     // 去掉步长乘法的浮点尾差，避免签名时被识别为超精度数量。
     let q = (floor_quantity(room, limits.quantity_increment) * 1e12).round() / 1e12;
@@ -325,6 +349,7 @@ impl Validate for SymmetricMakerV2State {
 pub struct SymmetricMakerV2Strategy {
     config: SymmetricMakerV2Config,
     state: SymmetricMakerV2State,
+    targets: BTreeMap<String, TargetBook>,
     rejected: Rejections,
     pub last_no_trade_reason: Option<&'static str>,
 }
@@ -335,6 +360,7 @@ impl SymmetricMakerV2Strategy {
         Ok(Self {
             config,
             state: Default::default(),
+            targets: Default::default(),
             rejected: Default::default(),
             last_no_trade_reason: None,
         })
@@ -375,6 +401,7 @@ impl SymmetricMakerV2Strategy {
             "同向同价订单尚未终结",
         )?;
         side.push(order);
+        self.invalidate_targets(&intent.market_id);
         Ok(())
     }
 
@@ -388,6 +415,11 @@ impl SymmetricMakerV2Strategy {
     }
 
     pub fn recheck_limits(&mut self, e: &ExecutionSnapshot) -> [f64; 2] {
+        if let Some(book) = self.targets.get_mut(&e.market_id)
+            && book.capacity != TargetBook::capacity(e)
+        {
+            book.reusable = false;
+        }
         self.recheck_room(e).0
     }
 
@@ -447,7 +479,40 @@ impl SymmetricMakerV2Strategy {
             .collect()
     }
 
+    pub fn invalidate_targets(&mut self, market: &str) {
+        if let Some(book) = self.targets.get_mut(market) {
+            book.reusable = false;
+        }
+    }
+
+    /// 返回 true 表示本轮只有成功确认，已按最近的有效目标核对，无需重新生成委托。
+    pub fn reconcile_acknowledgements(&mut self, market: &str, now: i64) -> bool {
+        let Some(book) = self.targets.get_mut(market) else {
+            return false;
+        };
+        if !book.reusable || now >= book.valid_until || book.acknowledgements.is_empty() {
+            return false;
+        }
+        let Some(sides) = self.state.ladder_markets.get_mut(market) else {
+            return false;
+        };
+        for (id, retiring) in book.acknowledgements.drain(..) {
+            for (s, orders) in sides.iter_mut().enumerate() {
+                if let Some(order) = orders.iter_mut().find(|o| o.client_order_id == id) {
+                    order.retiring |= retiring
+                        || !book.levels[s].iter().any(|goal| {
+                            (goal.price - order.price).abs() < 1e-12
+                                && order.remaining() <= goal.max_quantity + EPS
+                        });
+                    break;
+                }
+            }
+        }
+        true
+    }
+
     pub fn retire_all(&mut self) {
+        self.targets.clear();
         for order in self.state.ladder_markets.values_mut().flatten().flatten() {
             order.retiring = true;
         }
@@ -464,6 +529,9 @@ impl SymmetricMakerV2Strategy {
             return false;
         };
         let first = !order.acknowledged;
+        if first && let Some(book) = self.targets.get_mut(market_id) {
+            book.acknowledge(order);
+        }
         order.acknowledged = true;
         // 首次拿到 ID 前的待撤意图尚未发送，按同批回报更新后的仓位重算。
         order.retiring = cancel_pending || (!first && order.retiring);
@@ -486,6 +554,13 @@ impl SymmetricMakerV2Strategy {
             return match order.apply(update)? {
                 OrderChange::Keep(changed) => {
                     let first = !ack && order.acknowledged;
+                    if let Some(book) = self.targets.get_mut(&update.market_id) {
+                        if changed {
+                            book.reusable = false;
+                        } else if first {
+                            book.acknowledge(order);
+                        }
+                    }
                     if first {
                         order.retiring = false;
                     }
@@ -493,6 +568,7 @@ impl SymmetricMakerV2Strategy {
                 }
                 OrderChange::Remove(changed) => {
                     side.swap_remove(i);
+                    self.invalidate_targets(&update.market_id);
                     Ok(changed)
                 }
             };
@@ -527,6 +603,17 @@ impl Strategy for SymmetricMakerV2Strategy {
             && limits.min_quantity > 0.;
         let mut collateral = e.free_collateral;
         let mut intents = Vec::new();
+        let book = self.targets.entry(m.market_id.clone()).or_default();
+        book.acknowledgements.clear();
+        book.valid_until = m.expiry_ns;
+        book.capacity = TargetBook::capacity(e);
+        if cfg.obi_threshold.is_some() {
+            let until = m
+                .timestamp_ns
+                .saturating_add(500_000_001)
+                .saturating_sub(m.spot_age_ns);
+            book.valid_until = book.valid_until.min(until);
+        }
         let mut suppressed = false;
         let net = e.yes_position_qty - e.no_position_qty;
         // 只切换报价规则，硬上限和回滚预留始终使用真实仓位。
@@ -555,6 +642,7 @@ impl Strategy for SymmetricMakerV2Strategy {
             } else {
                 [Target::default(); 5]
             };
+            book.levels[s] = goals;
             let mut matched = [false; 5];
             for order in &mut orders[s] {
                 if let Some(i) = goals
@@ -651,6 +739,8 @@ impl Strategy for SymmetricMakerV2Strategy {
                 ));
             }
         }
+        // 新委托或被截断的候选都会改变下一次可挂数量。
+        book.reusable = intents.is_empty() && e.opening_allowed && valid_size;
         self.last_no_trade_reason = intents.is_empty().then_some(if suppressed {
             "maker_rejected_quote_unchanged"
         } else {
@@ -670,6 +760,7 @@ impl ManagedStrategy for SymmetricMakerV2Strategy {
     }
     fn restore_state(&mut self, state: Self::State) -> Result<()> {
         state.validate()?;
+        self.targets.clear();
         self.state = state;
         Ok(())
     }

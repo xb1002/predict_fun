@@ -363,7 +363,13 @@ impl MakerEvents {
         maker: &mut pm_strategies::SelectedStrategy,
         account: pm_contracts::ExecutionSnapshot,
     ) {
-        self.order_changed |= self.observe_account(&account);
+        let position_changed = self.observe_account(&account);
+        if let SelectedStrategy::MakerV2(s) = maker
+            && (position_changed || !account.opening_allowed)
+        {
+            s.invalidate_targets(&account.market_id);
+        }
+        self.order_changed |= position_changed;
         maker.recheck_limits(&account);
         // 撤掉准备中的报价会改变待成交量，只复用本轮没有撤单的快照。
         self.checked_account = maker.retiring_orders().next().is_none().then_some(account);
@@ -921,6 +927,17 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 if repairing {child.maker.ladder_quote = None;continue;}
                 let market_trigger = child.snapshots.take_trigger();
                 let order_trigger = std::mem::take(&mut child.maker.order_changed);
+                // 同轮行情、成交、恢复和风控变化优先。普通确认只核对自己的报价。
+                if order_trigger && !market_trigger && !resume_trigger
+                    && child.maker.ladder_quote.as_ref().is_some_and(|q| now < q.rest_until)
+                    && let (Some(session), SelectedStrategy::MakerV2(strategy)) =
+                        (&mut execution, &mut child.strategy)
+                    && strategy.reconcile_acknowledgements(id, now)
+                {
+                    metrics.increment("maker_local_ack");
+                    session.sync_quotes(&mut child.strategy, false)?;
+                    continue;
+                }
                 let execution_trigger = order_trigger || resume_trigger;
                 let tail_recheck = maintenance_tick && !market_trigger && !execution_trigger
                     && settings.order_submission_enabled && execution.is_some() && child.needs_tail_recheck(id);

@@ -1386,6 +1386,8 @@ impl Session {
                                 self.cancel_backoff.get(&id),
                                 Some(CancelGate::InFlight(_, Some(_)))
                             ) && let Some(d) = &self.assembly.state.records()[&id].details
+                                // Maker V2 的 removed 同时释放笔数，晚到成交仍由执行账本接收。
+                                && d.intent.reason != pm_strategies::SYMMETRIC_MAKER_V2
                             {
                                 self.removed_quotes.insert(
                                     id.clone(),
