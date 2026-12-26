@@ -1969,6 +1969,34 @@ struct RecoveredMatchFill {
     fact: Option<super::settlement::Fact>,
 }
 
+// 冲正一条待核实分笔前，整单累计量和其余已确认分笔必须与交易所逐笔相符。
+pub(super) fn covers_confirmed_fills(
+    rows: &[Value],
+    hash: &str,
+    details: &OrderDetails,
+    order: &RemoteOrder,
+) -> Result<bool> {
+    let gross = integer(&order.amount_filled)?;
+    let Some(fills) = recover_match_fills(rows, hash, details.intent.side, Some(gross))? else {
+        return Ok(false);
+    };
+    Ok(fills.len() == details.applied_settlement_ids.len()
+        && fills.iter().all(|fill| {
+            details.applied_settlement_ids.contains(&fill.settlement_id)
+                && details
+                    .settlements
+                    .get(&fill.settlement_id)
+                    .is_some_and(|entry| {
+                        entry.phase == super::settlement::Phase::Confirmed
+                            && entry.evidence.verified == Some(entry.phase)
+                            && entry.evidence.quarantine.is_none()
+                            && fill.fact.is_some()
+                            && entry.fact == fill.fact
+                            && entry.actual_fee == Some(fill.fee)
+                    })
+        }))
+}
+
 fn recover_match_fills(
     rows: &[Value],
     order_hash: &str,

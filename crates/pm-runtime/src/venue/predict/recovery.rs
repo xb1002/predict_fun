@@ -81,7 +81,9 @@ impl Backoff {
 
 use super::{
     account::{Account, integer, parse_positions, terminal},
-    execution_state::{ChainRecord, PredictExecutionState, RecoveryStatus, TransactionStatus},
+    execution_state::{
+        ChainRecord, OrderDetails, PredictExecutionState, RecoveryStatus, TransactionStatus,
+    },
     rest::{Lookup, PredictRest, RemoteOrder},
     rpc::PredictRpc,
     settlement::{Phase, TERMINAL_FACT_CONFLICT},
@@ -95,7 +97,7 @@ pub(crate) struct ReadRequest {
     after_ms: Option<i64>,
     baseline_collateral: Option<U256>,
     hashes: HashSet<String>,
-    disputed: HashMap<String, String>,
+    disputed: HashMap<String, (String, OrderDetails)>,
 
     transactions: Vec<ChainRecord>,
     inventory: super::inventory::InventoryRequest,
@@ -174,15 +176,16 @@ impl ReadRequest {
                     && let Some(d) = &r.details
                     && d.intent.post_only
                     && d.verification_required.as_deref() == Some(TERMINAL_FACT_CONFLICT)
-                    && d.applied_settlement_ids.is_empty()
-                    && d.settlements.len() == 1
-                    && let Some((id, entry)) = d.settlements.iter().next()
-                    && entry.phase == Phase::Provisional
+                    && d.settlements.len() == d.applied_settlement_ids.len() + 1
+                    && let Some((id, entry)) = d
+                        .settlements
+                        .iter()
+                        .find(|(_, e)| e.phase == Phase::Provisional)
                     && entry.evidence.verified.is_none()
                     && entry.evidence.reported_terminal != Some(Phase::Confirmed)
                     && entry.evidence.quarantine.as_deref() == Some(TERMINAL_FACT_CONFLICT)
                 {
-                    disputed.insert(hash.clone(), id.clone());
+                    disputed.insert(hash.clone(), (id.clone(), d.clone()));
                 }
                 hashes.insert(hash);
             }
@@ -244,7 +247,6 @@ impl ReadRequest {
             {
                 if let Some(hash) = party["hash"].as_str() {
                     let hash = hash.to_ascii_lowercase();
-                    self.disputed.remove(&hash);
                     if self.inventory.known.contains(&hash) {
                         self.hashes.insert(hash);
                     }
@@ -269,11 +271,11 @@ impl ReadRequest {
                     }
                 };
             // 撤单回执和成交索引都可能早于最终结算。仅已封盘且链上兑付已确定后才更正。
-            if let Some(id) = self.disputed.remove(&hash)
+            if let Some((id, details)) = self.disputed.remove(&hash)
                 && let Some(order) = &found
                 && order.status == "CANCELLED"
-                && integer(&order.amount_filled)?.is_zero()
                 && !matches.iter().any(|row| row["settlementId"] == id)
+                && super::account::covers_confirmed_fills(&matches, &hash, &details, order)?
                 && resolved_market(&rest, &rpc, order).await?
             {
                 failed.push((hash.clone(), id));
