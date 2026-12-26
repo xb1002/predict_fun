@@ -3060,6 +3060,8 @@ async fn one_cancel_token_handles_five_quotes_with_per_id_outcomes() {
 #[tokio::test]
 async fn removed_keeps_only_a_slot_until_wallet_terminal_or_one_second() {
     let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    // 按实盘配置刷盘，避免逐笔同步写占满一秒的撤单观察期。
+    s.configure_journal().unwrap();
     let server = server(&mut s).await;
     *server.state.removal.lock().unwrap() = "removed".into();
     let (mut maker, market) = five_quotes(&mut s).await;
@@ -3423,6 +3425,8 @@ async fn ladder_rechecks_a_lower_slot_limit_in_submission_order() {
 #[tokio::test]
 async fn two_replacements_exhaust_the_slot_limit_until_a_terminal_or_timeout() {
     let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    // 按实盘配置刷盘，避免逐笔同步写占满一秒的撤单观察期。
+    s.configure_journal().unwrap();
     let server = server(&mut s).await;
     *server.state.removal.lock().unwrap() = "removed".into();
     s.enable_ladder();
