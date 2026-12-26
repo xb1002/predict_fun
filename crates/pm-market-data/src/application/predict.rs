@@ -627,6 +627,51 @@ mod tests {
     }
 
     #[test]
+    fn numeric_books_and_fallback_share_schema_and_conflict_rules() {
+        let raw = frame(1, BASE_MS);
+        let markets = [market()];
+        let parse = |text: &str| {
+            predict::protocol::parse_message_with_payload(
+                text,
+                &markets,
+                TRACK_A,
+                raw.received_at_ns,
+                false,
+            )
+        };
+        let mut msg: Value = serde_json::from_str(&raw.text).unwrap();
+        msg["data"]["bids"] = json!([["0.4", "3"]]);
+        let predict::Message::Books(quoted) = parse(&msg.to_string()).unwrap() else {
+            panic!()
+        };
+        let predict::Message::Books(numeric) = parse(&raw.text).unwrap() else {
+            panic!()
+        };
+        assert_eq!(quoted[0].event, numeric[0].event);
+        msg["data"]["bids"] = json!([[0.7, 3]]);
+        let predict::Message::UnavailableBook { payload, .. } = parse(&msg.to_string()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(payload, msg);
+        for (field, invalid) in [
+            ("bids", json!([[0.421, 3]])),
+            ("bids", json!([[0.4, 1], [0.4, 2]])),
+            ("asks", json!([[0.8, 1, 2]])),
+            ("marketId", json!(2)),
+            ("version", json!(2)),
+            ("updateTimestampMs", json!(i64::MAX)),
+        ] {
+            let mut v: Value = serde_json::from_str(&raw.text).unwrap();
+            v["data"][field] = invalid;
+            assert!(parse(&v.to_string()).is_err(), "{field}");
+        }
+        msg["data"] = json!([1, 1, BASE_MS, [[0.4, 2]], [[0.6, 3]]]);
+        assert!(parse(&msg.to_string()).is_err());
+        assert!(parse(&json!(["M", "predictOrderbook/1", msg["data"]]).to_string()).is_err());
+    }
+
+    #[test]
     fn old_sessions_snapshots_and_duplicate_frames_do_not_refresh_books() {
         let state = Mutex::new(State {
             markets: vec![market()],

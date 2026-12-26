@@ -74,6 +74,16 @@ pub fn subscription_changes(previous: &[String], next: &[String]) -> Vec<String>
 mod subscription_tests {
     use super::*;
     #[test]
+    fn numeric_book_requires_named_fields_and_allows_extensions() {
+        let data = json!({"version":1,"marketId":1,"updateTimestampMs":10,
+            "bids":[[0.4,2]],"asks":[[0.6,3]],"extra":false});
+        let msg = json!({"type":"M","topic":"predictOrderbook/1","data":data}).to_string();
+        let wire = serde_json::from_str::<BookPush<'_>>(&msg).unwrap();
+        assert_eq!(wire.data.bids, [[0.4, 2.]]);
+        assert!(serde_json::from_str::<NumericBook>("[1,1,10,[],[]]").is_err());
+    }
+
+    #[test]
     fn heartbeat_checks_the_decoded_topic_only() {
         for msg in [
             r#"{"topic":"heartbeat","data":42}"#,
@@ -126,7 +136,28 @@ mod subscription_tests {
         assert!(subscription_changes(&messages(2), &messages(2)).is_empty());
     }
 }
-fn levels(v: &Value, precision: u32) -> Result<Vec<BookLevel>> {
+#[derive(serde::Deserialize)]
+struct BookPush<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    topic: &'a str,
+    data: NumericBook,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NumericBook {
+    version: u64,
+    market_id: u64,
+    update_timestamp_ms: i64,
+    bids: Vec<[f64; 2]>,
+    asks: Vec<[f64; 2]>,
+    // flatten 限定 data 必须是对象，禁止把位置数组当成结构体。
+    #[serde(flatten)]
+    _extra: serde::de::IgnoredAny,
+}
+
+fn levels(v: &Value) -> Result<Vec<BookLevel>> {
     let mut out = Vec::new();
     for l in v
         .as_array()
@@ -138,14 +169,6 @@ fn levels(v: &Value, precision: u32) -> Result<Vec<BookLevel>> {
         )?;
         let price = number(&l[0], "price")?;
         let quantity = number(&l[1], "quantity")?;
-        let scale = 10_f64.powi(precision as i32);
-        ensure(
-            price > 0.0
-                && price < 1.0
-                && quantity > 0.0
-                && (price * scale - (price * scale).round()).abs() < 1e-7,
-            "invalid Predict price/quantity/precision",
-        )?;
         out.push(BookLevel { price, quantity });
     }
     Ok(out)
@@ -166,6 +189,42 @@ pub(crate) fn parse_message_with_payload(
     received: i64,
     keep_payload: bool,
 ) -> Result<Message> {
+    // 数字盘口直接读入连续数组。字符串数值、转义字段和其他消息仍走通用解析。
+    if !keep_payload
+        && text.trim_start().starts_with('{')
+        && text.contains("predictOrderbook/")
+        && let Ok(push) = serde_json::from_str::<BookPush<'_>>(text)
+        && push.kind == "M"
+        && let Some(id) = push.topic.strip_prefix("predictOrderbook/")
+    {
+        let Some(m) = markets.iter().find(|m| m.market_id == id) else {
+            return Ok(Message::Ignored);
+        };
+        let data = push.data;
+        ensure(data.version == 1, "unknown Predict book schema version")?;
+        let ts = book_time(m, Some(data.market_id), Some(data.update_timestamp_ms))?;
+        let side = |rows: Vec<[f64; 2]>| {
+            rows.into_iter()
+                .map(|[price, quantity]| BookLevel { price, quantity })
+                .collect()
+        };
+        return finish_book(
+            m,
+            track,
+            received,
+            ts,
+            side(data.bids),
+            side(data.asks),
+            |crossed| {
+                // 交叉盘口以原始两侧内容做冲突判定，即使关闭采集也要保留。
+                Ok(if crossed {
+                    serde_json::from_str(text)?
+                } else {
+                    Value::Null
+                })
+            },
+        );
+    }
     let v: Value = serde_json::from_str(text)?;
     if v["type"] == "R" {
         ensure(v["success"] == true, "Predict subscription rejected")?;
@@ -227,18 +286,56 @@ pub(crate) fn parse_book(
     keep_payload: bool,
 ) -> Result<Message> {
     let d = &v["data"];
-    let id = &m.market_id;
+    let ts = book_time(m, d["marketId"].as_u64(), d["updateTimestampMs"].as_i64())?;
+    finish_book(
+        m,
+        track,
+        received,
+        ts,
+        levels(&d["bids"])?,
+        levels(&d["asks"])?,
+        |crossed| {
+            Ok(if crossed || keep_payload {
+                v
+            } else {
+                Value::Null
+            })
+        },
+    )
+}
+
+fn book_time(m: &PredictMarket, market_id: Option<u64>, ms: Option<i64>) -> Result<i64> {
     ensure(
-        d["marketId"].as_u64().map(|i| i.to_string()).as_deref() == Some(id.as_str()),
+        market_id.is_some_and(|i| i.to_string() == m.market_id),
         "Predict book market mismatch",
     )?;
-    let ts = d["updateTimestampMs"]
-        .as_i64()
-        .and_then(|t| t.checked_mul(1_000_000))
+    ms.and_then(|t| t.checked_mul(1_000_000))
         .filter(|t| *t > 0)
-        .ok_or_else(|| crate::Error::Invalid("Predict book timestamp missing".into()))?;
-    let mut bids = levels(&d["bids"], m.decimal_precision)?;
-    let mut asks = levels(&d["asks"], m.decimal_precision)?;
+        .ok_or_else(|| crate::Error::Invalid("Predict book timestamp missing".into()))
+}
+
+fn finish_book(
+    m: &PredictMarket,
+    track: &str,
+    received: i64,
+    ts: i64,
+    mut bids: Vec<BookLevel>,
+    mut asks: Vec<BookLevel>,
+    payload: impl FnOnce(bool) -> Result<Value>,
+) -> Result<Message> {
+    let id = &m.market_id;
+    let scale = 10_f64.powi(m.decimal_precision as i32);
+    for level in bids.iter().chain(&asks) {
+        let price = level.price;
+        ensure(
+            price > 0.0
+                && price < 1.0
+                && level.quantity > 0.0
+                && level.quantity.is_finite()
+                && (price * scale - (price * scale).round()).abs() < 1e-7,
+            "invalid Predict price/quantity/precision",
+        )?;
+    }
     bids.sort_by(|a, b| b.price.total_cmp(&a.price));
     asks.sort_by(|a, b| a.price.total_cmp(&b.price));
     ensure(
@@ -254,10 +351,9 @@ pub(crate) fn parse_book(
         return Ok(Message::UnavailableBook {
             instruments: [m.yes_id.clone(), m.no_id.clone()],
             source_ns: ts,
-            payload: v,
+            payload: payload(true)?,
         });
     }
-    let scale = 10_f64.powi(m.decimal_precision as i32);
     let complement = |levels: &[BookLevel]| {
         levels
             .iter()
@@ -269,7 +365,7 @@ pub(crate) fn parse_book(
     };
     let no_bids = complement(&asks);
     let no_asks = complement(&bids);
-    let payload = if keep_payload { v } else { Value::Null };
+    let payload = payload(false)?;
     let mut out = Vec::with_capacity(2);
     for (instrument, bids, asks, raw_payload) in [
         (&m.yes_id, bids, asks, payload.clone()),
