@@ -1,7 +1,7 @@
 use alloy::{
     consensus::{SignableTransaction, TxLegacy},
     eips::eip2718::Encodable2718,
-    signers::{SignerSync, local::PrivateKeySigner},
+    signers::{SignerSync, local::Secp256k1Signer},
     sol_types::{SolStruct, eip712_domain},
 };
 use alloy_primitives::{Address, B256, U256};
@@ -327,7 +327,7 @@ impl PreparedOrder {
     }
 }
 
-pub struct EoaSigner(PrivateKeySigner);
+pub struct EoaSigner(Secp256k1Signer);
 
 impl EoaSigner {
     pub fn sign_account_auth_message(
@@ -391,7 +391,7 @@ impl EoaSigner {
         ))
     }
     pub fn new(private_key: &str, expected_wallet: &str) -> Result<Self> {
-        let signer = PrivateKeySigner::from_str(private_key)
+        let signer = Secp256k1Signer::from_str(private_key)
             .map_err(|_| anyhow::anyhow!("Predict private key invalid"))?;
         let expected = Address::from_str(expected_wallet)
             .map_err(|_| anyhow::anyhow!("Predict walletAddress invalid"))?;
@@ -1034,7 +1034,9 @@ mod tests {
             "../../../tests/fixtures/predict/sdk-order-hashes.json"
         ))
         .unwrap();
-        let signer = EoaSigner::new(&format!("{:064x}", 1), ADDRESS).unwrap();
+        let key = format!("{:064x}", 1);
+        let signer = EoaSigner::new(&key, ADDRESS).unwrap();
+        let previous = alloy::signers::local::PrivateKeySigner::from_str(&key).unwrap();
         for row in fixture["rows"].as_array().unwrap() {
             let chain = row["chainId"].as_u64().unwrap();
             let prepared = PreparedOrder {
@@ -1064,6 +1066,13 @@ mod tests {
             };
             assert_eq!(prepared.hash().to_string(), row["hash"].as_str().unwrap());
             let signed = signer.sign(&prepared).unwrap();
+            assert_eq!(
+                signed.signature,
+                previous
+                    .sign_hash_sync(&prepared.hash())
+                    .unwrap()
+                    .to_string()
+            );
             let debug = format!("{signed:?}");
             assert!(!debug.contains(&signed.signature));
             assert_eq!(signed.payload()["data"]["order"]["hash"], row["hash"]);
