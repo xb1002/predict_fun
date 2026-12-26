@@ -5,7 +5,7 @@ use crate::telemetry;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::Write,
     path::Path,
@@ -80,6 +80,8 @@ pub struct PredictExecutionState {
     pub(super) market_tokens: BTreeMap<String, [Option<String>; 2]>,
     active: BTreeSet<String>,
     with_fills: BTreeMap<String, BTreeSet<String>>,
+    pub(super) permission_revision: u64,
+    permission_changes: VecDeque<String>,
     pub(super) gap_checks: BTreeSet<String>,
     pub(super) retired_fills: Vec<String>,
     pub(super) retired_tokens: BTreeMap<String, u64>,
@@ -119,6 +121,12 @@ impl PredictRecoveryRecord {
             d.applied_settlement_ids.is_empty()
                 && super::account::integer(&d.filled_wei).is_ok_and(|filled| !filled.is_zero())
         }) || self.pending_evidence(session)
+    }
+
+    pub(super) fn has_settlements(&self) -> bool {
+        self.details
+            .as_ref()
+            .is_some_and(|d| !d.settlements.is_empty())
     }
 
     fn has_fills(&self) -> bool {
@@ -500,6 +508,8 @@ impl PredictExecutionState {
             market_tokens,
             active,
             with_fills,
+            permission_revision: 0,
+            permission_changes: VecDeque::new(),
             gap_checks,
             retired_tokens,
             retired_fills,
@@ -519,11 +529,19 @@ impl PredictExecutionState {
     }
 
     pub(super) fn permission_records(&self) -> impl Iterator<Item = &PredictRecoveryRecord> {
-        self.account_records().filter(|r| {
-            r.details
-                .as_ref()
-                .is_some_and(|d| !d.settlements.is_empty())
-                || self.active.contains(&r.client_order_id)
+        self.account_records()
+            .filter(|r| r.has_settlements() || self.active.contains(&r.client_order_id))
+    }
+
+    // 每项授权独立追赶变更。落后于窗口时由调用者重算，不能漏扣历史成交。
+    pub(super) fn permission_changes(&self, since: u64) -> Option<impl Iterator<Item = &str>> {
+        let n = usize::try_from(self.permission_revision.checked_sub(since)?).ok()?;
+        (n <= self.permission_changes.len()).then(|| {
+            self.permission_changes
+                .iter()
+                .rev()
+                .take(n)
+                .map(String::as_str)
         })
     }
 
@@ -833,7 +851,19 @@ impl PredictExecutionState {
                 self.gap_checks.remove(&hash.to_ascii_lowercase());
             }
         }
-        self.records.insert(id.clone(), record.clone());
+        let old = self.records.insert(id.clone(), record.clone());
+        // 有成交的订单撤单、冲正、移除最后一笔结算时，额度贡献都可能变化。
+        if record.has_settlements()
+            || old
+                .as_ref()
+                .is_some_and(PredictRecoveryRecord::has_settlements)
+        {
+            self.permission_revision = self.permission_revision.wrapping_add(1);
+            if self.permission_changes.len() == 256 {
+                self.permission_changes.pop_front();
+            }
+            self.permission_changes.push_back(id.clone());
+        }
         if let Some(records) = &mut self.audit_records {
             records.push(record.clone());
         }
@@ -1067,8 +1097,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_order_details_default_to_empty_net_progress() {
+    fn legacy_details() -> OrderDetails {
         let value = serde_json::json!({
             "intent": {"market_id":"123","instrument_id":"yes","outcome":"YES","side":"BUY","order_kind":"LIMIT","time_in_force":"GTC","quantity":1.0,"quantity_unit":"BASE","limit_price":0.4,"post_only":false,"position_effect":"OPEN_OR_INCREASE","valid_until_ns":null,"reason":"fixture"},
             "tokenId":"123",
@@ -1080,11 +1109,119 @@ mod tests {
             "orderStatus":"ACCEPTED",
             "pendingCancel":false
         });
-        let details: OrderDetails = serde_json::from_value(value).unwrap();
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn legacy_order_details_default_to_empty_net_progress() {
+        let details = legacy_details();
         assert!(details.net_filled_wei.is_empty());
         assert!(details.applied_settlement_ids.is_empty());
         assert!(details.fee_rate_bps.is_none());
         assert!(details.settlements.is_empty());
+    }
+
+    #[test]
+    fn permission_history_tracks_late_fills_corrections_and_recovery() -> Result<()> {
+        use super::super::{
+            fills::{FeeAsset, FillFee},
+            settlement::{Entry, Evidence, Fact, Phase, Source},
+            wallet::tests::wallet,
+        };
+        use alloy_primitives::U256;
+        use pm_contracts::{OrderEventStatus, OrderSide};
+        let dir = tempfile::tempdir()?;
+        let mut state = PredictExecutionState::open(dir.path(), &identity())?;
+        let wallet = wallet(false);
+        let step = pm_nautilus::venue::predict::chain::approvals(56, false, false, OrderSide::Buy)?
+            .remove(0);
+        let observed = [(step, U256::from(1000))];
+        wallet.apply_capacities(&observed, &state)?;
+        let remaining =
+            |s: &PredictExecutionState| -> Result<U256> { Ok(wallet.permission_snapshot(s)?[0].1) };
+        assert_eq!(remaining(&state)?, U256::from(1000));
+
+        let mut order = PredictRecoveryRecord {
+            schema_version: 1,
+            updated_at_ns: 2,
+            client_order_id: "order-1".into(),
+            order_hash: Some(format!("0x{}", "ab".repeat(32))),
+            status: RecoveryStatus::Accepted,
+            details: Some(OrderDetails {
+                maker_amount: "400".into(),
+                taker_amount: "1000".into(),
+                ..legacy_details()
+            }),
+        };
+        state.append(&order)?;
+        assert_eq!(remaining(&state)?, U256::from(600));
+        order.status = RecoveryStatus::Canceled;
+        order.details.as_mut().unwrap().order_status = OrderEventStatus::Canceled;
+        state.append(&order)?;
+        assert_eq!(remaining(&state)?, U256::from(1000));
+
+        let fee = FillFee {
+            asset: FeeAsset::Collateral,
+            amount: U256::from(2),
+        };
+        let mut fill = Entry {
+            evidence: Evidence {
+                session: state.session_id,
+                source: Source::Stream,
+                ..Default::default()
+            },
+            phase: Phase::Provisional,
+            revision: 1,
+            fact: Some(Fact {
+                gross: U256::from(250),
+                price: U256::from(400),
+                value: U256::from(100),
+                is_maker: true,
+            }),
+            net: U256::from(250),
+            estimated_fee: Some(fee),
+            actual_fee: None,
+            economic_at_ns: None,
+            confirmed_at_ns: None,
+        };
+        let mut post = |s: &mut PredictExecutionState, f: &Entry| {
+            let d = order.details.as_mut().unwrap();
+            d.filled_wei = f.net.to_string();
+            d.net_filled_wei = f.net.to_string();
+            d.settlements.insert("fill".into(), f.clone());
+            s.append(&order)
+        };
+        post(&mut state, &fill)?;
+        assert_eq!(remaining(&state)?, U256::from(900));
+        fill.phase = Phase::Confirmed;
+        fill.actual_fee = Some(fee);
+        post(&mut state, &fill)?;
+        post(&mut state, &fill)?;
+        assert_eq!(remaining(&state)?, U256::from(898));
+        fill.actual_fee.as_mut().unwrap().amount = U256::MAX;
+        post(&mut state, &fill)?;
+        assert!(remaining(&state).is_err());
+        assert!(remaining(&state).is_err());
+        fill.actual_fee.as_mut().unwrap().amount = U256::from(4);
+        post(&mut state, &fill)?;
+        assert_eq!(remaining(&state)?, U256::from(896));
+
+        let confirmed = fill.clone();
+        fill.phase = Phase::Failed;
+        fill.net = U256::ZERO;
+        fill.evidence.source = Source::Wallet;
+        fill.evidence.verified = Some(Phase::Failed);
+        post(&mut state, &fill)?;
+        assert_eq!(remaining(&state)?, U256::from(1000));
+        post(&mut state, &confirmed)?;
+        state.permission_changes.clear(); // 模拟使用方落后于变更窗口。
+        assert_eq!(remaining(&state)?, U256::from(896));
+        drop(state);
+        let state = PredictExecutionState::open(dir.path(), &identity())?;
+        assert_eq!(remaining(&state)?, U256::from(896));
+        wallet.apply_capacities(&observed, &state)?;
+        assert_eq!(remaining(&state)?, U256::from(896));
+        Ok(())
     }
 
     #[test]

@@ -1,16 +1,16 @@
 use super::{
     execution_config::{PredictExecutionConfig, PredictExecutionSecrets, PredictWalletMode},
-    execution_state::PredictExecutionState,
+    execution_state::{PredictExecutionState, PredictRecoveryRecord},
     rpc::PredictRpc,
 };
 use alloy_primitives::{Address, U256};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use pm_nautilus::venue::predict::{
     chain::Approval,
     orders::{EoaSigner, PreparedOrder, SignedOrder},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct WalletExecution {
     signer: EoaSigner,
@@ -23,70 +23,156 @@ struct ApprovalProof {
     step: Approval,
     capacity: U256,
     confirmed: BTreeMap<String, U256>,
+    history: PermissionHistory,
+}
+
+fn order_usage(
+    state: &PredictExecutionState,
+    step: &Approval,
+    r: &PredictRecoveryRecord,
+) -> Result<(U256, U256)> {
+    use super::account::{integer, terminal};
+    let mut reserved = U256::ZERO;
+    let Some(d) = &r.details else {
+        return Ok((U256::ZERO, U256::ZERO));
+    };
+    if d.intent.side != pm_contracts::OrderSide::Buy
+        || (!d.approval_scope.is_empty() && !d.approval_scope.contains(step))
+    {
+        return Ok((U256::ZERO, U256::ZERO));
+    }
+    let mut consumed = U256::ZERO;
+    for e in d.settlements.values() {
+        let value = e.fact.as_ref().map_or(U256::ZERO, |f| f.value);
+        match e.phase {
+            super::settlement::Phase::Confirmed => {
+                consumed = consumed
+                    .checked_add(super::account::settlement_cash(d.intent.side, e)?)
+                    .ok_or_else(|| anyhow::anyhow!("Predict permission consumption overflow"))?
+            }
+            super::settlement::Phase::Provisional => {
+                reserved = reserved
+                    .checked_add(value)
+                    .ok_or_else(|| anyhow::anyhow!("Predict permission reservation overflow"))?
+            }
+            _ => {}
+        }
+    }
+    if !terminal(r.status) || d.needs_verification(state.session_id) {
+        let total = integer(&d.taker_amount)?;
+        ensure!(!total.is_zero(), "Predict permission total invalid");
+        let remaining = total
+            .checked_sub(integer(&d.filled_wei)?)
+            .ok_or_else(|| anyhow::anyhow!("Predict permission gross overflow"))?;
+        let risk = integer(&d.maker_amount)?
+            .checked_mul(remaining)
+            .and_then(|v| v.checked_add(total - U256::from(1)))
+            .ok_or_else(|| anyhow::anyhow!("Predict permission risk overflow"))?
+            / total;
+        reserved = reserved
+            .checked_add(risk)
+            .ok_or_else(|| anyhow::anyhow!("Predict permission reservation overflow"))?;
+    }
+    Ok((consumed, reserved))
 }
 
 fn permission_usage(
     state: &PredictExecutionState,
     step: &Approval,
 ) -> Result<(BTreeMap<String, U256>, U256)> {
-    use super::account::{integer, terminal};
     let mut confirmed = BTreeMap::new();
     let mut reserved = U256::ZERO;
     if step.erc1155 {
         return Ok((confirmed, reserved));
     }
     for r in state.permission_records() {
-        let Some(d) = &r.details else { continue };
-        if d.intent.side != pm_contracts::OrderSide::Buy
-            || (!d.approval_scope.is_empty() && !d.approval_scope.contains(step))
-        {
-            continue;
-        }
-        let mut consumed = U256::ZERO;
-        for e in d.settlements.values() {
-            let value = e.fact.as_ref().map_or(U256::ZERO, |f| f.value);
-            match e.phase {
-                super::settlement::Phase::Confirmed => {
-                    consumed = consumed
-                        .checked_add(super::account::settlement_cash(d.intent.side, e)?)
-                        .ok_or_else(|| anyhow::anyhow!("Predict permission consumption overflow"))?
-                }
-                super::settlement::Phase::Provisional => {
-                    reserved = reserved
-                        .checked_add(value)
-                        .ok_or_else(|| anyhow::anyhow!("Predict permission reservation overflow"))?
-                }
-                _ => {}
-            }
-        }
+        let (consumed, held) = order_usage(state, step, r)?;
+        reserved = reserved
+            .checked_add(held)
+            .context("Predict permission reservation overflow")?;
         if consumed > U256::ZERO {
             confirmed.insert(r.client_order_id.clone(), consumed);
-        }
-        if !terminal(r.status) || d.needs_verification(state.session_id) {
-            let total = integer(&d.taker_amount)?;
-            let remaining = total
-                .checked_sub(integer(&d.filled_wei)?)
-                .ok_or_else(|| anyhow::anyhow!("Predict permission gross overflow"))?;
-            let risk = integer(&d.maker_amount)?
-                .checked_mul(remaining)
-                .and_then(|v| v.checked_add(total - U256::from(1)))
-                .ok_or_else(|| anyhow::anyhow!("Predict permission risk overflow"))?
-                / total;
-            reserved = reserved
-                .checked_add(risk)
-                .ok_or_else(|| anyhow::anyhow!("Predict permission reservation overflow"))?;
         }
     }
     Ok((confirmed, reserved))
 }
 
-impl ApprovalProof {
-    fn remaining(&self, state: &PredictExecutionState) -> Result<U256> {
-        if self.capacity == U256::MAX {
-            return Ok(U256::MAX);
+// 只缓存有结算记录的订单。其余挂单预留按当前状态计算，撤单不依赖缓存失效。
+#[derive(Default)]
+struct PermissionHistory {
+    session_id: Option<i64>,
+    revision: u64,
+    by_order: BTreeMap<String, U256>,
+    used: U256,
+}
+
+impl PermissionHistory {
+    fn add(
+        &mut self,
+        record: &PredictRecoveryRecord,
+        proof: &ApprovalProof,
+        state: &PredictExecutionState,
+    ) -> Result<()> {
+        let (confirmed, reserved) = order_usage(state, &proof.step, record)?;
+        let id = &record.client_order_id;
+        let baseline = proof.confirmed.get(id).copied().unwrap_or_default();
+        let used = reserved
+            .checked_add(confirmed.saturating_sub(baseline))
+            .context("Predict permission usage overflow")?;
+        if !used.is_zero() {
+            self.used = self
+                .used
+                .checked_add(used)
+                .context("Predict permission usage overflow")?;
+            self.by_order.insert(id.clone(), used);
         }
-        let (confirmed, reserved) = permission_usage(state, &self.step)?;
-        self.remaining_after(&confirmed, reserved)
+        Ok(())
+    }
+}
+
+impl ApprovalProof {
+    fn remaining(&mut self, state: &PredictExecutionState) -> Result<U256> {
+        if self.capacity == U256::MAX || self.step.erc1155 {
+            return Ok(self.capacity);
+        }
+        // 失败时丢弃本次更新，下一次从完整记录恢复，不能复用计算过一半的余额。
+        let mut history = std::mem::take(&mut self.history);
+        let changes = history
+            .session_id
+            .filter(|id| *id == state.session_id)
+            .and_then(|_| state.permission_changes(history.revision));
+        if let Some(changes) = changes {
+            let ids: BTreeSet<_> = changes.collect();
+            for &id in &ids {
+                if let Some(old) = history.by_order.remove(id) {
+                    history.used = history
+                        .used
+                        .checked_sub(old)
+                        .context("Predict permission usage underflow")?;
+                }
+            }
+            for id in ids {
+                if let Some(record) = state.records().get(id).filter(|r| r.has_settlements()) {
+                    history.add(record, self, state)?;
+                }
+            }
+        } else {
+            history = PermissionHistory::default();
+            for r in state.permission_records().filter(|r| r.has_settlements()) {
+                history.add(r, self, state)?;
+            }
+        }
+        history.session_id = Some(state.session_id);
+        history.revision = state.permission_revision;
+        let mut used = history.used;
+        for r in state.active_records().filter(|r| !r.has_settlements()) {
+            let (_, reserved) = order_usage(state, &self.step, r)?;
+            used = used
+                .checked_add(reserved)
+                .context("Predict permission reservation overflow")?;
+        }
+        self.history = history;
+        Ok(self.capacity.saturating_sub(used))
     }
 
     fn remaining_after(&self, confirmed: &BTreeMap<String, U256>, mut used: U256) -> Result<U256> {
@@ -129,6 +215,7 @@ impl ApprovalProof {
                 step: step.clone(),
                 capacity,
                 confirmed,
+                history: PermissionHistory::default(),
             },
             remaining,
         ))
@@ -234,7 +321,7 @@ impl WalletExecution {
         self.approvals
             .lock()
             .map_err(|_| anyhow::anyhow!("Predict permission cache unavailable"))?
-            .iter()
+            .iter_mut()
             .map(|p| Ok((p.step.clone(), p.remaining(state)?)))
             .collect()
     }
@@ -300,12 +387,12 @@ impl WalletExecution {
         }
         for step in steps {
             let cached = {
-                let cache = self
+                let mut cache = self
                     .approvals
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Predict permission cache unavailable"))?;
                 cache
-                    .iter()
+                    .iter_mut()
                     .find(|p| &p.step == step)
                     .map(|p| p.remaining(state))
                     .transpose()?
