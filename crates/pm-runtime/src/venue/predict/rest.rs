@@ -582,6 +582,8 @@ impl PredictRest {
                 && identity.order_hash == signed.hash.to_string(),
             "Predict journaled submission identity mismatch"
         );
+        let payload = signed.payload();
+        let order = &payload["data"]["order"];
         let record = PredictRecoveryRecord {
             schema_version: 1,
             updated_at_ns: now_ns,
@@ -597,24 +599,21 @@ impl PredictRest {
                 approval_scope: steps.to_vec(),
                 verification_required: None,
                 intent: intent.clone(),
-                maker_amount: signed.payload()["data"]["order"]["makerAmount"]
+                maker_amount: order["makerAmount"]
                     .as_str()
                     .expect("signed maker amount")
                     .into(),
-                taker_amount: signed.payload()["data"]["order"]["takerAmount"]
+                taker_amount: order["takerAmount"]
                     .as_str()
                     .expect("signed taker amount")
                     .into(),
-                token_id: signed.payload()["data"]["order"]["tokenId"]
-                    .as_str()
-                    .expect("signed token")
-                    .into(),
+                token_id: order["tokenId"].as_str().expect("signed token").into(),
                 created_at_ns: now_ns,
                 order_id: None,
                 filled_wei: "0".into(),
                 net_filled_wei: "0".into(),
                 applied_settlement_ids: vec![],
-                fee_rate_bps: signed.payload()["data"]["order"]["feeRateBps"]
+                fee_rate_bps: order["feeRateBps"]
                     .as_str()
                     .and_then(|value| value.parse().ok()),
                 settlements: Default::default(),

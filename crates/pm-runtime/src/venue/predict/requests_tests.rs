@@ -2404,6 +2404,14 @@ async fn order_options_reach_http_and_keep_venue_rejection_and_ack_boundaries() 
             let record = session.assembly.state.records()[&id].clone();
             let details = record.details.as_ref().unwrap();
             assert_eq!(details.intent, order);
+            let wire = &data["order"];
+            assert_eq!(wire["makerAmount"], details.maker_amount);
+            assert_eq!(wire["takerAmount"], details.taker_amount);
+            assert_eq!(wire["tokenId"], details.token_id);
+            assert_eq!(
+                wire["feeRateBps"],
+                details.fee_rate_bps.unwrap().to_string()
+            );
             assert!(details.execution_evidence.accepted_source.is_none());
             assert!(
                 session.ledgers["456"].orders()[&id]
