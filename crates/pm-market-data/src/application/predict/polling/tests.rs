@@ -417,8 +417,14 @@ async fn replay_hybrid_books() {
                 expected.insert(ts, t);
             }
             if rest {
-                let msg = protocol::parse_book(json!({"success":true,"data":book}), &m, TRACK, t)
-                    .unwrap();
+                let msg = protocol::parse_book(
+                    json!({"success":true,"data":book}),
+                    &m,
+                    TRACK,
+                    t,
+                    feed.capture_enabled(),
+                )
+                .unwrap();
                 accept_message(&mut state.lock().unwrap(), &feed, TRACK, t, msg).unwrap();
             } else {
                 let mut raw = frame(1, 0);

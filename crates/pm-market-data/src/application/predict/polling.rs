@@ -526,7 +526,8 @@ impl Pool {
                 payload["success"] == true,
                 "Predict REST book not successful",
             )?;
-            let msg = protocol::parse_book(payload, &market, TRACK, received)?;
+            let msg =
+                protocol::parse_book(payload, &market, TRACK, received, feed.capture_enabled())?;
             let mut s = state.lock().unwrap();
             if s.epoch == epoch
                 && market.active_at(time::now_ns())

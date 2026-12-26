@@ -167,17 +167,18 @@ pub fn event_fields(event: &pm_contracts::CanonicalEvent) -> Vec<Field> {
             n(e.volume),
         ],
         OraclePrice(e) => vec![n(e.price)],
+        // 每侧按固定的价格、数量对顺序存放，保留买卖边界，避免每档单独分配。
         OrderBookSnapshot(e) => vec![
             Field::Array(
                 e.bids
                     .iter()
-                    .map(|v| Field::Array(vec![n(v.price), n(v.quantity)]))
+                    .flat_map(|v| [n(v.price), n(v.quantity)])
                     .collect(),
             ),
             Field::Array(
                 e.asks
                     .iter()
-                    .map(|v| Field::Array(vec![n(v.price), n(v.quantity)]))
+                    .flat_map(|v| [n(v.price), n(v.quantity)])
                     .collect(),
             ),
         ],
@@ -543,7 +544,7 @@ impl Ingestion {
     }
     fn ingest_inner(
         &self,
-        batch: SourceBatch,
+        mut batch: SourceBatch,
         track: &str,
         now: u64,
         verified: bool,
@@ -604,9 +605,11 @@ impl Ingestion {
             return Err(error);
         }
         for &i in &admission.accepted {
-            let u = &batch.units[i];
+            let u = &mut batch.units[i];
             let p = s.partitions.get_mut(&u.lease.key).unwrap();
-            if p.window.insert(u.key.clone(), u.content.clone(), now) {
+            if p.window
+                .insert(u.key.clone(), std::mem::take(&mut u.content), now)
+            {
                 p.metrics.dedup_coverage_lost += 1;
             }
             p.metrics.accepted += 1;
@@ -614,7 +617,7 @@ impl Ingestion {
         }
         if verified {
             for &i in &admission.conflicts {
-                let u = &batch.units[i];
+                let u = &mut batch.units[i];
                 if let Some(entry) = s
                     .partitions
                     .get_mut(&u.lease.key)
@@ -623,7 +626,7 @@ impl Ingestion {
                     .entries
                     .get_mut(&u.key)
                 {
-                    entry.content = u.content.clone();
+                    entry.content = std::mem::take(&mut u.content);
                 }
             }
         }

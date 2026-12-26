@@ -197,6 +197,9 @@ impl LiveDataFeed {
     pub(crate) fn publish_ready(&self, record: NormalizedEvent) -> bool {
         self.publish_inner(record, false)
     }
+    pub(crate) fn capture_enabled(&self) -> bool {
+        self.capture.is_some()
+    }
     pub(crate) fn capture_event(&self, record: NormalizedEvent) {
         self.capture(CaptureRecord::Event(record));
     }
@@ -240,10 +243,15 @@ impl LiveDataFeed {
         if accepted.is_empty() {
             return false;
         }
-        let events: Vec<_> = accepted.iter().map(|r| r.event.clone()).collect();
-        for record in accepted {
-            self.capture(CaptureRecord::Event(record));
-        }
+        let events: Vec<_> = if self.capture_enabled() {
+            let events = accepted.iter().map(|r| r.event.clone()).collect();
+            for record in accepted {
+                self.capture(CaptureRecord::Event(record));
+            }
+            events
+        } else {
+            accepted.into_iter().map(|r| r.event).collect()
+        };
         for callback in batch_callbacks {
             callback(&events);
         }

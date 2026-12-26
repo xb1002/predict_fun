@@ -32,6 +32,10 @@ pub fn subscriptions(markets: &[PredictMarket]) -> Vec<String> {
         .collect()
 }
 pub fn heartbeat_reply(text: &str) -> Option<String> {
+    // 转义的 topic 仍交给 JSON 解析器判断，普通盘口无需先构建整棵 JSON 树。
+    if !text.contains("heartbeat") && !text.contains('\\') {
+        return None;
+    }
     let v: Value = serde_json::from_str(text).ok()?;
     (v["topic"] == "heartbeat").then(|| json!({"method":"heartbeat","data":v["data"]}).to_string())
 }
@@ -69,6 +73,23 @@ pub fn subscription_changes(previous: &[String], next: &[String]) -> Vec<String>
 #[cfg(test)]
 mod subscription_tests {
     use super::*;
+    #[test]
+    fn heartbeat_checks_the_decoded_topic_only() {
+        for msg in [
+            r#"{"topic":"heartbeat","data":42}"#,
+            r#"{"topic":"heart\u0062eat","data":42}"#,
+        ] {
+            let reply = heartbeat_reply(msg).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&reply).unwrap(),
+                json!({"method":"heartbeat","data":42})
+            );
+        }
+        assert!(heartbeat_reply(r#"{"topic":"predictOrderbook/1","data":"heartbeat"}"#).is_none());
+        assert!(heartbeat_reply(r#"{"topic":"heartbeat""#).is_none());
+        assert!(heartbeat_reply(r#"{"topic":"predictOrderbook/1"}"#).is_none());
+    }
+
     #[test]
     fn only_system_pushes_request_a_new_connection() {
         assert!(reconnect_notice(
@@ -135,6 +156,16 @@ pub fn parse_message(
     track: &str,
     received: i64,
 ) -> Result<Message> {
+    parse_message_with_payload(text, markets, track, received, true)
+}
+
+pub(crate) fn parse_message_with_payload(
+    text: &str,
+    markets: &[PredictMarket],
+    track: &str,
+    received: i64,
+    keep_payload: bool,
+) -> Result<Message> {
     let v: Value = serde_json::from_str(text)?;
     if v["type"] == "R" {
         ensure(v["success"] == true, "Predict subscription rejected")?;
@@ -181,7 +212,7 @@ pub fn parse_message(
             return Ok(Message::Ignored);
         };
         ensure(d["version"] == 1, "unknown Predict book schema version")?;
-        return parse_book(v, m, track, received);
+        return parse_book(v, m, track, received, keep_payload);
     }
     Err(crate::Error::Invalid(format!(
         "unsubscribed Predict topic: {topic}"
@@ -193,6 +224,7 @@ pub(crate) fn parse_book(
     m: &PredictMarket,
     track: &str,
     received: i64,
+    keep_payload: bool,
 ) -> Result<Message> {
     let d = &v["data"];
     let id = &m.market_id;
@@ -237,8 +269,12 @@ pub(crate) fn parse_book(
     };
     let no_bids = complement(&asks);
     let no_asks = complement(&bids);
-    let mut out = Vec::new();
-    for (instrument, bids, asks) in [(&m.yes_id, bids, asks), (&m.no_id, no_bids, no_asks)] {
+    let payload = if keep_payload { v } else { Value::Null };
+    let mut out = Vec::with_capacity(2);
+    for (instrument, bids, asks, raw_payload) in [
+        (&m.yes_id, bids, asks, payload.clone()),
+        (&m.no_id, no_bids, no_asks, payload),
+    ] {
         let event = CanonicalEvent::OrderBookSnapshot(OrderBookSnapshotEvent {
             envelope: envelope(
                 (SOURCE, "orderbook", id),
@@ -254,10 +290,7 @@ pub(crate) fn parse_book(
             sequence: None,
         });
         event.validate()?;
-        out.push(NormalizedEvent {
-            event,
-            raw_payload: v.clone(),
-        });
+        out.push(NormalizedEvent { event, raw_payload });
     }
     Ok(Message::Books(out))
 }

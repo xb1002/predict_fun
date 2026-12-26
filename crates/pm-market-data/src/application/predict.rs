@@ -269,7 +269,13 @@ fn handle_message(
         return Ok(());
     }
     s.sync_partitions();
-    let message = predict::parse_message(&raw.text, &s.markets, track, raw.received_at_ns)?;
+    let message = predict::protocol::parse_message_with_payload(
+        &raw.text,
+        &s.markets,
+        track,
+        raw.received_at_ns,
+        feed.capture_enabled(),
+    )?;
     accept_message(&mut s, feed, track, raw.received_at_ns, message)
 }
 
@@ -482,6 +488,9 @@ fn capture_conflict(
     key: &str,
     payload: Value,
 ) {
+    if !feed.capture_enabled() {
+        return;
+    }
     feed.capture_metadata(MetadataRecord {
         source: predict::SOURCE.into(),
         stream: "identity_conflict".into(),
@@ -572,6 +581,52 @@ mod tests {
     }
 
     #[test]
+    fn skipping_book_payload_preserves_events_and_validation() {
+        let raw = frame(1, BASE_MS);
+        let v: Value = serde_json::from_str(&raw.text).unwrap();
+        let markets = [market()];
+        let parse = |keep| {
+            predict::protocol::parse_message_with_payload(
+                &raw.text,
+                &markets,
+                TRACK_A,
+                raw.received_at_ns,
+                keep,
+            )
+            .unwrap()
+        };
+        let predict::Message::Books(original) =
+            predict::parse_message(&raw.text, &markets, TRACK_A, raw.received_at_ns).unwrap()
+        else {
+            panic!("expected public book")
+        };
+        assert_eq!(original.len(), 2);
+        for keep in [true, false] {
+            let predict::Message::Books(records) = parse(keep) else {
+                panic!("expected book")
+            };
+            assert_eq!(records.len(), original.len());
+            for (record, full) in records.iter().zip(&original) {
+                assert_eq!(full.raw_payload, v);
+                assert_eq!(record.event, full.event);
+                assert_eq!(&record.raw_payload, if keep { &v } else { &Value::Null });
+            }
+            let mut invalid = v.clone();
+            invalid["data"]["bids"][0][1] = json!(-1);
+            assert!(
+                predict::protocol::parse_message_with_payload(
+                    &invalid.to_string(),
+                    &markets,
+                    TRACK_A,
+                    raw.received_at_ns,
+                    keep
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn old_sessions_snapshots_and_duplicate_frames_do_not_refresh_books() {
         let state = Mutex::new(State {
             markets: vec![market()],
@@ -648,8 +703,16 @@ mod tests {
             let received = (ms + delay) * 1_000_000;
             let v = json!({"success":true,"data":{"marketId":1,"updateTimestampMs":ms,
                 "bids":[[0.4,3]],"asks":[[0.6,4]]}});
-            let msg =
-                predict::protocol::parse_book(v, &market(), "predict-rest", received).unwrap();
+            let msg = predict::protocol::parse_book(
+                v,
+                &market(),
+                "predict-rest",
+                received,
+                feed.capture_enabled(),
+            )
+            .unwrap();
+            assert!(matches!(&msg, predict::Message::Books(records)
+                if records.iter().all(|r| r.raw_payload.is_null())));
             accept_message(
                 &mut state.lock().unwrap(),
                 &feed,
@@ -717,6 +780,61 @@ mod tests {
         handle_message(frame(1, BASE_MS + 1), TRACK_B, &state, &feed).unwrap();
         assert_eq!(feed.metrics().accepted, n + 2);
         assert_eq!(freshness.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn book_dedup_preserves_side_and_quantity_and_commits_only_after_delivery() {
+        let ingestion = Ingestion::default();
+        let lease = ingestion.register(PartitionKey::new(
+            predict::SOURCE,
+            "orderbook",
+            "btcusdt",
+            "1",
+            "yes",
+        ));
+        let raw = frame(1, BASE_MS);
+        let predict::Message::Books(records) =
+            predict::parse_message(&raw.text, &[market()], TRACK_A, raw.received_at_ns).unwrap()
+        else {
+            panic!("expected book")
+        };
+        let batch = |record| SourceBatch {
+            units: vec![SourceUnit::record(&lease, record).unwrap()],
+        };
+        let first = &records[0];
+        assert!(
+            ingestion
+                .ingest(batch(first), TRACK_A, |_| Err(crate::Error::Invalid(
+                    "delivery".into()
+                )))
+                .is_err()
+        );
+        let accept = |record| {
+            ingestion
+                .ingest(batch(record), TRACK_B, |_| Ok(()))
+                .unwrap()
+        };
+        assert_eq!(accept(first).accepted, [0]);
+        let duplicate = accept(first);
+        assert!(duplicate.accepted.is_empty() && duplicate.conflicts.is_empty());
+
+        let mut changed = first.clone();
+        let CanonicalEvent::OrderBookSnapshot(book) = &mut changed.event else {
+            unreachable!()
+        };
+        book.bids[0].quantity += 1.;
+        assert_eq!(accept(&changed).conflicts, [0]);
+        let mut moved = first.clone();
+        let CanonicalEvent::OrderBookSnapshot(book) = &mut moved.event else {
+            unreachable!()
+        };
+        book.bids.append(&mut book.asks);
+        assert_eq!(accept(&moved).conflicts, [0]);
+        ingestion
+            .ingest_verified(batch(&changed), "recovery", |_| Ok(()))
+            .unwrap();
+        assert!(accept(&changed).conflicts.is_empty());
+        assert_eq!(accept(first).conflicts, [0]);
     }
 
     #[test]
