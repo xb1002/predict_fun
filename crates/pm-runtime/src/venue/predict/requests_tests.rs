@@ -1537,11 +1537,7 @@ async fn instrument_refresh_reuses_unchanged_metadata_and_discards_late_response
     assert_eq!(server.state.gets.load(Ordering::SeqCst), 2);
 }
 
-#[tokio::test]
-async fn maker_prepares_buy_permission_once_for_both_outcomes() {
-    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
-    let server = server(&mut session).await;
-    let (mut order, context) = intent(&session, "456", 2.6);
+async fn warm_maker_market(session: &mut Session, context: &MarketContext) {
     let market = serde_json::from_value(json!({
         "market_id":"456","slug":"btc","category_id":"1","start_ns":context.start_ns,
         "expiry_ns":context.expiry_ns,"yes_id":"yes-456","no_id":"no-456",
@@ -1549,8 +1545,16 @@ async fn maker_prepares_buy_permission_once_for_both_outcomes() {
     }))
     .unwrap();
     session.start_prepare_market(&market).unwrap();
-    until(&mut session, |s| s.requests.is_empty()).await;
+    until(session, |s| s.requests.is_empty()).await;
     assert!(session.market_ready("456"));
+}
+
+#[tokio::test]
+async fn maker_prepares_buy_permission_once_for_both_outcomes() {
+    let (mut session, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut session).await;
+    let (mut order, context) = intent(&session, "456", 2.6);
+    warm_maker_market(&mut session, &context).await;
     assert_eq!(server.state.approval_reads.load(Ordering::SeqCst), 1);
     assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
     order.post_only = true;
@@ -1561,6 +1565,75 @@ async fn maker_prepares_buy_permission_once_for_both_outcomes() {
     until(&mut session, |s| s.requests.is_empty()).await;
     assert_eq!(server.state.approval_reads.load(Ordering::SeqCst), 1);
     assert_eq!(server.state.submits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn warm_maker_rechecks_before_starting_http_in_the_same_turn() -> Result<()> {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    s.rest.enable_maker_http(&s.config)?;
+    s.enable_ladder();
+    let (mut order, context) = intent(&s, "456", 2.6);
+    order.post_only = true;
+    order.reason = pm_strategies::SYMMETRIC_MAKER_V2.into();
+    warm_maker_market(&mut s, &context).await;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("ratelimit", r#""rps";r=9;t=20, "rpm";r=24;t=40"#.parse()?);
+    s.rest.limits.observe(Route::Submit, &headers, false)?;
+    let before = s.account.free_collateral;
+    for retire in [true, false] {
+        let (id, denied) = s.start_submit(&order, &context)?;
+        assert!(denied.is_none() && s.has_prepared_quotes() && s.requests.is_empty());
+        if retire {
+            s.expire_preparing("456");
+        }
+        s.dispatch_ladder(|_| Some((if retire { i64::MAX } else { 0 }, 1)))?;
+        let updates = s.poll().await?;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].client_order_id, id);
+        assert_eq!(updates[0].reason, "quote_retired_before_dispatch");
+        assert_eq!(s.account.free_collateral, before);
+    }
+    let (id, denied) = s.start_submit(&order, &context)?;
+    assert!(denied.is_none() && s.has_prepared_quotes() && s.requests.is_empty());
+    assert_eq!(s.rest.limits.submit_capacity(5), 4);
+    s.dispatch_ladder(|_| Some((i64::MAX, 1)))?;
+    // 当前线程尚未让出，预留已入账且 HTTP 已消耗一个令牌。
+    assert!(s.assembly.state.records()[&id].order_hash.is_some());
+    assert!(s.account.free_collateral < before);
+    assert_eq!(s.rest.limits.submit_capacity(5), 3);
+    assert_eq!(s.pending_submit_batches, 1);
+    until(&mut s, |s| s.requests.is_empty()).await;
+    assert_eq!(s.pending_submit_batches, 0);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn warm_maker_rechecks_permission_and_falls_back_on_cache_miss() -> Result<()> {
+    let (mut s, _dir, _, _) = super::super::tests::capture_fixture();
+    let server = server(&mut s).await;
+    s.enable_ladder();
+    s.config.allow_approval_transactions = false;
+    let (mut order, context) = intent(&s, "456", 2.6);
+    order.post_only = true;
+    order.reason = pm_strategies::SYMMETRIC_MAKER_V2.into();
+    warm_maker_market(&mut s, &context).await;
+    let (id, denied) = s.start_submit(&order, &context)?;
+    assert!(denied.is_none() && s.has_prepared_quotes());
+    s.wallet.invalidate_approvals()?;
+    s.dispatch_ladder(|_| Some((i64::MAX, 1)))?;
+    let updates = s.poll().await?;
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].client_order_id, id);
+    assert_eq!(updates[0].reason, "permission_missing_or_pending");
+    let (_, denied) = s.start_submit(&order, &context)?;
+    assert!(denied.is_none() && !s.has_prepared_quotes() && !s.requests.is_empty());
+    until(&mut s, |s| s.requests.is_empty()).await;
+    assert!(s.has_prepared_quotes());
+    assert_eq!(server.state.approval_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(server.state.submits.load(Ordering::SeqCst), 0);
+    Ok(())
 }
 
 #[tokio::test]

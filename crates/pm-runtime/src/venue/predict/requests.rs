@@ -14,6 +14,10 @@ fn managed_quote(intent: &TradeIntent) -> bool {
     intent.post_only || (intent.order_kind == OrderKind::Market && intent.limit_price.is_some())
 }
 
+fn maker_quote(intent: &TradeIntent) -> bool {
+    intent.post_only && intent.reason == pm_strategies::SYMMETRIC_MAKER_V2
+}
+
 const MAX_REQUESTS: usize = 32;
 const COMMAND_CAPACITY: usize = 2 * MAX_REMOVALS;
 const INVALID_ORDER: &str = "preparation_expired_or_invalid";
@@ -281,7 +285,8 @@ impl Session {
                 },
             );
         }
-        self.requests.spawn(async move {
+        let eager = maker_quote(&intent) && cached.is_some() && !permissions.is_empty();
+        self.schedule_submit(eager, async move {
             telemetry::diagnostic("predict_submit", &response_id, "prepare_start");
             let result = async {
                 let market_id = intent.market_id.parse::<u64>()?;
@@ -370,6 +375,42 @@ impl Session {
         });
         telemetry::diagnostic("predict_submit", &id, "return");
         Ok((id, None))
+    }
+
+    // 热路径只推进到首次等待。就绪报价仍须经过本轮撤回、期限、限额和资金复核。
+    fn schedule_submit(
+        &mut self,
+        eager: bool,
+        task: impl Future<Output = Response> + Send + 'static,
+    ) {
+        let Some(queue) = self.ladder.as_mut().filter(|_| eager) else {
+            self.requests.spawn(task);
+            return;
+        };
+        let mut task = Box::pin(task);
+        match futures_util::FutureExt::now_or_never(task.as_mut()) {
+            Some(Response::Prepared {
+                id,
+                intent,
+                context,
+                result: Ok(prepared),
+            }) => {
+                queue.ready.insert(
+                    id,
+                    ReadyQuote {
+                        intent,
+                        context,
+                        prepared,
+                    },
+                );
+            }
+            Some(response) => {
+                self.requests.spawn(std::future::ready(response));
+            }
+            None => {
+                self.requests.spawn(task);
+            }
+        }
     }
 
     pub(crate) fn enable_ladder(&mut self) {
@@ -531,7 +572,15 @@ impl Session {
         let ready = self.ready(pm_market_data::time::now_ns());
         self.pending_submit_batches += 1;
         let rest = self.rest.clone();
-        self.requests.spawn(async move {
+        let eager = batch.len() == 1
+            && self
+                .assembly
+                .state
+                .records()
+                .get(&batch[0].0.client_order_id)
+                .and_then(|r| r.details.as_ref())
+                .is_some_and(|d| maker_quote(&d.intent));
+        self.schedule_submit(eager, async move {
             let results = super::super::rest::with_input(received, async {
                 if !ready || deadline.is_some_and(|t| pm_market_data::time::now_ns() >= t) {
                     let reason = if ready {
