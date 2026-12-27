@@ -80,7 +80,7 @@ pub struct Session {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{
         execution_config::SecretProvider,
         execution_state::{OrderDetails, PredictRecoveryRecord, RecoveryStatus},
@@ -108,7 +108,10 @@ mod tests {
         }
     }
 
-    fn fixture(maker: bool, dry_run: bool) -> (Session, tempfile::TempDir) {
+    pub(in crate::venue::predict) fn fixture(
+        maker: bool,
+        dry_run: bool,
+    ) -> (Session, tempfile::TempDir) {
         fixture_mode(maker, dry_run, false)
     }
 

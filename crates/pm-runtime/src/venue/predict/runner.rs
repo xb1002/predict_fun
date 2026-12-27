@@ -858,7 +858,12 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
                 }}
                 if let Some(child)=markets.remove(&id) {if let Some(r)=&recorder {
                     let context=&child.snapshots.instruments.context;
-                    super::auxiliary::record_final(r,&run_id,context,super::auxiliary::snapshot(&config,execution.as_ref(),context,now)?,now,child.decisions,child.candidates)?;
+                    if execution.as_ref().is_some_and(|s| !s.markets.contains_key(&id)) {
+                        r.flush_market(&id);
+                        record_status(&recorder,&run_id,&id,"execution_market_unprepared_at_retirement",now,&mut statuses)?;
+                    } else {
+                        super::auxiliary::record_final(r,&run_id,context,super::auxiliary::snapshot(&config,execution.as_ref(),context,now)?,now,child.decisions,child.candidates)?;
+                    }
                 }}
                 public_recording.retire(&id);
             }
@@ -1182,11 +1187,14 @@ fn maintenance_snapshot(
     if let Some(session) = execution {
         for (id, market) in markets {
             let context = &market.snapshots.instruments.context;
+            // 切场时策略已登记，执行元数据可能仍在请求中。监控不能把缺失的仓位当作零。
+            let Some(metadata) = session.markets.get(id) else {
+                unknown = true;
+                continue;
+            };
             let snapshot = session.snapshot(context, now)?;
-            if let Some(metadata) = session.markets.get(id) {
-                tokens.insert(metadata.token(pm_contracts::Outcome::Yes).to_string());
-                tokens.insert(metadata.token(pm_contracts::Outcome::No).to_string());
-            }
+            tokens.insert(metadata.token(pm_contracts::Outcome::Yes).to_string());
+            tokens.insert(metadata.token(pm_contracts::Outcome::No).to_string());
             let nonterminal_orders = session
                 .assembly
                 .state
@@ -1830,6 +1838,86 @@ mod tests {
         assert!(!events.take_resume(false));
         assert!(events.take_resume(true));
         assert!(!events.take_resume(true));
+    }
+
+    #[tokio::test]
+    async fn maintenance_reports_unknown_during_market_preparation_and_recovers() -> Result<()> {
+        use pm_nautilus::venue::predict::orders::ExecutionMarket;
+        use serde_json::json;
+
+        let (mut session, dir) = super::super::session::tests::fixture(true, false);
+        let mut config: RuntimeConfig = serde_json::from_value(json!({
+            "venue":"predict", "modelKind":"har_fhs", "strategyName":"symmetric_maker_v2",
+            "dataConfig":"unused", "rvArtifact":"unused", "pricingArtifact":"unused"
+        }))?;
+        config.state_dir = Some(dir.path().join("monitor"));
+        let settings = crate::lifecycle::settings(&mut config)?;
+        let assembly = crate::pricing_sources::PricingAssembly::for_runtime(&config);
+        let now = 2_000_000_000;
+        let expiry = 301_000_000_000i64;
+        session.account.ready = true;
+        session.account.updated_at_ns = now;
+        let mut markets = BTreeMap::new();
+        for id in ["100", "123"] {
+            let venue = serde_json::from_value(json!({
+                "slug":"btc","market_id":id,"category_id":"1","start_ns":1_000_000_000i64,
+                "expiry_ns":expiry,"yes_id":"yes","no_id":"no","price_feed_id":1,
+                "symbol":"btcusdt","decimal_precision":2,"trading_enabled":true
+            }))?;
+            markets.insert(
+                id.into(),
+                Market {
+                    snapshots: assembly.assembler(instrument_map(&venue, 100_000., now)?)?,
+                    adjustments: None,
+                    strategy: pm_strategies::create_strategy(
+                        &config.strategy_name,
+                        Some(config.strategy_config()?),
+                    )?,
+                    maker: MakerEvents::default(),
+                    decisions: 0,
+                    candidates: 0,
+                    initial_recorded: false,
+                },
+            );
+        }
+        let metadata = |id: u64| {
+            ExecutionMarket::from_response(
+                &json!({"id":id,"tradingStatus":"OPEN","feeRateBps":200,"decimalPrecision":2,
+                "isNegRisk":false,"isYieldBearing":false,"outcomes":[
+                    {"indexSet":1,"onChainId":(id*10+1).to_string()},
+                    {"indexSet":2,"onChainId":(id*10+2).to_string()}]}),
+                id,
+                56,
+                ["yes".into(), "no".into()],
+                now,
+                expiry,
+            )
+        };
+        session.markets.insert("123".into(), metadata(123)?);
+        session
+            .account
+            .positions
+            .insert("1231".into(), alloy_primitives::U256::from(10u64.pow(18)));
+        let check = |session: &super::super::session::Session| {
+            maintenance_snapshot(&settings, "test", now, Some(session), &markets)
+        };
+        let during = check(&session)?;
+        assert!(during.account_ready && during.unknown_risk);
+        assert_eq!(during.next_boundary_ns, Some(expiry));
+        assert_eq!(during.risks.len(), 1);
+        assert!(during.risks[0].has_position);
+        assert_eq!(during.risks[0].market_id, "123");
+        assert!(!session.market_ready("100"));
+        assert!(
+            session
+                .snapshot(&markets["100"].snapshots.instruments.context, now)
+                .is_err()
+        );
+        session.markets.insert("100".into(), metadata(100)?);
+        let after = check(&session)?;
+        assert!(!after.unknown_risk);
+        assert_eq!(after.risks.len(), 1);
+        Ok(())
     }
 
     #[test]
