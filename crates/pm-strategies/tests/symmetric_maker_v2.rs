@@ -810,6 +810,89 @@ fn single_level_caps_each_outcome_even_when_fully_paired() {
 }
 
 #[test]
+fn reduction_can_cross_the_side_cap_but_not_flat_even_after_ack() {
+    let mut maker = Maker::new(Config {
+        opening_batch_levels: None,
+        ..batch_config(2)
+    })
+    .unwrap();
+    let mut ctx = book(0.50, 0.46, 0.54);
+    // 5628536 两笔买跌在撤单回执之后才收到成交，涨侧也已超过 15 份。
+    ctx.execution.yes_position_qty = 15.030359672131148;
+    ctx.execution.no_position_qty = 20.024430061198018;
+    let orders = maker.decide(&ctx).unwrap();
+    assert_eq!(orders.len(), 1);
+    let order = &orders[0];
+    assert_eq!(order.outcome, Outcome::Yes);
+    assert_eq!(order.threshold, Some(0.02));
+    assert_eq!(order.quantity, 4.99);
+    maker.register_order("close", order).unwrap();
+    ctx.execution.pending_yes_qty = 4.99;
+    maker.recheck_limits(&ctx.execution);
+    assert!(maker.retiring_orders().next().is_none());
+    maker.observe_order_id("market", "close", false);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+    assert!(maker.cancel_orders().is_empty());
+
+    // 另一笔迟到成交让原单越过平仓点，待撤期间不能再用这部分额度。
+    ctx.execution.yes_position_qty += 1.;
+    maker.recheck_limits(&ctx.execution);
+    assert_eq!(maker.cancel_orders(), ["close"]);
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+}
+
+#[test]
+fn over_cap_reduction_reserves_pending_and_rollback_but_never_opens() {
+    let cfg = Config {
+        levels: 1,
+        net_cap: 5.,
+        side_cap: Some(15.),
+        reduce_edge: Some(0.02),
+        flat_tolerance_qty: Some(1.),
+        ..Default::default()
+    };
+    let mut maker = Maker::new(cfg.clone()).unwrap();
+    let mut ctx = book(0.50, 0.46, 0.54);
+    ctx.execution.yes_position_qty = 20.;
+    ctx.execution.no_position_qty = 14.99;
+    ctx.execution.pending_no_qty = 1.;
+    ctx.execution.rollback_no_qty = 0.5;
+    ctx.execution.pending_reduce_yes_qty = 0.5;
+    assert_eq!(quotes(&mut maker, &ctx), [(Outcome::No, 47, 3.01)]);
+    ctx.execution.no_position_qty = 15.;
+    ctx.execution.pending_no_qty = 0.;
+    ctx.execution.rollback_no_qty = 0.;
+    ctx.execution.pending_reduce_yes_qty = 0.;
+    let mut ordinary = Maker::new(Config {
+        reduce_edge: None,
+        flat_tolerance_qty: None,
+        ..cfg
+    })
+    .unwrap();
+    assert!(ordinary.decide(&ctx).unwrap().is_empty());
+    ctx.execution.yes_position_qty = 16.;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+}
+
+#[test]
+fn capped_maker_funds_the_reduction_before_opening() {
+    let mut maker = Maker::new(Config {
+        levels: 1,
+        net_cap: 5.,
+        side_cap: Some(15.),
+        reduce_edge: Some(0.02),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut ctx = book(0.50, 0.46, 0.54);
+    ctx.execution.yes_position_qty = 2.5;
+    ctx.execution.free_collateral = 1.2;
+    assert_eq!(quotes(&mut maker, &ctx), [(Outcome::No, 47, 2.5)]);
+    ctx.execution.free_collateral = 1.;
+    assert!(maker.decide(&ctx).unwrap().is_empty());
+}
+
+#[test]
 fn side_cap_reserves_external_orders_and_retires_over_limit_quotes_before_ack() {
     let mut maker = Maker::new(Config {
         side_cap: Some(15.),

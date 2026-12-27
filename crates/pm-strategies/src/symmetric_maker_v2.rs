@@ -193,6 +193,16 @@ fn quantity(room: f64, limits: OrderConstraints, price: f64) -> f64 {
 }
 
 impl SymmetricMakerV2Config {
+    fn flat_tolerance(&self) -> f64 {
+        self.flat_tolerance_qty.unwrap_or(0.).max(EPS)
+    }
+
+    fn reduction_side(&self, e: &ExecutionSnapshot) -> Option<usize> {
+        let net = e.yes_position_qty - e.no_position_qty;
+        (self.reduce_edge.is_some() && net.abs() > self.flat_tolerance())
+            .then_some(usize::from(net > 0.))
+    }
+
     fn edge_cap(&self, edge: f64) -> f64 {
         let Some(full) = self.full_cap_edge else {
             return self.net_cap;
@@ -420,10 +430,14 @@ impl SymmetricMakerV2Strategy {
         {
             book.reusable = false;
         }
-        self.recheck_room(e).0
+        self.recheck_room(e, self.config.reduction_side(e)).0
     }
 
-    fn recheck_room(&mut self, e: &ExecutionSnapshot) -> ([f64; 2], [f64; 2]) {
+    fn recheck_room(
+        &mut self,
+        e: &ExecutionSnapshot,
+        reduction_side: Option<usize>,
+    ) -> ([f64; 2], [f64; 2]) {
         let mut used = position_exposure(e);
         let cfg = &self.config;
         let pending = [e.pending_yes_qty, e.pending_no_qty];
@@ -451,8 +465,12 @@ impl SymmetricMakerV2Strategy {
             used[s] += reserved;
             room[s] = cap - used[s];
             if let Some(cap) = cfg.side_cap {
-                // 两侧已配平的份数仍占用各自的单边额度，待撤单继续预留。
-                room[s] = room[s].min(cap - held[s] - reserved);
+                let mut side_room = cap - held[s] - reserved;
+                if reduction_side == Some(s) {
+                    // 超出单边上限的部分只允许配平，扣除回滚风险和在途余量。
+                    side_room = side_room.max(-used[s]);
+                }
+                room[s] = room[s].min(side_room);
             }
             for order in side {
                 if room[s] < -EPS || order.remaining() > cfg.order_quantity + EPS {
@@ -592,7 +610,8 @@ impl Strategy for SymmetricMakerV2Strategy {
             .filter(|v| *v > 0. && *v < 1.)
             .ok_or(StrategyError::MissingTickSize)?;
         let position = position_exposure(e);
-        let (used, mut room) = self.recheck_room(e);
+        let reduction_side = self.config.reduction_side(e);
+        let (used, mut room) = self.recheck_room(e, reduction_side);
         let orders = self.state.ladder_markets.get_mut(&m.market_id).unwrap();
         self.rejected.refresh(m);
         let cfg = &self.config;
@@ -615,18 +634,17 @@ impl Strategy for SymmetricMakerV2Strategy {
             book.valid_until = book.valid_until.min(until);
         }
         let mut suppressed = false;
-        let net = e.yes_position_qty - e.no_position_qty;
-        // 只切换报价规则，硬上限和回滚预留始终使用真实仓位。
-        let flat_tolerance = cfg.flat_tolerance_qty.unwrap_or(0.).max(EPS);
-        for (s, (outcome, fair, inventory)) in [
-            (Outcome::Yes, ctx.pricing.up_probability, net),
-            (Outcome::No, ctx.pricing.down_probability, -net),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let reduce_edge = cfg.reduce_edge.filter(|_| inventory < -flat_tolerance);
-            let reducing = reduce_edge.is_some();
+        let mut sides = [
+            (0, Outcome::Yes, ctx.pricing.up_probability),
+            (1, Outcome::No, ctx.pricing.down_probability),
+        ];
+        // 有单边上限时，先为配平单分配本轮可用资金。
+        if cfg.side_cap.is_some() && reduction_side == Some(1) {
+            sides.swap(0, 1);
+        }
+        for (s, outcome, fair) in sides {
+            let reducing = reduction_side == Some(s);
+            let reduce_edge = cfg.reduce_edge.filter(|_| reducing);
             let dynamic = !reducing && cfg.full_cap_edge.is_some();
             // 同账户未纳入本梯队的挂单没有可靠档位，按全部先成交处理。
             let mut exposure = position[s];
@@ -665,7 +683,7 @@ impl Strategy for SymmetricMakerV2Strategy {
             if batch
                 && (!orders[s].is_empty()
                     || [e.pending_yes_qty, e.pending_no_qty][s] > EPS
-                    || position[s] > flat_tolerance)
+                    || position[s] > cfg.flat_tolerance())
             {
                 continue;
             }
