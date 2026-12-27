@@ -1609,8 +1609,10 @@ pub fn apply_remote(
         if market && (known == U256::ZERO || (!ioc && known < amount)) {
             return Ok(None);
         }
-        if !market && details.intent.post_only && amount - filled == U256::from(1) {
-            // 实盘分笔成交可能比委托少 1 wei。先等逐笔结算核实，不能把余量补成成交。
+        // 逐笔向下取整时，N 笔的累计尾差小于 N wei。保留原有 1 wei 兼容，
+        // 仅在逐笔确认总量与本地和远端完全一致时接受终态，不补齐尾差。
+        let rounding = details.settlements.len().saturating_sub(1).max(1);
+        if !market && details.intent.post_only && amount - filled <= U256::from(rounding) {
             use super::settlement::Phase;
             let confirmed = details
                 .settlements
@@ -2668,21 +2670,12 @@ mod tests {
             server.abort();
         }
     }
-    #[test]
-    fn post_only_filled_one_wei_short_requires_exact_confirmed_fills() {
+    fn confirm_maker_fills(
+        mut order: PredictRecoveryRecord,
+        parts: &[&str],
+    ) -> PredictRecoveryRecord {
         use super::super::settlement::{Event, Fact, Phase, Source, reduce};
-        let wallet = "0x0000000000000000000000000000000000000001"
-            .parse()
-            .unwrap();
-        let mut order = record();
-        order.details.as_mut().unwrap().intent.post_only = true;
-        let filled = "9999999999999999999";
-        let venue = remote("FILLED", filled);
-        assert!(apply_remote(&order, &venue, wallet, 2).unwrap().is_none());
-        for (index, gross) in ["3030303030303030302", "6969696969696969697"]
-            .iter()
-            .enumerate()
-        {
+        for (index, gross) in parts.iter().enumerate() {
             let event = Event {
                 source: Source::Wallet,
                 session: 1,
@@ -2705,6 +2698,20 @@ mod tests {
             };
             order = reduce(&order, &event, 3).unwrap().unwrap().0;
         }
+        order
+    }
+
+    #[test]
+    fn post_only_filled_one_wei_short_requires_exact_confirmed_fills() {
+        let wallet = "0x0000000000000000000000000000000000000001"
+            .parse()
+            .unwrap();
+        let mut order = record();
+        order.details.as_mut().unwrap().intent.post_only = true;
+        let filled = "9999999999999999999";
+        let venue = remote("FILLED", filled);
+        assert!(apply_remote(&order, &venue, wallet, 2).unwrap().is_none());
+        let mut order = confirm_maker_fills(order, &["3030303030303030302", "6969696969696969697"]);
         let done = apply_remote(&order, &venue, wallet, 4).unwrap().unwrap().0;
         assert_eq!(done.status, RecoveryStatus::Filled);
         assert_eq!(done.details.as_ref().unwrap().filled_wei, filled);
@@ -2717,6 +2724,51 @@ mod tests {
             .unwrap()
             .settlements
             .get_mut("1")
+            .unwrap()
+            .evidence
+            .verified = None;
+        assert!(apply_remote(&order, &venue, wallet, 5).unwrap().is_none());
+    }
+
+    #[test]
+    fn post_only_filled_four_parts_two_wei_short_preserves_actual_quantity() {
+        let wallet = "0x0000000000000000000000000000000000000001"
+            .parse()
+            .unwrap();
+        let mut order = record();
+        let d = order.details.as_mut().unwrap();
+        d.intent.post_only = true;
+        d.intent.quantity = 5.;
+        d.taker_amount = "5000000000000000000".into();
+        d.maker_amount = "2000000000000000000".into();
+        let filled = "4999999999999999998";
+        let mut value = remote_value("FILLED", filled);
+        value["amount"] = json!(d.taker_amount);
+        value["order"]["takerAmount"] = json!(d.taker_amount);
+        value["order"]["makerAmount"] = json!(d.maker_amount);
+        let venue = RemoteOrder::parse(value).unwrap();
+        // 208721 的四笔实际成交数量。
+        let mut order = confirm_maker_fills(
+            order,
+            &[
+                "1369863013698630133",
+                "2054794520547945203",
+                "1369863013698630133",
+                "205479452054794529",
+            ],
+        );
+        let done = apply_remote(&order, &venue, wallet, 4).unwrap().unwrap().0;
+        assert_eq!(done.status, RecoveryStatus::Filled);
+        let d = done.details.as_ref().unwrap();
+        assert_eq!(d.filled_wei, filled);
+        assert_eq!(d.net_filled_wei, filled);
+        assert!(apply_remote(&done, &venue, wallet, 5).unwrap().is_none());
+        order
+            .details
+            .as_mut()
+            .unwrap()
+            .settlements
+            .get_mut("3")
             .unwrap()
             .evidence
             .verified = None;
