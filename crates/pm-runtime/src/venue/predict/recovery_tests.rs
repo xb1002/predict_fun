@@ -1059,6 +1059,98 @@ async fn disputed_split_fill_preserves_verified_match_and_reverses_only_missing_
 }
 
 #[tokio::test]
+async fn disputed_full_fill_waits_for_resolved_rematch_and_never_counts_both_ids() {
+    use super::super::settlement::Phase;
+    let (mut session, _dir, mut submitted, _) = tests::capture_fixture();
+    let mut record = session.assembly.state.records()["c-1"].clone();
+    record.details.as_mut().unwrap().intent.post_only = true;
+    session.assembly.state.append(&record).unwrap();
+    submitted["isMaker"] = true.into();
+    let first = submitted["settlementId"].as_str().unwrap().to_owned();
+    let h = harness(&mut session, submitted.clone(), None).await;
+    let mut conflict = submitted.clone();
+    conflict["type"] = "orderTransactionFailed".into();
+    conflict["fill"]["executedValueWei"] = "1".into();
+    let mut replacement = submitted.clone();
+    replacement["settlementId"] = "replacement".into();
+    let matched = json!({
+        "settlementId":"replacement", "transactionHash":format!("0x{}", "ee".repeat(32)),
+        "taker":{"hash":format!("0x{}", "ab".repeat(32))},
+        "makers":[{"hash":submitted["orderHash"],"price":submitted["fill"]["executedPriceWei"],
+            "quoteType":"Bid","amount":submitted["fill"]["executedSizeWei"],"fee":{"amount":"0","type":"SHARES"}}]
+    });
+    let initial_cash = session.account.collateral;
+    // REST 换号也可能早于原编号的失败推送，不能把两笔满成叠加。
+    let quantity = integer("1300000000000000000").unwrap();
+    let cash = integer("3749400000000000000").unwrap();
+    session
+        .apply_execution_event(&WalletEvent::parse(submitted).unwrap())
+        .unwrap();
+    {
+        let mut remote = h.remote.lock().unwrap();
+        remote.rest_position = quantity;
+        remote.chain_position = quantity;
+        remote.matches = Some(vec![matched.clone()]);
+    }
+    session.account.stream_fill_recovery_required = true;
+    session.refresh().await.unwrap();
+    assert!(!session.account.unresolved_orders.is_empty());
+    assert_eq!(session.account.positions["123"], quantity);
+    assert_eq!(session.account.collateral, initial_cash);
+    for event in [conflict, replacement] {
+        session
+            .apply_execution_event(&WalletEvent::parse(event).unwrap())
+            .unwrap();
+    }
+    let mut original = matched.clone();
+    original["settlementId"] = first.clone().into();
+    let mut wrong = matched.clone();
+    wrong["makers"][0]["price"] = "961000000000000000".into();
+    for (payout, rows) in [
+        (None, vec![matched.clone()]),
+        (Some((0, 0)), vec![matched.clone()]),
+        (Some((1, 0)), vec![wrong]),
+        (Some((1, 0)), vec![original, matched.clone()]),
+    ] {
+        {
+            let mut remote = h.remote.lock().unwrap();
+            remote.payout = payout;
+            remote.rest_position = quantity;
+            remote.chain_position = quantity;
+            remote.matches = Some(rows);
+        }
+        session.refresh().await.unwrap();
+        let record = &session.assembly.state.records()["c-1"];
+        assert!(record.needs_match_recovery(session.assembly.state.session_id));
+        assert_eq!(session.account.positions["123"], quantity);
+        assert_eq!(session.account.collateral, initial_cash);
+    }
+    h.remote.lock().unwrap().matches = Some(vec![matched]);
+    let mut restarted = Account::default();
+    restarted.restore_baseline(&session.assembly.state).unwrap();
+    session.account = restarted;
+    session.refresh().await.unwrap();
+    let record = &session.assembly.state.records()["c-1"];
+    let d = record.details.as_ref().unwrap();
+    assert_eq!(record.status, RecoveryStatus::Filled);
+    assert_eq!(d.settlements[&first].evidence.verified, Some(Phase::Failed));
+    assert_eq!(
+        d.settlements["replacement"].evidence.verified,
+        Some(Phase::Confirmed)
+    );
+    assert_eq!(d.applied_settlement_ids, ["replacement"]);
+    assert!(!d.pending_cancel && d.verification_required.is_none());
+    assert_eq!(d.filled_wei, quantity.to_string());
+    assert_eq!(d.net_filled_wei, d.filled_wei);
+    assert_eq!(session.account.positions["123"], quantity);
+    assert_eq!(session.account.collateral, cash);
+    assert!(session.account.unresolved_orders.is_empty());
+    assert!(session.refresh().await.unwrap().is_empty());
+    assert_eq!(session.account.positions["123"], quantity);
+    assert_eq!(session.account.collateral, cash);
+}
+
+#[tokio::test]
 async fn chain_failure_and_cancel_do_not_authorize_unverified_fill_reversal() {
     let (mut session, _dir, submitted, _) = tests::capture_fixture();
     session

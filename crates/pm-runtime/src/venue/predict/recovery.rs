@@ -172,18 +172,20 @@ impl ReadRequest {
                 {
                     *after = (*after).min((d.created_at_ns / 1_000_000 - 60_000).max(0));
                 }
-                if r.status == RecoveryStatus::Canceled
-                    && let Some(d) = &r.details
+                if let Some(d) = &r.details
                     && d.intent.post_only
-                    && d.verification_required.as_deref() == Some(TERMINAL_FACT_CONFLICT)
-                    && d.settlements.len() == d.applied_settlement_ids.len() + 1
-                    && let Some((id, entry)) = d
-                        .settlements
-                        .iter()
-                        .find(|(_, e)| e.phase == Phase::Provisional)
-                    && entry.evidence.verified.is_none()
-                    && entry.evidence.reported_terminal != Some(Phase::Confirmed)
-                    && entry.evidence.quarantine.as_deref() == Some(TERMINAL_FACT_CONFLICT)
+                    && ((r.status == RecoveryStatus::Canceled
+                        && d.verification_required.as_deref() == Some(TERMINAL_FACT_CONFLICT)
+                        && d.settlements.len() == d.applied_settlement_ids.len() + 1)
+                        || (r.status == RecoveryStatus::Filled
+                            && d.applied_settlement_ids.is_empty()
+                            && d.settlements.len() <= 2))
+                    && let Some((id, _)) = d.settlements.iter().find(|(_, e)| {
+                        e.phase == Phase::Provisional
+                            && e.evidence.verified.is_none()
+                            && e.evidence.reported_terminal != Some(Phase::Confirmed)
+                            && e.evidence.quarantine.as_deref() == Some(TERMINAL_FACT_CONFLICT)
+                    })
                 {
                     disputed.insert(hash.clone(), (id.clone(), d.clone()));
                 }
@@ -273,9 +275,8 @@ impl ReadRequest {
             // 撤单回执和成交索引都可能早于最终结算。仅已封盘且链上兑付已确定后才更正。
             if let Some((id, details)) = self.disputed.remove(&hash)
                 && let Some(order) = &found
-                && order.status == "CANCELLED"
                 && !matches.iter().any(|row| row["settlementId"] == id)
-                && super::account::covers_confirmed_fills(&matches, &hash, &details, order)?
+                && super::account::can_reverse_disputed_fill(&matches, &hash, &details, order, &id)?
                 && resolved_market(&rest, &rpc, order).await?
             {
                 failed.push((hash.clone(), id));

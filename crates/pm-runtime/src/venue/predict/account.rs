@@ -856,7 +856,24 @@ impl Account {
                                     .context("Predict venue gross overflow")
                             })?;
                             coverage_complete = settled == remote_gross;
-                            if settled < remote_gross {
+                            // 新编号可能替换了已暂记的满成；冲正证据到齐前保留原仓位并等待复核。
+                            let waiting_for_reversal = order.status == "FILLED"
+                                && details.intent.post_only
+                                && current
+                                    .details
+                                    .as_ref()
+                                    .expect("record details")
+                                    .settlements
+                                    .iter()
+                                    .any(|(id, e)| {
+                                        e.phase == super::settlement::Phase::Provisional
+                                            && e.evidence.verified.is_none()
+                                            && e.fact
+                                                .as_ref()
+                                                .is_some_and(|fact| fact.gross == remote_gross)
+                                            && !fills.iter().any(|f| f.settlement_id == *id)
+                                    });
+                            if settled < remote_gross && !waiting_for_reversal {
                                 let (next, update) = super::settlement::quarantine(
                                     &current,
                                     "",
@@ -871,7 +888,7 @@ impl Account {
                                 current = next;
                                 unresolved_remote_fill = true;
                             }
-                            let fills = if settled > remote_gross {
+                            let fills = if settled > remote_gross || waiting_for_reversal {
                                 let (next, update) = super::settlement::quarantine(
                                     &current,
                                     "",
@@ -1971,18 +1988,55 @@ struct RecoveredMatchFill {
     fact: Option<super::settlement::Fact>,
 }
 
-// 冲正一条待核实分笔前，整单累计量和其余已确认分笔必须与交易所逐笔相符。
-pub(super) fn covers_confirmed_fills(
+// 只允许冲正一条未核实的分笔。其余成交必须和交易所全单明细一致。
+pub(super) fn can_reverse_disputed_fill(
     rows: &[Value],
     hash: &str,
     details: &OrderDetails,
     order: &RemoteOrder,
+    disputed_id: &str,
 ) -> Result<bool> {
+    use super::settlement::Phase;
     let gross = integer(&order.amount_filled)?;
     let Some(fills) = recover_match_fills(rows, hash, details.intent.side, Some(gross))? else {
         return Ok(false);
     };
-    Ok(fills.len() == details.applied_settlement_ids.len()
+    if order.status == "FILLED" {
+        // 满成后换号重撮：失败的暂记与新编号必须逐项一致，不能用任意新成交覆盖旧仓。
+        let [fill] = fills.as_slice() else {
+            return Ok(false);
+        };
+        let replacement = details.settlements.get(&fill.settlement_id);
+        return Ok(details.order_status == OrderEventStatus::Filled
+            && order.amount == order.amount_filled
+            && details.filled_wei == order.amount_filled
+            && details.applied_settlement_ids.is_empty()
+            && details.settlements.len() == 1 + usize::from(replacement.is_some())
+            && replacement.is_none_or(|e| {
+                e.phase == Phase::Provisional
+                    && e.fact.is_none()
+                    && e.net.is_zero()
+                    && e.evidence.verified.is_none()
+                    && e.evidence.reported_terminal != Some(Phase::Failed)
+            })
+            && fill.fee.amount.is_zero()
+            && fill.fact.as_ref().is_some_and(|f| f.is_maker)
+            && fill.fact.as_ref()
+                == details
+                    .settlements
+                    .get(disputed_id)
+                    .and_then(|e| e.fact.as_ref())
+            && replacement
+                .and_then(|e| e.economic_at_ns)
+                .or(fill.executed_at_ns)
+                .is_some_and(|t| {
+                    (details.created_at_ns..=pm_market_data::time::now_ns()).contains(&t)
+                }));
+    }
+    Ok(order.status == "CANCELLED"
+        && details.order_status == OrderEventStatus::Canceled
+        && details.settlements.len() == details.applied_settlement_ids.len() + 1
+        && fills.len() == details.applied_settlement_ids.len()
         && fills.iter().all(|fill| {
             details.applied_settlement_ids.contains(&fill.settlement_id)
                 && details
