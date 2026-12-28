@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::SystemTime,
 };
 
@@ -201,7 +201,7 @@ impl Reference {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Cache {
     bytes: Vec<u8>,
     version: u8,
@@ -211,12 +211,8 @@ pub(crate) struct Cache {
 impl Cache {
     pub(crate) fn check(&mut self, target: &Path, bytes: Vec<u8>) -> Result<()> {
         // 热文件逐字节检查。历史代在持有独占锁期间不可变，替换或修改后重新核验。
-        if self.matches(&bytes) {
-            match &self.history {
-                None => return Ok(()),
-                Some(h) if Some(h.stamp(target)?) == h.stamp => return Ok(()),
-                _ => {}
-            }
+        if self.unchanged(target, &bytes)? {
+            return Ok(());
         }
         let baseline = AccountBaseline::decode(target, &bytes)?;
         *self = baseline.cache(bytes);
@@ -245,6 +241,16 @@ impl Cache {
         None
     }
 
+    fn unchanged(&self, target: &Path, bytes: &[u8]) -> Result<bool> {
+        if !self.matches(bytes) {
+            return Ok(false);
+        }
+        match &self.history {
+            None => Ok(true),
+            Some(h) => Ok(Some(h.stamp(target)?) == h.stamp),
+        }
+    }
+
     pub(crate) fn matches(&self, bytes: &[u8]) -> bool {
         self.version != 0 && self.bytes == bytes
     }
@@ -253,7 +259,12 @@ impl Cache {
         self.history.as_ref().map(|h| h.slot)
     }
 
-    pub(crate) fn replace(&mut self, target: &Path, previous: Option<usize>) -> Result<()> {
+    pub(crate) fn replace(
+        &mut self,
+        target: &Path,
+        previous: Option<usize>,
+        preview: Option<&OnceLock<Cache>>,
+    ) -> Result<()> {
         use std::io::Write;
         if let Some(h) = &mut self.history {
             let saved = h
@@ -276,6 +287,10 @@ impl Cache {
         file.write_all(&self.bytes)?;
         file.sync_all()?;
         drop(file);
+        // 只供迟到回报比对。目录同步和发布结果仍由 join 确认。
+        if let Some(preview) = preview {
+            let _ = preview.set(self.clone());
+        }
         fs::rename(pending, target)?;
         Ok(())
     }
@@ -327,28 +342,47 @@ impl Changes {
     }
 }
 
-// 先持久化日志，再异步发布冻结的快照。一个目录至多一笔发布，析构时等写入结束再释放锁。
+// 一个目录至多一笔发布，析构时等写入结束再释放锁。
 pub(crate) struct Writer {
+    preview: Arc<OnceLock<Cache>>,
     task: Option<std::thread::JoinHandle<Result<Cache>>>,
     committed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Writer {
-    pub(crate) fn start(mut next: Cache, target: PathBuf, prior: Option<usize>) -> Result<Self> {
+    pub(crate) fn start(
+        plan: Plan,
+        target: PathBuf,
+        prior: Option<usize>,
+        journal: fs::File,
+    ) -> Result<Self> {
         let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done = committed.clone();
+        let preview = Arc::new(OnceLock::new());
+        let visible = preview.clone();
         let task = std::thread::Builder::new()
             .name("predict-history".into())
             .spawn(move || {
-                next.replace(&target, prior)?;
+                // 与追加日志共享同一文件。只允许在本轮全部记录持久化之后发布快照。
+                journal.sync_data()?;
+                let mut next = plan.encode()?;
+                next.replace(&target, prior, Some(&visible))?;
                 next.sync(&target, prior)?;
                 done.store(true, std::sync::atomic::Ordering::Release);
                 Ok(next)
             })?;
         Ok(Self {
+            preview,
             task: Some(task),
             committed,
         })
+    }
+
+    pub(crate) fn matches_pending(&self, target: &Path, bytes: &[u8]) -> Result<bool> {
+        match self.preview.get() {
+            Some(next) => next.unchanged(target, bytes),
+            None => Ok(false),
+        }
     }
 
     pub(crate) fn finished(&self) -> bool {
@@ -516,5 +550,36 @@ impl Plan {
         }
         let bytes = serde_json::to_vec(&self.hot)?;
         Ok(self.hot.cache(bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn online_history_inflight_preview_requires_matching_bytes_and_history_stamp() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("predict-account-baseline.json");
+        let file = root.path().join(FILES[0]);
+        fs::write(&file, b"confirmed").unwrap();
+        let mut reference = Reference {
+            slot: 0,
+            sha256: pm_models::sha256(b"confirmed"),
+            orders: 1,
+            stamp: None,
+            saved: None,
+        };
+        reference.stamp = Some(reference.stamp(&path).unwrap());
+        let cache = Cache {
+            version: 4,
+            bytes: b"new generation".to_vec(),
+            history: Some(reference),
+        };
+        assert!(cache.unchanged(&path, b"new generation").unwrap());
+        assert!(!cache.unchanged(&path, b"other generation").unwrap());
+        fs::write(&file, b"modified length").unwrap();
+        assert!(!cache.unchanged(&path, b"new generation").unwrap());
+        fs::remove_file(file).unwrap();
+        assert!(cache.unchanged(&path, b"new generation").is_err());
     }
 }

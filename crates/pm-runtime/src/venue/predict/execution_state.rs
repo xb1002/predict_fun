@@ -352,6 +352,11 @@ impl PredictExecutionState {
         }
         // 发布中仍可使用原快照，迟到事件只追加到其后的日志。
         if !self.baseline.matches(&bytes) {
+            if let Some(writer) = &self.checkpoint
+                && writer.matches_pending(&self.journal, &bytes)?
+            {
+                return Ok(());
+            }
             self.finish_checkpoint()?;
         }
         self.baseline.check(&self.journal, bytes)
@@ -378,7 +383,13 @@ impl PredictExecutionState {
         account: &super::account::Account,
         routine: bool,
     ) -> Result<()> {
-        self.flush_journal()?;
+        let background = routine && self.background.is_some() && account.ready;
+        if background {
+            self.finish_checkpoint()?;
+            self.check_journal()?;
+        } else {
+            self.flush_journal()?;
+        }
         let target = self.journal.with_file_name("predict-account-baseline.json");
         let previous = self.read_baseline_bytes()?;
         let established = previous.is_some();
@@ -398,20 +409,26 @@ impl PredictExecutionState {
         } else {
             self.baseline = Default::default();
         }
-        let mut next =
-            super::account::history::Plan::new(account, self, &self.baseline)?.encode()?;
+        let plan = super::account::history::Plan::new(account, self, &self.baseline)?;
         let prior = self.baseline.slot();
         // 只有已建立恢复点的 Maker 例行归档可以延后，首次建账、资金调整和停机均同步提交。
-        if routine
-            && self.background.is_some()
-            && account.ready
-            && next.slot().is_some()
-            && established
-        {
-            self.checkpoint = Some(super::account::history::Writer::start(next, target, prior)?);
+        if background && established {
+            let journal = self
+                .pending_journal
+                .as_ref()
+                .context("Predict background journal missing")?
+                .0
+                .try_clone()?;
+            self.checkpoint = Some(super::account::history::Writer::start(
+                plan, target, prior, journal,
+            )?);
             return Ok(());
         }
-        next.replace(&target, prior)?;
+        if background {
+            self.flush_journal()?;
+        }
+        let mut next = plan.encode()?;
+        next.replace(&target, prior, None)?;
         // 目录同步失败时不能确定哪一代已提交，禁止后续覆盖任一历史槽。
         self.checkpoint_failed = true;
         next.sync(&target, prior)?;

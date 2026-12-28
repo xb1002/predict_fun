@@ -2639,6 +2639,122 @@ async fn partial_cancel_keeps_second_match_until_order_detail_catches_up() {
 }
 
 #[tokio::test]
+async fn online_history_matches_full_baseline_through_reactivation() {
+    use super::super::account::history::HOT_WINDOW_NS;
+    let (mut s, _dir, _) = settled_session().await;
+    s.assembly
+        .state
+        .start_journal_sync(Duration::from_millis(50))
+        .unwrap();
+    let record = s.assembly.state.records()["c-1"].clone();
+    let hash = record.order_hash.clone().unwrap();
+    let now = record.updated_at_ns + HOT_WINDOW_NS + 1;
+    let saved = s.account.clone();
+    for step in 0..19 {
+        s.account = saved.clone();
+        s.account.updated_at_ns = now;
+        match step {
+            0 => s.account.updated_at_ns = now - 1,
+            3 => {
+                s.account.positions.insert("123".into(), U256::from(1));
+            }
+            5 => {
+                s.account.dust_differences.insert("123".into(), 0.001);
+            }
+            7 => {
+                s.account.unresolved_orders.insert(hash.clone(), 1);
+            }
+            9 => {
+                s.account.external_failed.insert((hash.clone(), "x".into()));
+            }
+            11 => {
+                Arc::make_mut(s.account.last_inventory_adjustment.as_mut().unwrap())
+                    .target
+                    .insert("123".into(), U256::from(1));
+            }
+            13 => {
+                Arc::make_mut(s.account.last_inventory_adjustment.as_mut().unwrap())
+                    .covered_settlements
+                    .clear();
+            }
+            15 => s.account.updated_at_ns = now - 1,
+            17 => {
+                s.preparing.insert("123".into());
+            }
+            18 => {
+                s.preparing.clear();
+            }
+            _ => {}
+        }
+        let before = s.assembly.state.archived_markets.clone();
+        s.finish_refresh(vec![]).unwrap();
+        let state = &mut s.assembly.state;
+        let cold = step == 1 || (step > 0 && step % 2 == 0);
+        assert_eq!(
+            state.archived_markets.contains_key("123"),
+            cold,
+            "step {step}"
+        );
+        assert_eq!(
+            state.market_activity.contains_key("123"),
+            !cold,
+            "step {step}"
+        );
+        assert_eq!(state.projected_records(false).count(), usize::from(!cold));
+        assert_eq!(state.account_records().count(), 1);
+        if step == 2 {
+            assert!(Arc::ptr_eq(&before, &state.archived_markets));
+        }
+        assert!(state.checkpoint_outstanding());
+        state.flush_journal().unwrap();
+        let mut merged =
+            serde_json::to_value(state.load_account_baseline().unwrap().unwrap()).unwrap();
+        let full = serde_json::to_value(s.account.baseline(state, false).unwrap()).unwrap();
+        assert_eq!(merged["schema_version"], if cold { 4 } else { 3 });
+        merged["schema_version"] = json!(3);
+        merged.as_object_mut().unwrap().remove("history");
+        assert_eq!(merged, full, "step {step}");
+    }
+}
+
+#[tokio::test]
+async fn online_history_writer_freezes_one_revision_and_rechecks_next() {
+    use super::super::account::history::HOT_WINDOW_NS;
+    let (mut s, _dir, _) = settled_session().await;
+    s.assembly
+        .state
+        .start_journal_sync(Duration::from_millis(50))
+        .unwrap();
+    let mut record = s.assembly.state.records()["c-1"].clone();
+    s.account.updated_at_ns = record.updated_at_ns + HOT_WINDOW_NS + 1;
+    let original =
+        serde_json::to_value(s.account.baseline(&s.assembly.state, false).unwrap()).unwrap();
+    s.finish_refresh(vec![]).unwrap();
+    let entry = record
+        .details
+        .as_mut()
+        .unwrap()
+        .settlements
+        .values_mut()
+        .next()
+        .unwrap();
+    entry.revision += 1;
+    s.assembly.state.append(&record).unwrap();
+    assert!(s.assembly.state.archived_markets.is_empty());
+    s.assembly.state.flush_journal().unwrap();
+    let read = |s: &Session| {
+        serde_json::to_value(s.assembly.state.load_account_baseline().unwrap().unwrap()).unwrap()
+    };
+    assert_eq!(read(&s)["orders"], original["orders"]);
+    s.finish_refresh(vec![]).unwrap();
+    s.assembly.state.flush_journal().unwrap();
+    let current =
+        serde_json::to_value(s.account.baseline(&s.assembly.state, false).unwrap()).unwrap();
+    assert_ne!(current["orders"], original["orders"]);
+    assert_eq!(read(&s)["orders"], current["orders"]);
+}
+
+#[tokio::test]
 async fn online_history_reopens_all_markets_sharing_a_token() {
     use super::super::account::history::HOT_WINDOW_NS;
     let (mut s, _dir, _) = settled_session().await;
