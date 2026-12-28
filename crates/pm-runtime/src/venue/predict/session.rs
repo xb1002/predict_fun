@@ -2341,7 +2341,7 @@ impl Session {
         self.maker_balance_rejected_at = None;
         self.retry.reset();
         self.reauth_attempted = false;
-        self.select_history();
+        self.select_history()?;
         self.sync_orders(&updates)?;
         // 对账可能刚补到旧报价的订单号。重用同一撤单计划，保留锁和重试间隔。
         self.retire_restored_quotes()?;
@@ -2358,24 +2358,25 @@ impl Session {
             return Err(error);
         }
         let archived = &self.assembly.state.archived_markets;
-        self.ledgers.retain(|id, _| !archived.contains(id));
-        self.markets.retain(|id, _| !archived.contains(id));
-        self.instruments.retain(|id, _| !archived.contains(id));
+        self.ledgers.retain(|id, _| !archived.contains_key(id));
+        self.markets.retain(|id, _| !archived.contains_key(id));
+        self.instruments.retain(|id, _| !archived.contains_key(id));
         Ok(updates)
     }
 
-    fn select_history(&mut self) {
+    fn select_history(&mut self) -> Result<()> {
         let state = &mut self.assembly.state;
         let cutoff = self
             .account
             .updated_at_ns
             .saturating_sub(super::account::history::HOT_WINDOW_NS);
-        let mut markets = self.account.archive_candidates(state);
+        let mut markets = self.account.archive_candidates(state)?;
         // 仅预热、从未发单的市场没有订单索引，也应在过期后释放执行元数据。
         if self.account.ready {
             self.instruments.retain(|id, m| {
                 if m.expiry_ns < cutoff
                     && !state.market_activity.contains_key(id)
+                    && !state.archived_markets.contains_key(id)
                     && !self.ledgers.contains_key(id)
                     && !self.preparing.contains(id)
                     && !self.preparing_quotes.values().any(|q| &q.market_id == id)
@@ -2386,17 +2387,25 @@ impl Session {
                 true
             });
         }
-        markets.retain(|id| {
-            self.instruments
-                .get(id)
-                .is_none_or(|m| m.expiry_ns < cutoff)
-                && !self.preparing.contains(id)
-                && !self.preparing_quotes.values().any(|q| &q.market_id == id)
-                && (self.account.ready || state.archived_markets.contains(id))
-        });
-        if *state.archived_markets != markets {
-            state.archived_markets = markets.into();
+        for (id, m) in &self.instruments {
+            if m.expiry_ns >= cutoff {
+                markets.exclude(&state.archived_markets, id);
+            }
         }
+        for id in self
+            .preparing
+            .iter()
+            .chain(self.preparing_quotes.values().map(|q| &q.market_id))
+        {
+            markets.exclude(&state.archived_markets, id);
+        }
+        if !self.account.ready {
+            markets.archive.clear();
+        }
+        state.install_history(markets);
+        state.archive_cutoff = cutoff;
+        state.archive_proof = self.account.last_inventory_adjustment.clone();
+        Ok(())
     }
 
     // 仅唤醒；保持 poll 先处理钱包消息、再处理请求结果的顺序。

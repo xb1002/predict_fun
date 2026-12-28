@@ -22,37 +22,66 @@ pub(crate) const FILES: [&str; 2] = [
 pub(crate) const HOT_WINDOW_NS: i64 = 30 * 60 * 1_000_000_000;
 
 impl super::Account {
-    pub(crate) fn archive_candidates(&self, state: &PredictExecutionState) -> BTreeSet<String> {
+    pub(crate) fn archive_candidates(&self, state: &PredictExecutionState) -> Result<Changes> {
         use crate::venue::predict::settlement::Phase;
         let Some(proof) = &self.last_inventory_adjustment else {
-            return BTreeSet::new();
+            return Ok(Changes::reset(&state.archived_markets));
         };
         if !self.baseline_verified || self.projection_invalid || self.reconciliation_frozen {
-            return BTreeSet::new();
+            return Ok(Changes::reset(&state.archived_markets));
         }
         let cutoff = self.updated_at_ns.saturating_sub(HOT_WINDOW_NS);
         // 按整场最近一次订单变化计算，零成交撤单也会推迟归档。
-        let mut markets: BTreeSet<_> = state
+        let flat = |tokens: &[Option<String>; 2]| {
+            tokens.iter().flatten().all(|t| {
+                self.positions.get(t).is_none_or(|q| q.is_zero())
+                    && proof.target.get(t).is_none_or(|q| q.is_zero())
+                    && !self.dust_differences.contains_key(t)
+            })
+        };
+        let hot = state
             .market_activity
             .iter()
             .filter(|(id, last)| {
-                **last > 0
-                    && **last < cutoff
-                    && state.market_tokens.get(*id).is_some_and(|tokens| {
-                        tokens.iter().flatten().all(|t| {
-                            self.positions.get(t).is_none_or(|q| q.is_zero())
-                                && proof.target.get(t).is_none_or(|q| q.is_zero())
-                                && !self.dust_differences.contains_key(t)
-                        })
-                    })
+                **last > 0 && **last < cutoff && state.market_tokens.get(*id).is_some_and(flat)
             })
-            .map(|(id, _)| id.clone())
-            .collect();
+            .map(|(id, _)| id.as_str());
+        let mut markets: BTreeSet<_> = hot.collect();
+        let mut changes = Changes::default();
+        let same_proof = state
+            .archive_proof
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, proof));
+        if cutoff < state.archive_cutoff {
+            for (id, m) in state.archived_markets.iter() {
+                if m.last >= cutoff {
+                    changes.exclude(&state.archived_markets, id);
+                }
+            }
+        }
+        let mut block = |id: &str| {
+            markets.remove(id);
+            changes.exclude(&state.archived_markets, id);
+        };
+        let changed_proof = (!same_proof).then_some(&proof.target).into_iter().flatten();
+        for token in self
+            .positions
+            .iter()
+            .chain(changed_proof)
+            .filter_map(|(id, q)| (!q.is_zero()).then_some(id))
+            .chain(self.dust_differences.keys())
+        {
+            if let Some(ids) = state.token_markets.get(token) {
+                for id in ids {
+                    block(id);
+                }
+            }
+        }
         for order in self.orders.values().filter(|o| o.status == "OPEN") {
-            markets.remove(&order.market_id.to_string());
+            block(&order.market_id.to_string());
         }
         for id in proof.position_markets.values() {
-            markets.remove(&id.to_string());
+            block(&id.to_string());
         }
         for hash in self
             .unresolved_orders
@@ -61,25 +90,31 @@ impl super::Account {
             .chain(self.external_failed.iter().map(|(hash, _)| hash))
         {
             if let Some(d) = state.record_by_hash(hash).and_then(|r| r.details.as_ref()) {
-                markets.remove(&d.intent.market_id);
+                block(&d.intent.market_id);
             }
         }
         for hash in &state.gap_checks {
             if let Some(d) = state.record_by_hash(hash).and_then(|r| r.details.as_ref())
                 && d.pending_cancel
             {
-                markets.remove(&d.intent.market_id);
+                block(&d.intent.market_id);
             }
         }
-        for r in state.account_records() {
+        // 订单变化会立即移出归档。新证明仍覆盖全部旧成交时，只有热订单需要逐笔核验。
+        let covered = same_proof
+            || state.archive_proof.as_ref().is_some_and(|old| {
+                old.covered_settlements
+                    .is_subset(&proof.covered_settlements)
+            });
+        for r in state.projected_records(!covered) {
             let Some(d) = &r.details else { continue };
-            let market = &d.intent.market_id;
-            if !markets.contains(market) {
+            let market = d.intent.market_id.as_str();
+            if !markets.contains(market) && !state.archived_markets.contains_key(market) {
                 continue;
             }
             let verified = super::terminal(r.status)
                 && !d.pending_cancel
-                && !d.needs_verification(state.session_id)
+                && !r.needs_match_recovery(state.session_id)
                 && !d.settlements.is_empty()
                 && d.applied_settlement_ids
                     .iter()
@@ -95,9 +130,30 @@ impl super::Account {
                 });
             if !verified {
                 markets.remove(market);
+                changes.exclude(&state.archived_markets, market);
             }
         }
-        markets
+        for id in markets {
+            let orders = state
+                .market_records(id)
+                .map(|r| {
+                    let d = r
+                        .details
+                        .as_ref()
+                        .context("Predict archived order missing details")?;
+                    let (id, order) = AccountedOrder::capture(r, d)?;
+                    Ok(FrozenOrder { id, order })
+                })
+                .collect::<Result<_>>()?;
+            changes.archive.insert(
+                id.to_owned(),
+                Arc::new(Market {
+                    orders,
+                    last: state.market_activity[id],
+                }),
+            );
+        }
+        Ok(changes)
     }
 }
 
@@ -115,7 +171,8 @@ pub(crate) struct Reference {
 
 // 只在本进程成功写出后复用。任一旧场次、合约或库存证明变化都会切断共享。
 struct Saved {
-    markets: Arc<BTreeSet<String>>,
+    // 仅保留代际身份。没有在途读写时，让 make_mut 直接修改索引并使旧弱引用失效。
+    markets: std::sync::Weak<Markets>,
     contracts: Arc<BTreeMap<String, Address>>,
     proof: Arc<InventoryAdjustment>,
     bytes: Vec<u8>,
@@ -173,7 +230,9 @@ impl Cache {
     ) -> Option<Reference> {
         if let Some(h) = &self.history
             && let Some(saved) = &h.saved
-            && Arc::ptr_eq(&saved.markets, &state.archived_markets)
+            && saved
+                .markets
+                .ptr_eq(&Arc::downgrade(&state.archived_markets))
             && Arc::ptr_eq(&saved.contracts, &account.token_contracts)
             && account
                 .last_inventory_adjustment
@@ -234,6 +293,37 @@ impl Cache {
 
     pub(crate) fn legacy(&self) -> Option<&[u8]> {
         (self.version == 1).then_some(&self.bytes)
+    }
+}
+
+// 按市场冻结已核平订单，后续只新增或替换有变化的市场。
+pub(crate) type Markets = BTreeMap<String, Arc<Market>>;
+pub(crate) struct Market {
+    pub(crate) last: i64,
+    orders: Vec<FrozenOrder>,
+}
+struct FrozenOrder {
+    id: String,
+    order: AccountedOrder,
+}
+#[derive(Default)]
+pub(crate) struct Changes {
+    pub(crate) archive: Markets,
+    pub(crate) reopen: BTreeSet<String>,
+}
+
+impl Changes {
+    fn reset(old: &Markets) -> Self {
+        Self {
+            archive: Markets::new(),
+            reopen: old.keys().cloned().collect(),
+        }
+    }
+    pub(crate) fn exclude(&mut self, previous: &Markets, id: &str) {
+        self.archive.remove(id);
+        if previous.contains_key(id) {
+            self.reopen.insert(id.to_owned());
+        }
     }
 }
 
@@ -332,48 +422,76 @@ impl AccountBaseline {
             history: self.history,
         }
     }
+}
 
-    pub(crate) fn split_history(
-        &mut self,
+// 仅在主线程冻结本轮明细。合并、编码和摘要都在发布者执行。
+pub(crate) struct Plan {
+    hot: AccountBaseline,
+    previous: Option<Reference>,
+    changed: Option<(Arc<Markets>, Saved)>,
+}
+
+impl Plan {
+    pub(crate) fn new(
         account: &super::Account,
         state: &PredictExecutionState,
-        previous: &Cache,
-    ) -> Result<()> {
-        if self.history.is_some() || state.archived_markets.is_empty() {
-            return Ok(());
-        }
-        let orders: BTreeMap<_, _> = self
-            .orders
-            .extract_if(.., |id, _| {
-                state.records()[id]
-                    .details
-                    .as_ref()
-                    .is_some_and(|d| state.archived_markets.contains(&d.intent.market_id))
-            })
-            .collect();
-        if orders.is_empty() {
-            return Ok(());
-        }
-        let count = orders.len();
-        let bytes = serde_json::to_vec(&History {
-            orders,
-            token_contracts: std::mem::take(&mut self.token_contracts),
-            last_inventory_adjustment: self
+        cache: &Cache,
+    ) -> Result<Self> {
+        let reusable = cache.reusable(account, state);
+        let split = reusable.is_some()
+            || state
+                .archived_markets
+                .values()
+                .any(|m| !m.orders.is_empty());
+        let mut hot = account.baseline(state, split)?;
+        let changed = if split && reusable.is_none() {
+            let proof = account
                 .last_inventory_adjustment
-                .take()
-                .context("Predict archive lacks inventory proof")?,
+                .as_ref()
+                .context("Predict inventory proof missing")?;
+            ensure!(
+                proof.sequence == hot.inventory_sequence,
+                "Predict inventory sequence mismatch"
+            );
+            Some((
+                state.archived_markets.clone(),
+                Saved {
+                    markets: Arc::downgrade(&state.archived_markets),
+                    contracts: account.token_contracts.clone(),
+                    proof: proof.clone(),
+                    bytes: Vec::new(),
+                },
+            ))
+        } else {
+            None
+        };
+        hot.history = reusable;
+        Ok(Self {
+            hot,
+            previous: cache.history.clone(),
+            changed,
+        })
+    }
+
+    fn merge(&self, markets: &Markets, mut saved: Saved) -> Result<Reference> {
+        #[derive(Serialize)]
+        struct HistoryView<'a> {
+            orders: BTreeMap<&'a str, &'a AccountedOrder>,
+            token_contracts: &'a BTreeMap<String, Address>,
+            last_inventory_adjustment: &'a InventoryAdjustment,
+        }
+        let orders: BTreeMap<_, _> = markets
+            .values()
+            .flat_map(|m| m.orders.iter().map(|row| (row.id.as_str(), &row.order)))
+            .collect();
+        let count = orders.len();
+        saved.bytes = serde_json::to_vec(&HistoryView {
+            orders,
+            token_contracts: &saved.contracts,
+            last_inventory_adjustment: &saved.proof,
         })?;
-        let sha256 = pm_models::sha256(&bytes);
-        let old = previous.history.as_ref();
-        let proof = account
-            .last_inventory_adjustment
-            .as_ref()
-            .context("Predict inventory proof missing")?;
-        ensure!(
-            proof.sequence == self.inventory_sequence,
-            "Predict inventory sequence mismatch"
-        );
-        self.schema_version = 4;
+        let sha256 = pm_models::sha256(&saved.bytes);
+        let old = self.previous.as_ref();
         let mut reference = if let Some(h) = old.filter(|h| h.sha256 == sha256) {
             h.clone()
         } else {
@@ -385,13 +503,18 @@ impl AccountBaseline {
                 saved: None,
             }
         };
-        reference.saved = Some(Arc::new(Saved {
-            markets: state.archived_markets.clone(),
-            contracts: account.token_contracts.clone(),
-            proof: proof.clone(),
-            bytes,
-        }));
-        self.history = Some(reference);
-        Ok(())
+        reference.saved = Some(Arc::new(saved));
+        Ok(reference)
+    }
+
+    pub(crate) fn encode(mut self) -> Result<Cache> {
+        if let Some((markets, saved)) = self.changed.take() {
+            self.hot.history = Some(self.merge(&markets, saved)?);
+        }
+        if self.hot.history.is_some() {
+            self.hot.schema_version = 4;
+        }
+        let bytes = serde_json::to_vec(&self.hot)?;
+        Ok(self.hot.cache(bytes))
     }
 }

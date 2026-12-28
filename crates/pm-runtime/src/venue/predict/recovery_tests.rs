@@ -271,13 +271,13 @@ async fn online_history_conflicting_terminal_reopens_verification_without_rebook
     let (mut session, _dir, mut success) = settled_session().await;
     session.account.updated_at_ns += HOT_WINDOW_NS + 1;
     session.finish_refresh(vec![]).unwrap();
-    assert!(session.assembly.state.archived_markets.contains("123"));
+    assert!(session.assembly.state.archived_markets.contains_key("123"));
     let cash = session.account.collateral;
     success["type"] = "orderTransactionFailed".into();
     let conflict = WalletEvent::parse(success).unwrap();
     session.apply_execution_event(&conflict).unwrap().unwrap();
     let state = &session.assembly.state;
-    assert!(!state.archived_markets.contains("123"));
+    assert!(!state.archived_markets.contains_key("123"));
     assert!(state.market_needs_verification("123"));
     assert_eq!(session.account.collateral, cash);
     assert!(session.account.positions.values().all(U256::is_zero));
@@ -285,7 +285,14 @@ async fn online_history_conflicting_terminal_reopens_verification_without_rebook
     restored.restore_baseline(state).unwrap();
     assert_eq!(restored.collateral, cash);
     assert!(restored.positions.values().all(U256::is_zero));
-    assert!(session.account.archive_candidates(state).is_empty());
+    assert!(
+        session
+            .account
+            .archive_candidates(state)
+            .unwrap()
+            .archive
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -296,22 +303,52 @@ async fn online_history_blocks_unresolved_orders_positions_and_incomplete_eviden
     let order = state.records()["c-1"].clone();
     let account = &mut session.account;
     account.updated_at_ns += HOT_WINDOW_NS + 1;
-    assert!(account.archive_candidates(state).contains("123"));
+    assert!(
+        account
+            .archive_candidates(state)
+            .unwrap()
+            .archive
+            .contains_key("123")
+    );
     account.positions.insert("123".into(), U256::from(1));
-    assert!(account.archive_candidates(state).is_empty());
+    assert!(
+        account
+            .archive_candidates(state)
+            .unwrap()
+            .archive
+            .is_empty()
+    );
     account.positions.clear();
     account
         .unresolved_orders
         .insert(order.order_hash.clone().unwrap(), 1);
-    assert!(account.archive_candidates(state).is_empty());
+    assert!(
+        account
+            .archive_candidates(state)
+            .unwrap()
+            .archive
+            .is_empty()
+    );
     account.unresolved_orders.clear();
     let proof = account.last_inventory_adjustment.take().unwrap();
-    assert!(account.archive_candidates(state).is_empty());
+    assert!(
+        account
+            .archive_candidates(state)
+            .unwrap()
+            .archive
+            .is_empty()
+    );
     account.last_inventory_adjustment = Some(proof.clone());
     Arc::make_mut(account.last_inventory_adjustment.as_mut().unwrap())
         .covered_settlements
         .clear();
-    assert!(account.archive_candidates(state).is_empty());
+    assert!(
+        account
+            .archive_candidates(state)
+            .unwrap()
+            .archive
+            .is_empty()
+    );
     account.last_inventory_adjustment = Some(proof);
     for blocker in 0..4 {
         let mut pending = order.clone();
@@ -328,10 +365,22 @@ async fn online_history_blocks_unresolved_orders_positions_and_incomplete_eviden
             }
         }
         state.append(&pending).unwrap();
-        assert!(account.archive_candidates(state).is_empty());
+        assert!(
+            account
+                .archive_candidates(state)
+                .unwrap()
+                .archive
+                .is_empty()
+        );
     }
     state.append(&order).unwrap();
-    assert!(account.archive_candidates(state).contains("123"));
+    assert!(
+        account
+            .archive_candidates(state)
+            .unwrap()
+            .archive
+            .contains_key("123")
+    );
     let mut recent = order;
     recent.client_order_id = "c-2".into();
     recent.order_hash = Some(format!("0x{}", "22".repeat(32)));
@@ -344,7 +393,13 @@ async fn online_history_blocks_unresolved_orders_positions_and_incomplete_eviden
     d.net_filled_wei = "0".into();
     d.order_status = pm_contracts::OrderEventStatus::Canceled;
     state.append(&recent).unwrap();
-    assert!(account.archive_candidates(state).is_empty());
+    assert!(
+        account
+            .archive_candidates(state)
+            .unwrap()
+            .archive
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -366,7 +421,7 @@ async fn online_history_old_checkpoint_replays_late_fill_exactly_once_across_res
         .unwrap();
     session.account.updated_at_ns += HOT_WINDOW_NS + 1;
     session.finish_refresh(vec![]).unwrap();
-    assert!(session.assembly.state.archived_markets.contains("123"));
+    assert!(session.assembly.state.archived_markets.contains_key("123"));
     let before = session.account.collateral;
     success["settlementId"] = "late-confirmation".into();
     let event = WalletEvent::parse(success).unwrap();
@@ -921,7 +976,7 @@ async fn stream_recovery_skips_empty_cancels_but_checks_active_and_reappearing_o
     let baseline = serde_json::to_value(
         session
             .account
-            .baseline(&session.assembly.state, None)
+            .baseline(&session.assembly.state, false)
             .unwrap(),
     )
     .unwrap();
@@ -2581,4 +2636,29 @@ async fn partial_cancel_keeps_second_match_until_order_detail_catches_up() {
         assert!(s.account.unresolved_orders.is_empty());
         assert!(s.account.ready);
     }
+}
+
+#[tokio::test]
+async fn online_history_reopens_all_markets_sharing_a_token() {
+    use super::super::account::history::HOT_WINDOW_NS;
+    let (mut s, _dir, _) = settled_session().await;
+    let mut r = s.assembly.state.records()["c-1"].clone();
+    s.account.updated_at_ns = r.updated_at_ns + HOT_WINDOW_NS + 1;
+    r.client_order_id = "second".into();
+    let h = format!("0x{:064x}", 812_397);
+    r.order_hash = Some(h.clone());
+    let d = r.details.as_mut().unwrap();
+    d.intent.market_id = "124".into();
+    for id in d.settlements.keys() {
+        Arc::make_mut(s.account.last_inventory_adjustment.as_mut().unwrap())
+            .covered_settlements
+            .insert((h.clone(), id.clone()));
+    }
+    s.assembly.state.append(&r).unwrap();
+    s.finish_refresh(vec![]).unwrap();
+    assert_eq!(s.assembly.state.archived_markets.len(), 2);
+    s.account.positions.insert("123".into(), U256::from(1));
+    s.finish_refresh(vec![]).unwrap();
+    assert!(s.assembly.state.archived_markets.is_empty());
+    assert_eq!(s.assembly.state.projected_records(false).count(), 2);
 }

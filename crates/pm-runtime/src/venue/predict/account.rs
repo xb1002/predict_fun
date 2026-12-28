@@ -105,33 +105,40 @@ struct AccountedOrder {
     cash_entries: BTreeMap<String, super::settlement::Entry>,
 }
 
+impl AccountedOrder {
+    fn capture(r: &PredictRecoveryRecord, d: &OrderDetails) -> Result<(String, Self)> {
+        Ok((
+            r.client_order_id.clone(),
+            Self {
+                hash: r.order_hash.clone(),
+                net: net_filled(d)?,
+                confirmed_ids: d.applied_settlement_ids.iter().cloned().collect(),
+                cash_entries: d
+                    .settlements
+                    .iter()
+                    .filter(|(_, e)| e.phase == super::settlement::Phase::Confirmed)
+                    .map(|(id, e)| (id.clone(), e.clone()))
+                    .collect(),
+            },
+        ))
+    }
+}
+
 impl Account {
     pub(crate) fn baseline(
         &self,
         state: &PredictExecutionState,
-        history: Option<history::Reference>,
+        hot_only: bool,
     ) -> Result<AccountBaseline> {
         let mut orders = BTreeMap::new();
-        for r in state.projected_records(history.is_none()) {
+        for r in state.projected_records(!hot_only) {
             if let Some(d) = &r.details {
-                orders.insert(
-                    r.client_order_id.clone(),
-                    AccountedOrder {
-                        hash: r.order_hash.clone(),
-                        net: net_filled(d)?,
-                        confirmed_ids: d.applied_settlement_ids.iter().cloned().collect(),
-                        cash_entries: d
-                            .settlements
-                            .iter()
-                            .filter(|(_, e)| e.phase == super::settlement::Phase::Confirmed)
-                            .map(|(id, e)| (id.clone(), e.clone()))
-                            .collect(),
-                    },
-                );
+                let (id, order) = AccountedOrder::capture(r, d)?;
+                orders.insert(id, order);
             }
         }
         Ok(AccountBaseline {
-            schema_version: if history.is_some() { 4 } else { 3 },
+            schema_version: 3,
             timestamp_ns: self.updated_at_ns,
             positions: self.positions.clone(),
             collateral: self.collateral,
@@ -140,18 +147,18 @@ impl Account {
             recovery_since_ns: self.recovery_since_ns,
             unresolved_orders: self.unresolved_orders.clone(),
             observed_orders: self.orders.clone(),
-            token_contracts: if history.is_some() {
+            token_contracts: if hot_only {
                 BTreeMap::new()
             } else {
                 self.token_contracts.as_ref().clone()
             },
             inventory_sequence: self.inventory_sequence,
-            last_inventory_adjustment: if history.is_some() {
+            last_inventory_adjustment: if hot_only {
                 None
             } else {
                 self.last_inventory_adjustment.as_deref().cloned()
             },
-            history,
+            history: None,
             baseline_verified: self.baseline_verified,
             external_signals: self.external_signals.clone(),
             external_failed: self.external_failed.clone(),

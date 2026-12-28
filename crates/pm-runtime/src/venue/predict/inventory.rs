@@ -114,7 +114,7 @@ impl InventoryRequest {
         if let Some(last) = &account.last_inventory_adjustment {
             request.token_markets.extend(last.position_markets.clone());
         }
-        for (market, tokens) in &state.market_tokens {
+        for (market, tokens) in state.market_tokens.iter() {
             let id = market.parse()?;
             for token in tokens.iter().flatten() {
                 request.token_markets.insert(token.clone(), id);

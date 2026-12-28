@@ -64,6 +64,7 @@ impl KnownOrders {
     }
 }
 
+pub(super) type MarketTokens = BTreeMap<String, [Option<String>; 2]>;
 pub struct PredictExecutionState {
     pub(crate) session_id: i64,
     // 后台同步结束后才能释放目录锁。
@@ -79,7 +80,9 @@ pub struct PredictExecutionState {
     pub(crate) journal_syncs: usize,
     records: BTreeMap<String, PredictRecoveryRecord>,
     pub(super) by_hash: KnownOrders,
-    pub(super) market_tokens: BTreeMap<String, [Option<String>; 2]>,
+    pub(super) market_tokens: Arc<MarketTokens>,
+    pub(super) token_markets: BTreeMap<String, Vec<String>>,
+    // 已归档市场的最近活动和成交切片一同冻结，变化时先移回此处。
     pub(super) market_activity: BTreeMap<String, i64>,
     active: BTreeSet<String>,
     with_fills: BTreeMap<String, BTreeSet<String>>,
@@ -90,7 +93,9 @@ pub struct PredictExecutionState {
     pub(super) retired_tokens: BTreeMap<String, u64>,
     write_failed: bool,
     baseline: super::account::history::Cache,
-    pub(super) archived_markets: Arc<BTreeSet<String>>,
+    pub(super) archived_markets: Arc<super::account::history::Markets>,
+    pub(super) archive_cutoff: i64,
+    pub(super) archive_proof: Option<Arc<super::inventory::InventoryAdjustment>>,
     transactions: BTreeMap<String, ChainRecord>,
     audit_records: Option<Vec<PredictRecoveryRecord>>,
     pub(crate) retired: BTreeMap<String, super::compaction::RetiredOrder>,
@@ -179,12 +184,22 @@ impl PredictRecoveryRecord {
         }
     }
 
-    fn index_token(&self, tokens: &mut BTreeMap<String, [Option<String>; 2]>) {
-        if let Some(d) = &self.details {
-            let pair = tokens.entry(d.intent.market_id.clone()).or_default();
-            pair[usize::from(d.intent.outcome == pm_contracts::Outcome::No)]
-                .get_or_insert_with(|| d.token_id.clone());
+    fn index_token(
+        &self,
+        tokens: &mut Arc<MarketTokens>,
+        markets: &mut BTreeMap<String, Vec<String>>,
+    ) {
+        let Some(d) = &self.details else { return };
+        let id = &d.intent.market_id;
+        let side = usize::from(d.intent.outcome == pm_contracts::Outcome::No);
+        if tokens.get(id).is_some_and(|pair| pair[side].is_some()) {
+            return;
         }
+        Arc::make_mut(tokens).entry(id.clone()).or_default()[side] = Some(d.token_id.clone());
+        markets
+            .entry(d.token_id.clone())
+            .or_default()
+            .push(id.clone());
     }
 
     // 终态后的临时成交仍占用资金，断线后还会变成待核对成交。
@@ -383,11 +398,8 @@ impl PredictExecutionState {
         } else {
             self.baseline = Default::default();
         }
-        let history = self.baseline.reusable(account, self);
-        let mut baseline = account.baseline(self, history)?;
-        baseline.split_history(account, self, &self.baseline)?;
-        let bytes = serde_json::to_vec(&baseline)?;
-        let mut next = baseline.cache(bytes);
+        let mut next =
+            super::account::history::Plan::new(account, self, &self.baseline)?.encode()?;
         let prior = self.baseline.slot();
         // 只有已建立恢复点的 Maker 例行归档可以延后，首次建账、资金调整和停机均同步提交。
         if routine
@@ -552,7 +564,8 @@ impl PredictExecutionState {
         let mut active = BTreeSet::new();
         let mut with_fills = BTreeMap::new();
         let mut gap_checks = BTreeSet::new();
-        let mut market_tokens = BTreeMap::new();
+        let mut market_tokens = Arc::new(MarketTokens::new());
+        let mut token_markets = BTreeMap::new();
         let mut market_activity = BTreeMap::new();
         for (id, record) in &records {
             record.index_activity(&mut market_activity);
@@ -563,7 +576,7 @@ impl PredictExecutionState {
                         .is_none(),
                     "Predict recovery hash already reserved"
                 );
-                record.index_token(&mut market_tokens);
+                record.index_token(&mut market_tokens, &mut token_markets);
                 if record.check_after_gap() {
                     gap_checks.insert(hash.to_ascii_lowercase());
                 }
@@ -588,6 +601,7 @@ impl PredictExecutionState {
             records,
             by_hash: KnownOrders(Arc::new(RwLock::new(by_hash))),
             market_tokens,
+            token_markets,
             market_activity,
             active,
             with_fills,
@@ -599,6 +613,8 @@ impl PredictExecutionState {
             write_failed: false,
             baseline: Default::default(),
             archived_markets: Default::default(),
+            archive_cutoff: 0,
+            archive_proof: Default::default(),
             transactions,
             audit_records: None,
             retired,
@@ -639,23 +655,50 @@ impl PredictExecutionState {
         include_archived: bool,
     ) -> impl Iterator<Item = &PredictRecoveryRecord> {
         // 终态订单保留成交、回滚与授权记录，零成交撤单仍可通过哈希找回。
-        self.active_records().filter(|r| !r.has_fills()).chain(
-            self.with_fills
-                .iter()
-                .filter(move |(market, _)| {
-                    include_archived || !self.archived_markets.contains(*market)
-                })
-                .flat_map(|(_, ids)| ids)
-                .map(|id| &self.records[id]),
-        )
+        let full = include_archived
+            .then_some(&self.with_fills)
+            .into_iter()
+            .flat_map(|m| m.values());
+        let live = (!include_archived)
+            .then_some(&self.market_activity)
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .filter_map(|id| self.with_fills.get(id));
+        self.active_records()
+            .filter(|r| !r.has_fills())
+            .chain(full.chain(live).flatten().map(|id| &self.records[id]))
     }
 
-    pub(super) fn market_fills(&self, market: &str) -> impl Iterator<Item = &OrderDetails> {
+    pub(super) fn install_history(&mut self, changes: super::account::history::Changes) {
+        if changes.archive.is_empty() && changes.reopen.is_empty() {
+            return;
+        }
+        let archived = Arc::make_mut(&mut self.archived_markets);
+        for id in changes.reopen {
+            if let Some(old) = archived.remove(&id) {
+                self.market_activity.insert(id, old.last);
+            }
+        }
+        for (id, market) in changes.archive {
+            self.market_activity.remove(&id);
+            archived.insert(id, market);
+        }
+    }
+
+    pub(super) fn market_records(
+        &self,
+        market: &str,
+    ) -> impl Iterator<Item = &PredictRecoveryRecord> {
         self.with_fills
             .get(market)
             .into_iter()
             .flatten()
-            .filter_map(|id| self.records[id].details.as_ref())
+            .map(|id| &self.records[id])
+    }
+
+    pub(super) fn market_fills(&self, market: &str) -> impl Iterator<Item = &OrderDetails> {
+        self.market_records(market)
+            .filter_map(|r| r.details.as_ref())
     }
 
     pub(super) fn recovery_records(
@@ -962,7 +1005,7 @@ impl PredictExecutionState {
                 .write()
                 .expect("Predict hash index")
                 .insert(hash, id.clone());
-            record.index_token(&mut self.market_tokens);
+            record.index_token(&mut self.market_tokens, &mut self.token_markets);
         }
         if record.needs_tracking(self.session_id) {
             self.active.insert(id.clone());
@@ -970,12 +1013,14 @@ impl PredictExecutionState {
             self.active.remove(id);
         }
         record.index_fills(&mut self.with_fills);
-        record.index_activity(&mut self.market_activity);
         if let Some(d) = &record.details
-            && self.archived_markets.contains(&d.intent.market_id)
+            && self.archived_markets.contains_key(&d.intent.market_id)
+            && let Some(old) = Arc::make_mut(&mut self.archived_markets).remove(&d.intent.market_id)
         {
-            Arc::make_mut(&mut self.archived_markets).remove(&d.intent.market_id);
+            self.market_activity
+                .insert(d.intent.market_id.clone(), old.last);
         }
+        record.index_activity(&mut self.market_activity);
         if let Some(hash) = &record.order_hash {
             if record.check_after_gap() {
                 self.gap_checks.insert(hash.to_ascii_lowercase());
