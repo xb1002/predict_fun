@@ -170,7 +170,11 @@ fn receipt(config: &RuntimeConfig) {
                     .then(|| pm_archive::files::sha256_file(&p).unwrap()),
             );
         }
-        for name in FILES {
+        for name in FILES.into_iter().chain(
+            super::super::account::history::FILES
+                .into_iter()
+                .filter(|name| active.join(name).exists()),
+        ) {
             let p = active.join(name);
             files.insert(
                 format!("active/{name}"),
@@ -191,6 +195,52 @@ fn receipt(config: &RuntimeConfig) {
     )
     .unwrap();
 }
+#[test]
+fn online_history_is_in_stop_proof_backup_and_offline_compaction() {
+    use super::super::account::history;
+    let (temp, config, identity) = fixture(true);
+    populate(&config, &identity, false);
+    let root = config.predict_execution.state_dir.as_ref().unwrap();
+    let path = root.join(FILES[1]);
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    v["positions"] = json!({});
+    v["inventory_sequence"] = json!(1);
+    v["last_inventory_adjustment"] = json!({
+        "sequence":1, "account": identity.maker_address,
+        "block":{"number":"0x11","hash":format!("0x{}", "aa".repeat(32))},
+        "previous":{}, "target":{}, "previous_collateral":v["collateral"],
+        "target_collateral":v["collateral"], "reason":"venue_external",
+        "covered_settlements":[[record().order_hash.unwrap().to_ascii_lowercase(),event(true).data["settlementId"]]]
+    });
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    {
+        let mut state = PredictExecutionState::open(root, &identity).unwrap();
+        let mut account = Account::default();
+        account.restore_baseline(&state).unwrap();
+        state.archived_markets = account.archive_candidates(&state);
+        state.save_account_baseline(&account).unwrap();
+    }
+    let slot = root.join(history::FILES[0]);
+    let original = snapshot(root, &identity).unwrap().0;
+    assert!(
+        preview(&config, 3600, None)
+            .unwrap()
+            .exact_recovery_equivalent
+    );
+    receipt(&config);
+    let bytes = std::fs::read(&slot).unwrap();
+    std::fs::write(&slot, b"damaged").unwrap();
+    assert!(super::super::maintenance::stop_receipt(&config, "r").is_err());
+    assert!(preview(&config, 3600, None).is_err());
+    std::fs::write(&slot, bytes).unwrap();
+    let result = publish(&config, 3600, None, "r", &temp.path().join("backups")).unwrap();
+    let backup = PathBuf::from(result["backup"].as_str().unwrap());
+    assert_eq!(snapshot(&backup, &identity).unwrap().0, original);
+    let active = active_directory(root).unwrap();
+    assert!(!active.join(history::FILES[0]).exists());
+    assert_eq!(snapshot(root, &identity).unwrap().0, original);
+}
+
 #[test]
 fn compaction_collapses_versions_exactly_and_retains_unsettled_and_pending() {
     let (_t, c, i) = fixture(true);

@@ -191,6 +191,231 @@ fn context() -> MarketContext {
     serde_json::from_value(json!({"market_id":"123","symbol":"fixture","yes_instrument_id":"yes","no_instrument_id":"no","start_ns":1,"expiry_ns":i64::MAX,"strike":1.0})).unwrap()
 }
 
+async fn settled_session() -> (Session, tempfile::TempDir, Value) {
+    let (mut session, dir, submitted, success) = tests::capture_fixture();
+    let h = harness(&mut session, submitted, Some(&success)).await;
+    {
+        let mut remote = h.remote.lock().unwrap();
+        remote.rest_position = U256::ZERO;
+        remote.payout = Some((1, 0));
+    }
+    session.refresh().await.unwrap();
+    assert!(session.account.ready);
+    assert_eq!(session.account.positions["123"], U256::ZERO);
+    assert_eq!(h.writes.load(Ordering::SeqCst), 0);
+    (session, dir, success)
+}
+
+#[tokio::test]
+async fn online_history_keeps_the_window_and_restores_before_applying_late_events() {
+    use super::super::account::history::HOT_WINDOW_NS;
+    let (mut session, dir, success) = settled_session().await;
+    let baseline = dir.path().join("predict-account-baseline.json");
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&baseline).unwrap()).unwrap();
+    let record = session.assembly.state.records()["c-1"].clone();
+    session.account.updated_at_ns = record.updated_at_ns + HOT_WINDOW_NS;
+    session.finish_refresh(vec![]).unwrap();
+    assert!(read()["orders"]["c-1"].is_object());
+    assert!(session.ledgers.contains_key("123"));
+
+    session.account.updated_at_ns += 1;
+    session.finish_refresh(vec![]).unwrap();
+    let hot = read();
+    assert_eq!(hot["schema_version"], 4);
+    assert_eq!(hot["orders"], json!({}));
+    assert_eq!(hot["history"]["orders"], 1);
+    assert_eq!(session.assembly.state.permission_records().count(), 1);
+    assert!(!session.ledgers.contains_key("123"));
+    assert_eq!(
+        session
+            .assembly
+            .state
+            .record_by_hash(record.order_hash.as_ref().unwrap()),
+        Some(&record)
+    );
+    session.finish_refresh(vec![]).unwrap();
+    assert_eq!(read()["history"], hot["history"]);
+    assert!(!session.ledgers.contains_key("123"));
+    let cash = session.account.collateral;
+    let mut restored = Account::default();
+    restored.restore_baseline(&session.assembly.state).unwrap();
+    assert_eq!(restored.collateral, cash);
+    assert!(restored.positions.values().all(U256::is_zero));
+    assert_eq!(restored.token_contracts, session.account.token_contracts);
+    assert_eq!(
+        restored
+            .last_inventory_adjustment
+            .unwrap()
+            .covered_settlements,
+        session
+            .account
+            .last_inventory_adjustment
+            .as_ref()
+            .unwrap()
+            .covered_settlements
+    );
+    assert!(
+        session
+            .apply_execution_event(&WalletEvent::parse(success).unwrap())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(session.account.collateral, cash);
+    assert!(session.account.positions.values().all(U256::is_zero));
+    assert!(!session.ledgers.contains_key("123"));
+}
+
+#[tokio::test]
+async fn online_history_blocks_unresolved_orders_positions_and_incomplete_evidence() {
+    use super::super::account::history::HOT_WINDOW_NS;
+    let (mut session, _dir, _) = settled_session().await;
+    let state = &mut session.assembly.state;
+    let order = state.records()["c-1"].clone();
+    let account = &mut session.account;
+    account.updated_at_ns += HOT_WINDOW_NS + 1;
+    assert!(account.archive_candidates(state).contains("123"));
+    account.positions.insert("123".into(), U256::from(1));
+    assert!(account.archive_candidates(state).is_empty());
+    account.positions.clear();
+    account
+        .unresolved_orders
+        .insert(order.order_hash.clone().unwrap(), 1);
+    assert!(account.archive_candidates(state).is_empty());
+    account.unresolved_orders.clear();
+    let proof = account.last_inventory_adjustment.take().unwrap();
+    assert!(account.archive_candidates(state).is_empty());
+    account.last_inventory_adjustment = Some(proof.clone());
+    account
+        .last_inventory_adjustment
+        .as_mut()
+        .unwrap()
+        .covered_settlements
+        .clear();
+    assert!(account.archive_candidates(state).is_empty());
+    account.last_inventory_adjustment = Some(proof);
+    for blocker in 0..4 {
+        let mut pending = order.clone();
+        let details = pending.details.as_mut().unwrap();
+        match blocker {
+            0 => pending.status = RecoveryStatus::Unknown,
+            1 => details.pending_cancel = true,
+            2 => details.verification_required = Some("disputed".into()),
+            _ => {
+                let e = details.settlements.values_mut().next().unwrap();
+                e.phase = super::super::settlement::Phase::Provisional;
+                e.estimated_fee = e.actual_fee;
+                e.evidence.verified = None;
+            }
+        }
+        state.append(&pending).unwrap();
+        assert!(account.archive_candidates(state).is_empty());
+    }
+    state.append(&order).unwrap();
+    assert!(account.archive_candidates(state).contains("123"));
+    let mut recent = order;
+    recent.client_order_id = "c-2".into();
+    recent.order_hash = Some(format!("0x{}", "22".repeat(32)));
+    recent.updated_at_ns = account.updated_at_ns;
+    recent.status = RecoveryStatus::Canceled;
+    let d = recent.details.as_mut().unwrap();
+    d.settlements.clear();
+    d.applied_settlement_ids.clear();
+    d.filled_wei = "0".into();
+    d.net_filled_wei = "0".into();
+    d.order_status = pm_contracts::OrderEventStatus::Canceled;
+    state.append(&recent).unwrap();
+    assert!(account.archive_candidates(state).is_empty());
+}
+
+#[tokio::test]
+async fn online_history_old_checkpoint_replays_late_fill_exactly_once_across_restarts() {
+    use super::super::{account::history::HOT_WINDOW_NS, execution_state::PredictExecutionState};
+    let (mut session, dir, mut success) = settled_session().await;
+    let mut old = session.assembly.state.records()["c-1"].clone();
+    old.status = RecoveryStatus::Canceled;
+    let d = old.details.as_mut().unwrap();
+    d.order_status = pm_contracts::OrderEventStatus::Canceled;
+    d.intent.quantity *= 2.;
+    d.maker_amount = "2501200000000000000".into();
+    d.taker_amount = "2600000000000000000".into();
+    session.assembly.state.append(&old).unwrap();
+    session.account.updated_at_ns += HOT_WINDOW_NS + 1;
+    session.finish_refresh(vec![]).unwrap();
+    assert!(session.assembly.state.archived_markets.contains("123"));
+    let before = session.account.collateral;
+    success["settlementId"] = "late-confirmation".into();
+    let event = WalletEvent::parse(success).unwrap();
+    let update = session.apply_execution_event(&event).unwrap().unwrap();
+    assert_eq!(update.client_order_id, "c-1");
+    assert!(session.assembly.state.archived_markets.is_empty());
+    assert!(session.ledgers["123"].orders().contains_key("c-1"));
+    assert!(session.apply_execution_event(&event).unwrap().is_none());
+    let cash = before - integer("1250600000000000000").unwrap();
+    let shares = integer("1298972972972972973").unwrap();
+    assert_eq!(session.account.collateral, cash);
+    assert_eq!(session.account.positions["123"], shares);
+    // 日志已落盘，仍引用第二笔成交前的历史槽。
+    drop(session);
+    let identity =
+        serde_json::from_slice(&std::fs::read(dir.path().join("predict-execution.json")).unwrap())
+            .unwrap();
+    for _ in 0..2 {
+        let mut state = PredictExecutionState::open(dir.path(), &identity).unwrap();
+        let mut restored = Account::default();
+        restored.restore_baseline(&state).unwrap();
+        assert_eq!(restored.collateral, cash);
+        assert_eq!(restored.positions["123"], shares);
+        state.save_account_baseline(&restored).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn online_history_interrupted_publish_and_corruption_fail_closed() {
+    use super::super::account::history::{FILES, HOT_WINDOW_NS};
+    let (mut session, dir, _) = settled_session().await;
+    session.account.updated_at_ns += HOT_WINDOW_NS + 1;
+    session.finish_refresh(vec![]).unwrap();
+    let state = &mut session.assembly.state;
+    let hot = dir.path().join("predict-account-baseline.json");
+    let old = std::fs::read(&hot).unwrap();
+    let [a, b] = FILES.map(|file| dir.path().join(file));
+    assert!(a.exists() && !b.exists());
+    let pending = hot.with_extension("pending");
+    std::fs::create_dir(&pending).unwrap();
+    session
+        .account
+        .token_contracts
+        .insert("789".into(), Address::ZERO);
+    assert!(state.save_account_baseline(&session.account).is_err());
+    assert!(b.exists());
+    assert_eq!(std::fs::read(&hot).unwrap(), old);
+    std::fs::write(&b, b"unpublished").unwrap();
+    let mut restored = Account::default();
+    restored.restore_baseline(state).unwrap();
+    assert!(!restored.token_contracts.contains_key("789"));
+    std::fs::remove_dir(pending).unwrap();
+    state.save_account_baseline(&session.account).unwrap();
+    std::fs::write(&a, b"obsolete").unwrap();
+    restored.restore_baseline(state).unwrap();
+    assert!(restored.token_contracts.contains_key("789"));
+
+    let mut bytes = std::fs::read(&b).unwrap();
+    let time = b.metadata().unwrap().modified().unwrap();
+    bytes[0] = b'!';
+    std::fs::write(&b, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&b)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    assert!(state.save_account_baseline(&session.account).is_err());
+    assert!(restored.restore_baseline(state).is_err());
+    std::fs::remove_file(&b).unwrap();
+    assert!(state.ensure_account_baseline(&session.account).is_err());
+    assert!(restored.restore_baseline(state).is_err());
+}
+
 #[tokio::test]
 async fn resolved_residual_requires_zero_payout_in_the_same_confirmed_block() {
     let (mut session, _dir, submitted, success) = tests::capture_fixture();

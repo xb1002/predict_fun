@@ -78,6 +78,7 @@ pub struct PredictExecutionState {
     records: BTreeMap<String, PredictRecoveryRecord>,
     pub(super) by_hash: KnownOrders,
     pub(super) market_tokens: BTreeMap<String, [Option<String>; 2]>,
+    pub(super) market_activity: BTreeMap<String, i64>,
     active: BTreeSet<String>,
     with_fills: BTreeMap<String, BTreeSet<String>>,
     pub(super) permission_revision: u64,
@@ -86,7 +87,8 @@ pub struct PredictExecutionState {
     pub(super) retired_fills: Vec<String>,
     pub(super) retired_tokens: BTreeMap<String, u64>,
     write_failed: bool,
-    baseline_bytes: Option<Vec<u8>>,
+    baseline: super::account::history::Cache,
+    pub(super) archived_markets: BTreeSet<String>,
     transactions: BTreeMap<String, ChainRecord>,
     audit_records: Option<Vec<PredictRecoveryRecord>>,
     pub(crate) retired: BTreeMap<String, super::compaction::RetiredOrder>,
@@ -161,6 +163,17 @@ impl PredictRecoveryRecord {
                 .insert(self.client_order_id.clone());
         } else if let Some(ids) = index.get_mut(&d.intent.market_id) {
             ids.remove(&self.client_order_id);
+        }
+    }
+
+    fn index_activity(&self, activity: &mut BTreeMap<String, i64>) {
+        if let Some(d) = &self.details {
+            let id = &d.intent.market_id;
+            if let Some(last) = activity.get_mut(id) {
+                *last = (*last).max(self.updated_at_ns);
+            } else {
+                activity.insert(id.clone(), self.updated_at_ns);
+            }
         }
     }
 
@@ -302,11 +315,9 @@ impl PredictExecutionState {
     }
 
     pub(crate) fn load_account_baseline(&self) -> Result<Option<super::account::AccountBaseline>> {
-        Ok(self
-            .read_baseline_bytes()?
-            .as_deref()
-            .map(serde_json::from_slice)
-            .transpose()?)
+        self.read_baseline_bytes()?
+            .map(|bytes| super::account::AccountBaseline::decode(&self.journal, &bytes))
+            .transpose()
     }
 
     pub(crate) fn ensure_account_baseline(
@@ -316,36 +327,33 @@ impl PredictExecutionState {
         let Some(bytes) = self.read_baseline_bytes()? else {
             return self.save_account_baseline(account);
         };
-        // 成交推送不能反复解析历史全量账本。仅复用逐字节相同的已保存或已校验内容。
-        if self.baseline_bytes.as_ref() != Some(&bytes) {
-            serde_json::from_slice::<super::account::AccountBaseline>(&bytes)?;
-            self.baseline_bytes = Some(bytes);
-        }
-        Ok(())
+        self.baseline.check(&self.journal, bytes)
     }
 
     pub(crate) fn save_account_baseline(
         &mut self,
         account: &super::account::Account,
     ) -> Result<()> {
-        self.check_journal()?;
-        if let Some(worker) = &self.background {
-            worker.flush()?;
-        }
-        let baseline = account.baseline(self)?;
+        self.flush_journal()?;
         let target = self.journal.with_file_name("predict-account-baseline.json");
-        if target.exists() {
-            let old: serde_json::Value = serde_json::from_slice(&fs::read(&target)?)?;
+        if let Some(bytes) = self.read_baseline_bytes()? {
+            self.baseline.check(&target, bytes)?;
             let backup = target.with_extension("v1.bak");
-            if old["schema_version"] == 1 && !backup.exists() {
+            if let Some(old) = self.baseline.legacy()
+                && !backup.exists()
+            {
                 let mut file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(backup)?;
-                file.write_all(&fs::read(&target)?)?;
+                file.write_all(old)?;
                 file.sync_all()?;
             }
+        } else {
+            self.baseline = Default::default();
         }
+        let mut baseline = account.baseline(self)?;
+        baseline.split_history(self, &target, &self.baseline)?;
         let pending = target.with_extension("pending");
         let mut file = File::create(&pending)?;
         let bytes = serde_json::to_vec(&baseline)?;
@@ -353,8 +361,11 @@ impl PredictExecutionState {
         file.sync_all()?;
         drop(file);
         fs::rename(pending, &target)?;
+        // 目录同步失败时不能确定哪一代已提交，禁止后续覆盖任一历史槽。
+        self.write_failed = true;
         pm_archive::files::sync_parent(&target)?;
-        self.baseline_bytes = Some(bytes);
+        self.write_failed = false;
+        self.baseline = baseline.cache(bytes);
         Ok(())
     }
 
@@ -503,7 +514,9 @@ impl PredictExecutionState {
         let mut with_fills = BTreeMap::new();
         let mut gap_checks = BTreeSet::new();
         let mut market_tokens = BTreeMap::new();
+        let mut market_activity = BTreeMap::new();
         for (id, record) in &records {
+            record.index_activity(&mut market_activity);
             if let Some(hash) = &record.order_hash {
                 ensure!(
                     by_hash
@@ -534,6 +547,7 @@ impl PredictExecutionState {
             records,
             by_hash: KnownOrders(Arc::new(RwLock::new(by_hash))),
             market_tokens,
+            market_activity,
             active,
             with_fills,
             permission_revision: 0,
@@ -542,7 +556,8 @@ impl PredictExecutionState {
             retired_tokens,
             retired_fills,
             write_failed: false,
-            baseline_bytes: None,
+            baseline: Default::default(),
+            archived_markets: BTreeSet::new(),
             transactions,
             audit_records: None,
             retired,
@@ -873,6 +888,10 @@ impl PredictExecutionState {
             self.active.remove(id);
         }
         record.index_fills(&mut self.with_fills);
+        record.index_activity(&mut self.market_activity);
+        if let Some(d) = &record.details {
+            self.archived_markets.remove(&d.intent.market_id);
+        }
         if let Some(hash) = &record.order_hash {
             if record.check_after_gap() {
                 self.gap_checks.insert(hash.to_ascii_lowercase());

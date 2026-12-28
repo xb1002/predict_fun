@@ -355,6 +355,14 @@ fn candidate(config: &RuntimeConfig, retain: u64, labels: Option<&Path>) -> Resu
     }
     let mut files = BTreeMap::new();
     let mut input_bytes = 0;
+    // 原件按热基线引用恢复；候选由 snapshot 重新物化，仍是独立的四文件代。
+    for name in super::account::history::FILES {
+        let path = active.join(name);
+        if path.try_exists()? {
+            input_bytes += path.metadata()?.len();
+            copy_logical(&path, &original.join(name))?;
+        }
+    }
     for name in FILES {
         let path = active.join(name);
         if path.exists() {
@@ -572,6 +580,7 @@ pub fn publish(
             let active = active_directory(root)?;
             for file in FILES
                 .into_iter()
+                .chain(super::account::history::FILES)
                 .chain(["predict-execution.json", "predict-current.json"])
             {
                 let source = if matches!(file, "predict-execution.json" | "predict-current.json") {

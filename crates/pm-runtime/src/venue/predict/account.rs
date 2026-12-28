@@ -1,3 +1,5 @@
+pub(super) mod history;
+
 use super::{
     account_stream::{AccountStreamMessage, WalletEventKind},
     execution_state::{OrderDetails, PredictExecutionState, PredictRecoveryRecord, RecoveryStatus},
@@ -64,6 +66,8 @@ pub struct ConfirmedFill {
 #[serde(deny_unknown_fields)]
 pub struct AccountBaseline {
     schema_version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<history::Reference>,
     timestamp_ns: i64,
     positions: HashMap<String, U256>,
     collateral: U256,
@@ -95,7 +99,7 @@ pub struct AccountBaseline {
 struct AccountedOrder {
     hash: Option<String>,
     net: U256,
-    confirmed_ids: HashSet<String>,
+    confirmed_ids: BTreeSet<String>,
     #[serde(default)]
     cash_entries: BTreeMap<String, super::settlement::Entry>,
 }
@@ -123,6 +127,7 @@ impl Account {
         }
         Ok(AccountBaseline {
             schema_version: 3,
+            history: None,
             timestamp_ns: self.updated_at_ns,
             positions: self.positions.clone(),
             collateral: self.collateral,
@@ -153,7 +158,7 @@ impl Account {
             return Ok(());
         };
         ensure!(
-            matches!(baseline.schema_version, 1 | 2 | 3) && baseline.timestamp_ns > 0,
+            matches!(baseline.schema_version, 1..=4) && baseline.timestamp_ns > 0,
             "Predict account baseline invalid"
         );
         for (id, old) in &baseline.orders {

@@ -2341,6 +2341,7 @@ impl Session {
         self.maker_balance_rejected_at = None;
         self.retry.reset();
         self.reauth_attempted = false;
+        self.select_history();
         self.sync_orders(&updates)?;
         // 对账可能刚补到旧报价的订单号。重用同一撤单计划，保留锁和重试间隔。
         self.retire_restored_quotes()?;
@@ -2351,7 +2352,38 @@ impl Session {
                 return Err(error);
             }
         }
+        let archived = &self.assembly.state.archived_markets;
+        self.ledgers.retain(|id, _| !archived.contains(id));
+        self.markets.retain(|id, _| !archived.contains(id));
+        self.instruments.retain(|id, _| !archived.contains(id));
         Ok(updates)
+    }
+
+    fn select_history(&mut self) {
+        let state = &mut self.assembly.state;
+        let cutoff = self
+            .account
+            .updated_at_ns
+            .saturating_sub(super::account::history::HOT_WINDOW_NS);
+        let mut markets = self.account.archive_candidates(state);
+        // 仅预热、从未发单的市场没有订单索引，也应在过期后释放执行元数据。
+        markets.extend(
+            self.instruments
+                .keys()
+                .filter(|id| {
+                    !state.market_activity.contains_key(*id) && !self.ledgers.contains_key(*id)
+                })
+                .cloned(),
+        );
+        markets.retain(|id| {
+            self.instruments
+                .get(id)
+                .is_none_or(|m| m.expiry_ns < cutoff)
+                && !self.preparing.contains(id)
+                && !self.preparing_quotes.values().any(|q| &q.market_id == id)
+                && (self.account.ready || state.archived_markets.contains(id))
+        });
+        state.archived_markets = markets;
     }
 
     // 仅唤醒；保持 poll 先处理钱包消息、再处理请求结果的顺序。
@@ -2873,13 +2905,6 @@ impl Session {
             .details
             .as_ref()
             .context("Predict order details missing")?;
-        if !self
-            .ledgers
-            .get(&d.intent.market_id)
-            .is_some_and(|l| l.orders().contains_key(&record.client_order_id))
-        {
-            self.sync_order(&record.client_order_id)?;
-        }
         if matches!(
             fill.phase,
             super::settlement::Phase::Confirmed | super::settlement::Phase::Failed
@@ -2967,6 +2992,14 @@ impl Session {
         if !update.reason.is_empty() {
             return self.quarantine_event(&record, event, &update.reason);
         }
+        // 旧市场的重复回报不重建账本。有真实变化时，先投影原记录，再应用差额。
+        if !self
+            .ledgers
+            .get(&d.intent.market_id)
+            .is_some_and(|l| l.orders().contains_key(&record.client_order_id))
+        {
+            self.sync_order(&record.client_order_id)?;
+        }
         // 先追加恢复日志，再更新投影和发送通知。
         self.account.projection_invalid = true;
         self.assembly.state.ensure_account_baseline(&self.account)?;
@@ -2982,7 +3015,10 @@ impl Session {
         }
         self.assembly.state.append(&next)?;
         self.account = candidate;
-        if let Some(ledger) = self.ledgers.get_mut(&update.market_id) {
+        // 旧格式的零成交终态没有可注册的费率，首次真实成交由下面的 sync_order 建账。
+        if let Some(ledger) = self.ledgers.get_mut(&update.market_id)
+            && ledger.orders().contains_key(&update.client_order_id)
+        {
             ledger.apply(&update)?;
         }
         if let Some(d) = &next.details
@@ -3150,6 +3186,11 @@ impl Session {
         let state = &self.assembly.state;
         let mut ids: std::collections::BTreeSet<_> = state
             .account_records()
+            .filter(|r| {
+                r.details
+                    .as_ref()
+                    .is_none_or(|d| !state.archived_markets.contains(&d.intent.market_id))
+            })
             .map(|r| &r.client_order_id)
             .collect();
         // 本轮刚变成零成交终态的订单已经移出活跃集合，仍需通知账本释放余量。

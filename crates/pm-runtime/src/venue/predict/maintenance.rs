@@ -61,6 +61,12 @@ fn tracked(config: &RuntimeConfig) -> Result<BTreeMap<String, PathBuf>> {
         ] {
             paths.insert(format!("active/{name}"), active.join(name));
         }
+        for name in super::account::history::FILES {
+            let path = active.join(name);
+            if path.try_exists()? {
+                paths.insert(format!("active/{name}"), path);
+            }
+        }
     }
     Ok(paths)
 }
