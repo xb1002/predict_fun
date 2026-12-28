@@ -387,6 +387,36 @@ fn external_orders_in_other_markets_reserve_cash_without_polluting_current_pendi
 }
 
 #[test]
+fn cached_baseline_rechecks_disk_and_rebuilds_missing_file() {
+    let (mut session, dir, _, _) = tests::capture_fixture();
+    let path = dir.path().join("predict-account-baseline.json");
+    let state = &mut session.assembly.state;
+    state.save_account_baseline(&session.account).unwrap();
+    let valid = std::fs::read(&path).unwrap();
+    state.ensure_account_baseline(&session.account).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), valid);
+
+    let mut corrupt = valid.clone();
+    corrupt[0] = b'!';
+    std::fs::write(&path, &corrupt).unwrap();
+    for _ in 0..2 {
+        assert!(state.ensure_account_baseline(&session.account).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+    }
+    let mut changed = valid.clone();
+    changed.push(b'\n');
+    std::fs::write(&path, &changed).unwrap();
+    state.ensure_account_baseline(&session.account).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), changed);
+    std::fs::remove_file(&path).unwrap();
+    state.ensure_account_baseline(&session.account).unwrap();
+    assert!(state.load_account_baseline().unwrap().is_some());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(state.ensure_account_baseline(&session.account).is_err());
+}
+
+#[test]
 fn upgrading_v1_baseline_preserves_backup_and_requires_chain_verification() {
     let (mut session, dir, submitted, _) = tests::capture_fixture();
     session

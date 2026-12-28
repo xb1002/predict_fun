@@ -624,8 +624,8 @@ impl Account {
             external_unverified: _,
         } = data;
         self.ready = false;
-        if self.updated_at_ns > 0 && state.load_account_baseline()?.is_none() {
-            state.save_account_baseline(self)?;
+        if self.updated_at_ns > 0 {
+            state.ensure_account_baseline(self)?;
         }
         for record in approvals {
             state.append_transaction(record)?;

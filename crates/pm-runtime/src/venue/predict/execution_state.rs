@@ -86,6 +86,7 @@ pub struct PredictExecutionState {
     pub(super) retired_fills: Vec<String>,
     pub(super) retired_tokens: BTreeMap<String, u64>,
     write_failed: bool,
+    baseline_bytes: Option<Vec<u8>>,
     transactions: BTreeMap<String, ChainRecord>,
     audit_records: Option<Vec<PredictRecoveryRecord>>,
     pub(crate) retired: BTreeMap<String, super::compaction::RetiredOrder>,
@@ -292,16 +293,41 @@ pub struct ChainRecord {
 }
 
 impl PredictExecutionState {
-    pub(crate) fn load_account_baseline(&self) -> Result<Option<super::account::AccountBaseline>> {
-        let path = self.journal.with_file_name("predict-account-baseline.json");
-        match fs::read(path) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+    fn read_baseline_bytes(&self) -> Result<Option<Vec<u8>>> {
+        match fs::read(self.journal.with_file_name("predict-account-baseline.json")) {
+            Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
 
-    pub(crate) fn save_account_baseline(&self, account: &super::account::Account) -> Result<()> {
+    pub(crate) fn load_account_baseline(&self) -> Result<Option<super::account::AccountBaseline>> {
+        Ok(self
+            .read_baseline_bytes()?
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()?)
+    }
+
+    pub(crate) fn ensure_account_baseline(
+        &mut self,
+        account: &super::account::Account,
+    ) -> Result<()> {
+        let Some(bytes) = self.read_baseline_bytes()? else {
+            return self.save_account_baseline(account);
+        };
+        // 成交推送不能反复解析历史全量账本。仅复用逐字节相同的已保存或已校验内容。
+        if self.baseline_bytes.as_ref() != Some(&bytes) {
+            serde_json::from_slice::<super::account::AccountBaseline>(&bytes)?;
+            self.baseline_bytes = Some(bytes);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_account_baseline(
+        &mut self,
+        account: &super::account::Account,
+    ) -> Result<()> {
         self.check_journal()?;
         if let Some(worker) = &self.background {
             worker.flush()?;
@@ -322,11 +348,13 @@ impl PredictExecutionState {
         }
         let pending = target.with_extension("pending");
         let mut file = File::create(&pending)?;
-        file.write_all(&serde_json::to_vec(&baseline)?)?;
+        let bytes = serde_json::to_vec(&baseline)?;
+        file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(pending, &target)?;
         pm_archive::files::sync_parent(&target)?;
+        self.baseline_bytes = Some(bytes);
         Ok(())
     }
 
@@ -514,6 +542,7 @@ impl PredictExecutionState {
             retired_tokens,
             retired_fills,
             write_failed: false,
+            baseline_bytes: None,
             transactions,
             audit_records: None,
             retired,

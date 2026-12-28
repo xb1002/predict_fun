@@ -484,7 +484,7 @@ pub(super) mod tests {
                 "predictExecution":session.config
             })).unwrap();
             drop(session);
-            let assembly = assemble(&config, &Secrets(false)).unwrap().unwrap();
+            let mut assembly = assemble(&config, &Secrets(false)).unwrap().unwrap();
             assert_eq!(assembly.state.permission_records().count(), 1);
             let mut restored = Account::default();
             restored.restore_baseline(&assembly.state).unwrap();
@@ -2969,9 +2969,7 @@ impl Session {
         }
         // 先追加恢复日志，再更新投影和发送通知。
         self.account.projection_invalid = true;
-        if self.assembly.state.load_account_baseline()?.is_none() {
-            self.assembly.state.save_account_baseline(&self.account)?;
-        }
+        self.assembly.state.ensure_account_baseline(&self.account)?;
         let mut candidate = self.account.clone();
         if let Err(error) = candidate
             .apply_transition(&record, &next, &fill.settlement_id)
@@ -3079,9 +3077,7 @@ impl Session {
             return Ok(Some(update));
         }
         self.account.projection_invalid = true;
-        if self.assembly.state.load_account_baseline()?.is_none() {
-            self.assembly.state.save_account_baseline(&self.account)?;
-        }
+        self.assembly.state.ensure_account_baseline(&self.account)?;
         let mut candidate = self.account.clone();
         if candidate
             .recompute_after(&self.assembly.state, Some(&next))

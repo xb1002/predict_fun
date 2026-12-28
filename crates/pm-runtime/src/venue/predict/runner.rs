@@ -1159,7 +1159,7 @@ pub async fn run(mut config: RuntimeConfig, seconds: Option<u64>) -> Result<()> 
     result?;
     cancel?;
     close?;
-    if let Some(s) = &execution {
+    if let Some(s) = &mut execution {
         if !s.dry_run() {
             s.assembly.state.save_account_baseline(&s.account)?;
         }
