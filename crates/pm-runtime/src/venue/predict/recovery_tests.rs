@@ -285,10 +285,7 @@ async fn online_history_blocks_unresolved_orders_positions_and_incomplete_eviden
     let proof = account.last_inventory_adjustment.take().unwrap();
     assert!(account.archive_candidates(state).is_empty());
     account.last_inventory_adjustment = Some(proof.clone());
-    account
-        .last_inventory_adjustment
-        .as_mut()
-        .unwrap()
+    Arc::make_mut(account.last_inventory_adjustment.as_mut().unwrap())
         .covered_settlements
         .clear();
     assert!(account.archive_candidates(state).is_empty());
@@ -370,6 +367,48 @@ async fn online_history_old_checkpoint_replays_late_fill_exactly_once_across_res
 }
 
 #[tokio::test]
+async fn online_history_same_markets_recheck_inventory_and_changed_records() {
+    use super::super::account::history::HOT_WINDOW_NS;
+    let (mut session, dir, _) = settled_session().await;
+    session.account.updated_at_ns += HOT_WINDOW_NS + 1;
+    let digest = || {
+        let bytes = std::fs::read(dir.path().join("predict-account-baseline.json")).unwrap();
+        let hot: Value = serde_json::from_slice(&bytes).unwrap();
+        hot["history"]["sha256"].as_str().unwrap().to_owned()
+    };
+    session.finish_refresh(vec![]).unwrap();
+    let first = digest();
+    let saved = session.account.clone();
+    Arc::make_mut(session.account.last_inventory_adjustment.as_mut().unwrap()).reason =
+        "rechecked".into();
+    session.finish_refresh(vec![]).unwrap();
+    let second = digest();
+    assert_ne!(first, second);
+    assert_ne!(saved.last_inventory_adjustment.unwrap().reason, "rechecked");
+    let mut record = session.assembly.state.records()["c-1"].clone();
+    let entry = record
+        .details
+        .as_mut()
+        .unwrap()
+        .settlements
+        .values_mut()
+        .next()
+        .unwrap();
+    entry.revision += 1;
+    session.assembly.state.append(&record).unwrap();
+    session.finish_refresh(vec![]).unwrap();
+    assert_ne!(digest(), second);
+    let mut restored = Account::default();
+    restored.restore_baseline(&session.assembly.state).unwrap();
+    assert_eq!(
+        restored.last_inventory_adjustment.unwrap().reason,
+        "rechecked"
+    );
+    assert_eq!(restored.collateral, session.account.collateral);
+    assert!(restored.positions.values().all(U256::is_zero));
+}
+
+#[tokio::test]
 async fn online_history_interrupted_publish_and_corruption_fail_closed() {
     use super::super::account::history::{FILES, HOT_WINDOW_NS};
     let (mut session, dir, _) = settled_session().await;
@@ -384,8 +423,7 @@ async fn online_history_interrupted_publish_and_corruption_fail_closed() {
     std::fs::create_dir(&pending).unwrap();
     session
         .account
-        .token_contracts
-        .insert("789".into(), Address::ZERO);
+        .register_token_contract("789".into(), Address::ZERO);
     assert!(state.save_account_baseline(&session.account).is_err());
     assert!(b.exists());
     assert_eq!(std::fs::read(&hot).unwrap(), old);
@@ -475,11 +513,7 @@ async fn untraded_rebate_can_only_be_hidden_after_proving_its_own_zero_payout() 
         123
     );
     // 模拟尚未持久化市场映射的旧版实盘基线。
-    session
-        .account
-        .last_inventory_adjustment
-        .as_mut()
-        .unwrap()
+    Arc::make_mut(session.account.last_inventory_adjustment.as_mut().unwrap())
         .position_markets
         .clear();
     {
@@ -777,8 +811,13 @@ async fn stream_recovery_skips_empty_cancels_but_checks_active_and_reappearing_o
     assert_eq!(h.remote.lock().unwrap().lookups, 1);
 
     assert_eq!(session.assembly.state.account_records().count(), 0);
-    let baseline =
-        serde_json::to_value(session.account.baseline(&session.assembly.state).unwrap()).unwrap();
+    let baseline = serde_json::to_value(
+        session
+            .account
+            .baseline(&session.assembly.state, None)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(baseline["orders"], json!({}));
     let mut restored = Account::default();
     restored.restore_baseline(&session.assembly.state).unwrap();

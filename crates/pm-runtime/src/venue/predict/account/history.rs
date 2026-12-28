@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -102,12 +103,22 @@ impl super::Account {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Reference {
+pub(crate) struct Reference {
     slot: usize,
     sha256: String,
     orders: usize,
     #[serde(skip)]
     stamp: Option<(u64, SystemTime)>,
+    #[serde(skip)]
+    saved: Option<Arc<Saved>>,
+}
+
+// 只在本进程成功写出后复用。任一旧场次、合约或库存证明变化都会切断共享。
+struct Saved {
+    markets: Arc<BTreeSet<String>>,
+    contracts: Arc<BTreeMap<String, Address>>,
+    proof: Arc<InventoryAdjustment>,
+    bytes: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -153,6 +164,31 @@ impl Cache {
         let baseline = AccountBaseline::decode(target, &bytes)?;
         *self = baseline.cache(bytes);
         Ok(())
+    }
+
+    pub(crate) fn reusable(
+        &self,
+        target: &Path,
+        account: &super::Account,
+        state: &PredictExecutionState,
+    ) -> Result<Option<Reference>> {
+        if let Some(h) = &self.history
+            && let Some(saved) = &h.saved
+            && Arc::ptr_eq(&saved.markets, &state.archived_markets)
+            && Arc::ptr_eq(&saved.contracts, &account.token_contracts)
+            && account
+                .last_inventory_adjustment
+                .as_ref()
+                .is_some_and(|proof| Arc::ptr_eq(&saved.proof, proof))
+            && saved.proof.sequence == account.inventory_sequence
+        {
+            ensure!(
+                fs::read(h.path(target)?)? == saved.bytes,
+                "Predict account history digest mismatch"
+            );
+            return Ok(Some(h.clone()));
+        }
+        Ok(None)
     }
 
     pub(crate) fn legacy(&self) -> Option<&[u8]> {
@@ -205,11 +241,12 @@ impl AccountBaseline {
 
     pub(crate) fn split_history(
         &mut self,
+        account: &super::Account,
         state: &PredictExecutionState,
         target: &Path,
         previous: &Cache,
     ) -> Result<()> {
-        if state.archived_markets.is_empty() {
+        if self.history.is_some() || state.archived_markets.is_empty() {
             return Ok(());
         }
         let orders: BTreeMap<_, _> = self
@@ -235,30 +272,41 @@ impl AccountBaseline {
         })?;
         let sha256 = pm_models::sha256(&bytes);
         let old = previous.history.as_ref();
-        self.schema_version = 4;
-        if let Some(h) = old.filter(|h| h.sha256 == sha256) {
-            ensure!(
-                pm_archive::files::sha256_file(&h.path(target)?)? == h.sha256,
-                "Predict account history digest mismatch"
-            );
-            self.history = Some(h.clone());
-            return Ok(());
-        }
-        // 只写另一槽。热基线原子替换前出现故障，旧文件及其引用仍然成对有效。
-        let mut reference = Reference {
-            slot: old.map_or(0, |h| 1 - h.slot),
-            sha256,
-            orders: count,
-            stamp: None,
-        };
-        let path = reference.path(target)?;
-        pm_archive::files::atomic_write(&path, &bytes, true)?;
+        let proof = account
+            .last_inventory_adjustment
+            .as_ref()
+            .context("Predict inventory proof missing")?;
         ensure!(
-            fs::read(&path)? == bytes,
+            proof.sequence == self.inventory_sequence,
+            "Predict inventory sequence mismatch"
+        );
+        self.schema_version = 4;
+        let mut reference = if let Some(h) = old.filter(|h| h.sha256 == sha256) {
+            h.clone()
+        } else {
+            // 只写另一槽。热基线原子替换前出现故障，旧文件及其引用仍然成对有效。
+            let h = Reference {
+                slot: old.map_or(0, |h| 1 - h.slot),
+                sha256,
+                orders: count,
+                stamp: None,
+                saved: None,
+            };
+            pm_archive::files::atomic_write(&h.path(target)?, &bytes, true)?;
+            tracing::info!(target: "predict_execution", archived_orders=count, history_bytes=bytes.len(), "Predict account history prepared");
+            h
+        };
+        ensure!(
+            fs::read(reference.path(target)?)? == bytes,
             "Predict account history write mismatch"
         );
         reference.stamp = Some(reference.stamp(target)?);
-        tracing::info!(target: "predict_execution", archived_orders=count, history_bytes=bytes.len(), "Predict account history prepared");
+        reference.saved = Some(Arc::new(Saved {
+            markets: state.archived_markets.clone(),
+            contracts: account.token_contracts.clone(),
+            proof: proof.clone(),
+            bytes,
+        }));
         self.history = Some(reference);
         Ok(())
     }

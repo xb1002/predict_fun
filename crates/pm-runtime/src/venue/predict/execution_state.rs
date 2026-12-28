@@ -88,7 +88,7 @@ pub struct PredictExecutionState {
     pub(super) retired_tokens: BTreeMap<String, u64>,
     write_failed: bool,
     baseline: super::account::history::Cache,
-    pub(super) archived_markets: BTreeSet<String>,
+    pub(super) archived_markets: Arc<BTreeSet<String>>,
     transactions: BTreeMap<String, ChainRecord>,
     audit_records: Option<Vec<PredictRecoveryRecord>>,
     pub(crate) retired: BTreeMap<String, super::compaction::RetiredOrder>,
@@ -352,8 +352,9 @@ impl PredictExecutionState {
         } else {
             self.baseline = Default::default();
         }
-        let mut baseline = account.baseline(self)?;
-        baseline.split_history(self, &target, &self.baseline)?;
+        let history = self.baseline.reusable(&target, account, self)?;
+        let mut baseline = account.baseline(self, history)?;
+        baseline.split_history(account, self, &target, &self.baseline)?;
         let pending = target.with_extension("pending");
         let mut file = File::create(&pending)?;
         let bytes = serde_json::to_vec(&baseline)?;
@@ -557,7 +558,7 @@ impl PredictExecutionState {
             retired_fills,
             write_failed: false,
             baseline: Default::default(),
-            archived_markets: BTreeSet::new(),
+            archived_markets: Default::default(),
             transactions,
             audit_records: None,
             retired,
@@ -590,11 +591,21 @@ impl PredictExecutionState {
     }
 
     pub(super) fn account_records(&self) -> impl Iterator<Item = &PredictRecoveryRecord> {
+        self.projected_records(true)
+    }
+
+    pub(super) fn projected_records(
+        &self,
+        include_archived: bool,
+    ) -> impl Iterator<Item = &PredictRecoveryRecord> {
         // 终态订单保留成交、回滚与授权记录，零成交撤单仍可通过哈希找回。
         self.active_records().filter(|r| !r.has_fills()).chain(
             self.with_fills
-                .values()
-                .flatten()
+                .iter()
+                .filter(move |(market, _)| {
+                    include_archived || !self.archived_markets.contains(*market)
+                })
+                .flat_map(|(_, ids)| ids)
                 .map(|id| &self.records[id]),
         )
     }
@@ -832,7 +843,12 @@ impl PredictExecutionState {
         let mut new_hash = None;
         if let Some(previous) = self.records.get(id) {
             ensure!(
-                previous.order_hash == record.order_hash,
+                previous.order_hash == record.order_hash
+                    && previous.details.as_ref().is_none_or(|old| record
+                        .details
+                        .as_ref()
+                        .is_some_and(|new| old.intent.market_id == new.intent.market_id
+                            && old.token_id == new.token_id)),
                 "Predict recovery identity changed"
             );
         } else if let Some(hash) = &record.order_hash {
@@ -889,8 +905,10 @@ impl PredictExecutionState {
         }
         record.index_fills(&mut self.with_fills);
         record.index_activity(&mut self.market_activity);
-        if let Some(d) = &record.details {
-            self.archived_markets.remove(&d.intent.market_id);
+        if let Some(d) = &record.details
+            && self.archived_markets.contains(&d.intent.market_id)
+        {
+            Arc::make_mut(&mut self.archived_markets).remove(&d.intent.market_id);
         }
         if let Some(hash) = &record.order_hash {
             if record.check_after_gap() {

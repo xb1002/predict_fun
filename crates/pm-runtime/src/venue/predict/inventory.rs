@@ -82,7 +82,7 @@ impl InventoryRequest {
             known: state.by_hash.clone(),
             positions: account.positions.clone(),
             collateral: account.collateral,
-            contracts: account.token_contracts.clone(),
+            contracts: account.token_contracts.as_ref().clone(),
             token_markets: state.retired_tokens.clone(),
             gross: BTreeMap::new(),
             confirmed: HashSet::new(),

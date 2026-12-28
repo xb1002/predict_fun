@@ -263,7 +263,7 @@ fn snapshot(
     let state = PredictExecutionState::open(root, identity)?;
     let mut account = Account::default();
     account.restore_baseline(&state)?;
-    let mut value = json!({"account":account.baseline(&state)?,"available_bits":account.free_collateral.to_bits(),"query_after_ms":account.matches_after_ms(&state),"transactions":state.transactions()});
+    let mut value = json!({"account":account.baseline(&state, None)?,"available_bits":account.free_collateral.to_bits(),"query_after_ms":account.matches_after_ms(&state),"transactions":state.transactions()});
     canonical_sets(&mut value);
     Ok((value, state))
 }

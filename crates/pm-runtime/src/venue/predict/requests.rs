@@ -809,8 +809,7 @@ impl Session {
         let contract = chain::conditional_tokens(self.chain_id(), neg, yield_bearing)?;
         for outcome in [Outcome::Yes, Outcome::No] {
             self.account
-                .token_contracts
-                .insert(market.token(outcome).to_string(), contract);
+                .register_token_contract(market.token(outcome).to_string(), contract);
         }
         self.markets.insert(id, market);
         Ok(())

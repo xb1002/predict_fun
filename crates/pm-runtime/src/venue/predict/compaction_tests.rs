@@ -217,7 +217,7 @@ fn online_history_is_in_stop_proof_backup_and_offline_compaction() {
         let mut state = PredictExecutionState::open(root, &identity).unwrap();
         let mut account = Account::default();
         account.restore_baseline(&state).unwrap();
-        state.archived_markets = account.archive_candidates(&state);
+        state.archived_markets = account.archive_candidates(&state).into();
         state.save_account_baseline(&account).unwrap();
     }
     let slot = root.join(history::FILES[0]);

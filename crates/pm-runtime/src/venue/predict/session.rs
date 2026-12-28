@@ -2367,14 +2367,20 @@ impl Session {
             .saturating_sub(super::account::history::HOT_WINDOW_NS);
         let mut markets = self.account.archive_candidates(state);
         // 仅预热、从未发单的市场没有订单索引，也应在过期后释放执行元数据。
-        markets.extend(
-            self.instruments
-                .keys()
-                .filter(|id| {
-                    !state.market_activity.contains_key(*id) && !self.ledgers.contains_key(*id)
-                })
-                .cloned(),
-        );
+        if self.account.ready {
+            self.instruments.retain(|id, m| {
+                if m.expiry_ns < cutoff
+                    && !state.market_activity.contains_key(id)
+                    && !self.ledgers.contains_key(id)
+                    && !self.preparing.contains(id)
+                    && !self.preparing_quotes.values().any(|q| &q.market_id == id)
+                {
+                    self.markets.remove(id);
+                    return false;
+                }
+                true
+            });
+        }
         markets.retain(|id| {
             self.instruments
                 .get(id)
@@ -2383,7 +2389,9 @@ impl Session {
                 && !self.preparing_quotes.values().any(|q| &q.market_id == id)
                 && (self.account.ready || state.archived_markets.contains(id))
         });
-        state.archived_markets = markets;
+        if *state.archived_markets != markets {
+            state.archived_markets = markets.into();
+        }
     }
 
     // 仅唤醒；保持 poll 先处理钱包消息、再处理请求结果的顺序。
@@ -3185,12 +3193,7 @@ impl Session {
     fn sync_orders(&mut self, updates: &[OrderUpdate]) -> Result<()> {
         let state = &self.assembly.state;
         let mut ids: std::collections::BTreeSet<_> = state
-            .account_records()
-            .filter(|r| {
-                r.details
-                    .as_ref()
-                    .is_none_or(|d| !state.archived_markets.contains(&d.intent.market_id))
-            })
+            .projected_records(false)
             .map(|r| &r.client_order_id)
             .collect();
         // 本轮刚变成零成交终态的订单已经移出活跃集合，仍需通知账本释放余量。
@@ -3358,8 +3361,7 @@ impl Session {
         let contract = chain::conditional_tokens(self.rpc.chain_id(), neg, yield_bearing)?;
         for outcome in [Outcome::Yes, Outcome::No] {
             self.account
-                .token_contracts
-                .insert(market.token(outcome).to_string(), contract);
+                .register_token_contract(market.token(outcome).to_string(), contract);
         }
         self.revision = self.revision.wrapping_add(1);
         self.markets.insert(m.market_id.clone(), market);

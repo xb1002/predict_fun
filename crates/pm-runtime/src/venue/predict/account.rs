@@ -14,6 +14,7 @@ use pm_contracts::{ExecutionSnapshot, MarketContext, OrderEventStatus, OrderSide
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 const POSITION_DUST_TOLERANCE: f64 = 0.01;
 
@@ -31,7 +32,7 @@ pub struct Account {
     pub free_collateral: f64,
     pub external_orders: usize,
     pub settlement_count: usize,
-    confirmed_settlements: HashSet<String>,
+    confirmed_settlements: Arc<HashSet<String>>,
     pub(crate) stream_connected: bool,
     pub(crate) stream_required: bool,
     pub(crate) stream_recovery_required: bool,
@@ -43,9 +44,9 @@ pub struct Account {
     matches_watermark_ns: i64,
     recovery_since_ns: Option<i64>,
     pub(super) unresolved_orders: BTreeMap<String, i64>,
-    pub(crate) token_contracts: BTreeMap<String, Address>,
+    pub(crate) token_contracts: Arc<BTreeMap<String, Address>>,
     inventory_sequence: u64,
-    pub(crate) last_inventory_adjustment: Option<super::inventory::InventoryAdjustment>,
+    pub(crate) last_inventory_adjustment: Option<Arc<super::inventory::InventoryAdjustment>>,
     pub(crate) inventory_events: Option<Vec<super::inventory::InventoryAdjustment>>,
     pub(crate) baseline_verified: bool,
     pub(crate) external_signals: BTreeMap<String, HashSet<String>>,
@@ -105,9 +106,13 @@ struct AccountedOrder {
 }
 
 impl Account {
-    pub(crate) fn baseline(&self, state: &PredictExecutionState) -> Result<AccountBaseline> {
+    pub(crate) fn baseline(
+        &self,
+        state: &PredictExecutionState,
+        history: Option<history::Reference>,
+    ) -> Result<AccountBaseline> {
         let mut orders = BTreeMap::new();
-        for r in state.account_records() {
+        for r in state.projected_records(history.is_none()) {
             if let Some(d) = &r.details {
                 orders.insert(
                     r.client_order_id.clone(),
@@ -126,8 +131,7 @@ impl Account {
             }
         }
         Ok(AccountBaseline {
-            schema_version: 3,
-            history: None,
+            schema_version: if history.is_some() { 4 } else { 3 },
             timestamp_ns: self.updated_at_ns,
             positions: self.positions.clone(),
             collateral: self.collateral,
@@ -136,9 +140,18 @@ impl Account {
             recovery_since_ns: self.recovery_since_ns,
             unresolved_orders: self.unresolved_orders.clone(),
             observed_orders: self.orders.clone(),
-            token_contracts: self.token_contracts.clone(),
+            token_contracts: if history.is_some() {
+                BTreeMap::new()
+            } else {
+                self.token_contracts.as_ref().clone()
+            },
             inventory_sequence: self.inventory_sequence,
-            last_inventory_adjustment: self.last_inventory_adjustment.clone(),
+            last_inventory_adjustment: if history.is_some() {
+                None
+            } else {
+                self.last_inventory_adjustment.as_deref().cloned()
+            },
+            history,
             baseline_verified: self.baseline_verified,
             external_signals: self.external_signals.clone(),
             external_failed: self.external_failed.clone(),
@@ -236,9 +249,9 @@ impl Account {
         self.recovery_since_ns = Some(baseline.recovery_since_ns.unwrap_or(baseline.timestamp_ns));
         self.unresolved_orders = baseline.unresolved_orders;
         self.orders = baseline.observed_orders;
-        self.token_contracts = baseline.token_contracts;
+        self.token_contracts = Arc::new(baseline.token_contracts);
         self.inventory_sequence = baseline.inventory_sequence;
-        self.last_inventory_adjustment = baseline.last_inventory_adjustment;
+        self.last_inventory_adjustment = baseline.last_inventory_adjustment.map(Arc::new);
         self.baseline_verified = baseline.baseline_verified;
         self.external_signals = baseline.external_signals;
         self.external_failed = baseline.external_failed;
@@ -246,6 +259,12 @@ impl Account {
         self.recompute_available(state)?;
         self.ready = false;
         Ok(())
+    }
+
+    pub(super) fn register_token_contract(&mut self, token: String, contract: Address) {
+        if self.token_contracts.get(&token) != Some(&contract) {
+            Arc::make_mut(&mut self.token_contracts).insert(token, contract);
+        }
     }
 
     pub(crate) fn freeze(&mut self) {
@@ -563,7 +582,7 @@ impl Account {
                         return;
                     }
                     if let Some(id) = event.event_id.or(event.transaction_hash) {
-                        self.confirmed_settlements.insert(id);
+                        Arc::make_mut(&mut self.confirmed_settlements).insert(id);
                         self.settlement_count = self.confirmed_settlements.len();
                     } else {
                         self.stream_fill_recovery_required = true;
@@ -590,7 +609,7 @@ impl Account {
 
     pub(super) fn record_confirmation(&mut self, id: &str) {
         self.stream_connected = true;
-        self.confirmed_settlements.insert(id.into());
+        Arc::make_mut(&mut self.confirmed_settlements).insert(id.into());
         self.settlement_count = self.confirmed_settlements.len();
     }
 
@@ -1217,31 +1236,32 @@ impl Account {
                     }
                 }
                 candidate.collateral = proof.collateral;
-                candidate.token_contracts = proof.contracts;
+                candidate.token_contracts = Arc::new(proof.contracts);
                 candidate.inventory_sequence = candidate
                     .inventory_sequence
                     .checked_add(1)
                     .context("Predict inventory sequence overflow")?;
-                candidate.last_inventory_adjustment = Some(super::inventory::InventoryAdjustment {
-                    sequence: candidate.inventory_sequence,
-                    account: wallet,
-                    block: proof.block,
-                    previous: old,
-                    target: candidate.positions.clone(),
-                    previous_collateral: self.collateral,
-                    target_collateral: candidate.collateral,
-                    reason: "venue_external".into(),
-                    covered_settlements: proof.covered_settlements,
-                    covered_external_fills: proof.covered_external_fills,
-                    zero_payout_balances: proof.zero_payout_balances,
-                    position_markets: proof.position_markets,
-                });
+                candidate.last_inventory_adjustment =
+                    Some(Arc::new(super::inventory::InventoryAdjustment {
+                        sequence: candidate.inventory_sequence,
+                        account: wallet,
+                        block: proof.block,
+                        previous: old,
+                        target: candidate.positions.clone(),
+                        previous_collateral: self.collateral,
+                        target_collateral: candidate.collateral,
+                        reason: "venue_external".into(),
+                        covered_settlements: proof.covered_settlements,
+                        covered_external_fills: proof.covered_external_fills,
+                        zero_payout_balances: proof.zero_payout_balances,
+                        position_markets: proof.position_markets,
+                    }));
                 candidate.updated_at_ns = now;
                 if let (Some(events), Some(adjustment)) = (
                     &mut candidate.inventory_events,
                     &candidate.last_inventory_adjustment,
                 ) {
-                    events.push(adjustment.clone());
+                    events.push(adjustment.as_ref().clone());
                 }
                 candidate.reconciliation_frozen = false;
                 candidate.baseline_verified = true;
@@ -1261,7 +1281,7 @@ impl Account {
         if !pending {
             self.external_signals.retain(|_, ids| !ids.is_empty());
         }
-        self.confirmed_settlements.extend(settlements);
+        Arc::make_mut(&mut self.confirmed_settlements).extend(settlements);
         self.settlement_count = self.confirmed_settlements.len();
         if !self.dust_differences.is_empty() {
             tracing::info!(
