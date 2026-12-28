@@ -2778,3 +2778,27 @@ async fn online_history_reopens_all_markets_sharing_a_token() {
     assert!(s.assembly.state.archived_markets.is_empty());
     assert_eq!(s.assembly.state.projected_records(false).count(), 2);
 }
+
+#[tokio::test]
+async fn online_history_query_keeps_cold_evidence_and_recovers_on_gap() {
+    use super::super::{account::history::HOT_WINDOW_NS, inventory::InventoryRequest};
+    let (mut session, _dir, _) = settled_session().await;
+    let before = InventoryRequest::new(&session.account, &session.assembly.state).unwrap();
+    session.account.updated_at_ns += HOT_WINDOW_NS + 1;
+    session.finish_refresh(vec![]).unwrap();
+    let state = &mut session.assembly.state;
+    assert_eq!(state.recovery_records(false, false).count(), 0);
+    assert_eq!(state.recovery_records(false, true).count(), 1);
+    assert_eq!(state.recovery_records(true, false).count(), 1);
+    let after = InventoryRequest::new(&session.account, state).unwrap();
+    // 模拟请求在途时新增市场，验证已交给查询任务的视图不变。
+    let mut r = state.records()["c-1"].clone();
+    r.client_order_id = "new-market".into();
+    r.order_hash = Some(format!("0x{:064x}", 7654321));
+    let d = r.details.as_mut().unwrap();
+    d.intent.market_id = "234".into();
+    d.token_id = "7788".into();
+    state.append(&r).unwrap();
+    assert!(state.market_tokens.contains_key("234"));
+    after.assert_equivalent(before);
+}

@@ -721,11 +721,12 @@ impl PredictExecutionState {
     pub(super) fn recovery_records(
         &self,
         full: bool,
+        gap: bool,
     ) -> Box<dyn Iterator<Item = &PredictRecoveryRecord> + '_> {
         if full {
             Box::new(self.records.values())
         } else {
-            Box::new(self.account_records())
+            Box::new(self.projected_records(gap))
         }
     }
 

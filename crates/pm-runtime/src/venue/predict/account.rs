@@ -725,7 +725,7 @@ impl Account {
         }
         // 空撤单可能被迟到的 REST 成交重新命中。只复制要更新的记录，保持日志顺序。
         let mut ids: BTreeSet<_> = state
-            .recovery_records(self.updated_at_ns == 0)
+            .recovery_records(self.updated_at_ns == 0, self.stream_fill_recovery_required)
             .filter(|r| {
                 self.updated_at_ns == 0
                     || !terminal(r.status)

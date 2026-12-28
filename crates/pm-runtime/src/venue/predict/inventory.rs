@@ -10,6 +10,7 @@ use alloy_primitives::{Address, U256};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 const DUST_WEI: u64 = 10_000_000_000_000_000;
 
@@ -50,14 +51,16 @@ pub(crate) struct InventoryRequest {
     pub(super) known: super::execution_state::KnownOrders,
     positions: HashMap<String, U256>,
     collateral: U256,
-    contracts: BTreeMap<String, Address>,
+    contracts: Arc<BTreeMap<String, Address>>,
+    archived: Arc<super::account::history::Markets>,
+    markets: Arc<super::execution_state::MarketTokens>,
     token_markets: BTreeMap<String, u64>,
     gross: BTreeMap<String, U256>,
     confirmed: HashSet<(String, String)>,
     unresolved: bool,
     bootstrap: bool,
     initialized: bool,
-    previous_proof: Option<(ConfirmedBlock, HashSet<(String, String)>)>,
+    previous_proof: Option<Arc<InventoryAdjustment>>,
     created: BTreeMap<String, i64>,
     external_covered: BTreeMap<String, U256>,
     zero_payout_balances: BTreeMap<String, U256>,
@@ -82,17 +85,16 @@ impl InventoryRequest {
             known: state.by_hash.clone(),
             positions: account.positions.clone(),
             collateral: account.collateral,
-            contracts: account.token_contracts.as_ref().clone(),
+            contracts: account.token_contracts.clone(),
+            archived: state.archived_markets.clone(),
+            markets: state.market_tokens.clone(),
             token_markets: state.retired_tokens.clone(),
             gross: BTreeMap::new(),
             confirmed: HashSet::new(),
             unresolved: false,
             bootstrap: !account.baseline_verified,
             initialized: account.updated_at_ns > 0,
-            previous_proof: account
-                .last_inventory_adjustment
-                .as_ref()
-                .map(|a| (a.block.clone(), a.covered_settlements.clone())),
+            previous_proof: account.last_inventory_adjustment.clone(),
             created: BTreeMap::new(),
             external_covered: account
                 .last_inventory_adjustment
@@ -114,13 +116,7 @@ impl InventoryRequest {
         if let Some(last) = &account.last_inventory_adjustment {
             request.token_markets.extend(last.position_markets.clone());
         }
-        for (market, tokens) in state.market_tokens.iter() {
-            let id = market.parse()?;
-            for token in tokens.iter().flatten() {
-                request.token_markets.insert(token.clone(), id);
-            }
-        }
-        for r in state.account_records() {
+        for r in state.projected_records(false) {
             let (Some(d), Some(hash)) = (&r.details, &r.order_hash) else {
                 continue;
             };
@@ -154,6 +150,24 @@ impl InventoryRequest {
         Ok(request)
     }
 
+    // 在查询任务发出首个请求前展开市场映射，保持校验顺序。
+    pub(super) fn prepare_markets(&mut self) -> Result<()> {
+        let markets = std::mem::take(&mut self.markets);
+        for (market, tokens) in markets.iter() {
+            let id = market.parse()?;
+            for token in tokens.iter().flatten() {
+                self.token_markets.insert(token.clone(), id);
+            }
+        }
+        Ok(())
+    }
+
+    fn import_history(&mut self) {
+        for market in self.archived.values() {
+            market.append_inventory(&mut self.gross, &mut self.created, &mut self.confirmed);
+        }
+    }
+
     pub async fn read(
         mut self,
         snapshot: &ReadSnapshot,
@@ -164,6 +178,10 @@ impl InventoryRequest {
     ) -> Result<Option<InventoryProof>> {
         if self.unresolved || snapshot.pending {
             return Ok(None);
+        }
+        // 远端有订单或余额出现差异时需要历史总量和成交证据。
+        if !snapshot.remote.is_empty() {
+            self.import_history();
         }
         if snapshot
             .remote
@@ -211,6 +229,9 @@ impl InventoryRequest {
         {
             return Ok(None);
         }
+        if snapshot.remote.is_empty() {
+            self.import_history();
+        }
         for row in raw_positions {
             if let (Some(token), Some(market)) = (
                 row["outcome"]["onChainId"].as_str(),
@@ -252,7 +273,7 @@ impl InventoryRequest {
                     == 1,
                 "Predict inventory token mapping mismatch"
             );
-            self.contracts.insert(
+            Arc::make_mut(&mut self.contracts).insert(
                 token.clone(),
                 pm_nautilus::venue::predict::chain::conditional_tokens(
                     rpc.chain_id(),
@@ -264,7 +285,8 @@ impl InventoryRequest {
         let block = rpc.confirmed_block().await?;
         let mut required = self.confirmed.clone();
         let mut coverage = self.confirmed.clone();
-        if let Some((previous, covered)) = &self.previous_proof {
+        if let Some(last) = &self.previous_proof {
+            let (previous, covered) = (&last.block, &last.covered_settlements);
             if previous.number <= block.number && rpc.canonical(previous).await? {
                 required.retain(|key| !covered.contains(key));
                 coverage.extend(covered.iter().cloned());
@@ -392,7 +414,7 @@ impl InventoryRequest {
             block,
             positions,
             collateral,
-            contracts: self.contracts,
+            contracts: Arc::unwrap_or_clone(self.contracts),
             covered_settlements: coverage,
             covered_external_fills: self.external_covered,
             zero_payout_balances: self.zero_payout_balances,
@@ -472,5 +494,22 @@ impl InventoryRequest {
         };
         rpc.zero_payout_at(self.contracts[token], condition, index, block)
             .await
+    }
+}
+
+#[cfg(test)]
+impl InventoryRequest {
+    pub(super) fn assert_equivalent(mut self, mut expected: Self) {
+        self.prepare_markets().unwrap();
+        expected.prepare_markets().unwrap();
+        self.import_history();
+        expected.import_history();
+        assert_eq!(self.gross, expected.gross);
+        assert_eq!(self.confirmed, expected.confirmed);
+        assert_eq!(self.created, expected.created);
+        assert_eq!(self.token_markets, expected.token_markets);
+        assert_eq!(self.contracts, expected.contracts);
+        assert_eq!(self.unresolved, expected.unresolved);
+        assert_eq!(self.signals, expected.signals);
     }
 }

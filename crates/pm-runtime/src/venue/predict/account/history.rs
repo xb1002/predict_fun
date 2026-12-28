@@ -142,7 +142,12 @@ impl super::Account {
                         .as_ref()
                         .context("Predict archived order missing details")?;
                     let (id, order) = AccountedOrder::capture(r, d)?;
-                    Ok(FrozenOrder { id, order })
+                    Ok(FrozenOrder {
+                        id,
+                        order,
+                        created_at_ns: d.created_at_ns,
+                        gross: super::integer(&d.filled_wei)?,
+                    })
                 })
                 .collect::<Result<_>>()?;
             changes.archive.insert(
@@ -320,7 +325,32 @@ pub(crate) struct Market {
 struct FrozenOrder {
     id: String,
     order: AccountedOrder,
+    created_at_ns: i64,
+    gross: alloy_primitives::U256,
 }
+impl Market {
+    pub(crate) fn append_inventory(
+        &self,
+        gross: &mut BTreeMap<String, alloy_primitives::U256>,
+        created: &mut BTreeMap<String, i64>,
+        confirmed: &mut std::collections::HashSet<(String, String)>,
+    ) {
+        for row in &self.orders {
+            if let Some(hash) = &row.order.hash {
+                let hash = hash.to_ascii_lowercase();
+                gross.insert(hash.clone(), row.gross);
+                created.insert(hash.clone(), row.created_at_ns);
+                confirmed.extend(
+                    row.order
+                        .cash_entries
+                        .keys()
+                        .map(|id| (hash.clone(), id.clone())),
+                );
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Changes {
     pub(crate) archive: Markets,

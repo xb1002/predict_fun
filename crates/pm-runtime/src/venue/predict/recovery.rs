@@ -144,7 +144,10 @@ impl ReadRequest {
                     .cloned(),
             );
         }
-        for r in state.recovery_records(account.updated_at_ns == 0) {
+        for r in state.recovery_records(
+            account.updated_at_ns == 0,
+            account.stream_fill_recovery_required,
+        ) {
             let Some(hash) = &r.order_hash else { continue };
             let hash = hash.to_ascii_lowercase();
 
@@ -227,6 +230,7 @@ impl ReadRequest {
         rpc: PredictRpc,
         wallet: Address,
     ) -> Result<ReadSnapshot> {
+        self.inventory.prepare_markets()?;
         ensure!(
             rest.account_address()
                 .await?
