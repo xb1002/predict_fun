@@ -266,6 +266,29 @@ async fn online_history_keeps_the_window_and_restores_before_applying_late_event
 }
 
 #[tokio::test]
+async fn online_history_conflicting_terminal_reopens_verification_without_rebooking() {
+    use super::super::account::history::HOT_WINDOW_NS;
+    let (mut session, _dir, mut success) = settled_session().await;
+    session.account.updated_at_ns += HOT_WINDOW_NS + 1;
+    session.finish_refresh(vec![]).unwrap();
+    assert!(session.assembly.state.archived_markets.contains("123"));
+    let cash = session.account.collateral;
+    success["type"] = "orderTransactionFailed".into();
+    let conflict = WalletEvent::parse(success).unwrap();
+    session.apply_execution_event(&conflict).unwrap().unwrap();
+    let state = &session.assembly.state;
+    assert!(!state.archived_markets.contains("123"));
+    assert!(state.market_needs_verification("123"));
+    assert_eq!(session.account.collateral, cash);
+    assert!(session.account.positions.values().all(U256::is_zero));
+    let mut restored = Account::default();
+    restored.restore_baseline(state).unwrap();
+    assert_eq!(restored.collateral, cash);
+    assert!(restored.positions.values().all(U256::is_zero));
+    assert!(session.account.archive_candidates(state).is_empty());
+}
+
+#[tokio::test]
 async fn online_history_blocks_unresolved_orders_positions_and_incomplete_evidence() {
     use super::super::account::history::HOT_WINDOW_NS;
     let (mut session, _dir, _) = settled_session().await;
@@ -336,6 +359,11 @@ async fn online_history_old_checkpoint_replays_late_fill_exactly_once_across_res
     d.maker_amount = "2501200000000000000".into();
     d.taker_amount = "2600000000000000000".into();
     session.assembly.state.append(&old).unwrap();
+    session
+        .assembly
+        .state
+        .start_journal_sync(Duration::from_millis(2))
+        .unwrap();
     session.account.updated_at_ns += HOT_WINDOW_NS + 1;
     session.finish_refresh(vec![]).unwrap();
     assert!(session.assembly.state.archived_markets.contains("123"));
@@ -364,6 +392,85 @@ async fn online_history_old_checkpoint_replays_late_fill_exactly_once_across_res
         assert_eq!(restored.positions["123"], shares);
         state.save_account_baseline(&restored).unwrap();
     }
+}
+
+#[tokio::test]
+async fn online_history_background_failure_blocks_new_risk_and_preserves_checkpoint() {
+    use super::super::account::history::HOT_WINDOW_NS;
+    let (mut session, dir, _) = settled_session().await;
+    session.account.updated_at_ns += HOT_WINDOW_NS + 1;
+    let path = dir.path().join("predict-account-baseline.json");
+    let prior = std::fs::read(&path).unwrap();
+    session
+        .assembly
+        .state
+        .start_journal_sync(Duration::from_millis(2))
+        .unwrap();
+    std::fs::create_dir(path.with_extension("pending")).unwrap();
+    session.finish_refresh(vec![]).unwrap();
+    let state = &mut session.assembly.state;
+    assert!(state.flush_journal().is_err());
+    assert!(state.check_journal().is_err());
+    assert!(state.save_account_baseline(&session.account).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), prior);
+    let mut restored = Account::default();
+    restored.restore_baseline(state).unwrap();
+    assert_eq!(restored.collateral, session.account.collateral);
+    state.ensure_account_baseline(&session.account).unwrap();
+
+    // 模拟已派发但缺少交易所单号的请求，仍要按哈希补查终态、保存撤单证据。
+    let (another, _dir, submitted, _) = tests::capture_fixture();
+    let mut pending = another.assembly.state.records()["c-1"].clone();
+    let hash = format!("0x{}", "cd".repeat(32));
+    pending.order_hash = Some(hash.clone());
+    pending.client_order_id = "inflight".into();
+    pending.status = RecoveryStatus::Unknown;
+    let d = pending.details.as_mut().unwrap();
+    d.order_id = None;
+    d.order_status = pm_contracts::OrderEventStatus::Submitted;
+    assert!(state.reserve(&pending).is_err());
+    state.append(&pending).unwrap();
+    let h = harness(&mut session, submitted, None).await;
+    let wallet = session.wallet.trading_account();
+    h.remote.lock().unwrap().closed.insert(hash.clone(),json!({
+        "id":"cancelled","marketId":123,"amount":"1300000000000000000","amountFilled":"0","status":"CANCELLED",
+        "order":{"hash":hash,"maker":wallet,"signer":wallet,"tokenId":"123","side":0,
+                 "makerAmount":"1250600000000000000","takerAmount":"1300000000000000000"}
+    }));
+    assert!(session.cancel_all().await.is_err());
+    assert!(h.remote.lock().unwrap().lookups > 0);
+    assert_eq!(
+        session.assembly.state.records()["inflight"].status,
+        RecoveryStatus::Canceled
+    );
+    assert!(session.assembly.state.check_journal().is_err());
+}
+
+#[tokio::test]
+async fn online_history_shutdown_waits_for_publication_before_unlocking() {
+    use super::super::{account::history::HOT_WINDOW_NS, execution_state::PredictExecutionState};
+    let (mut session, dir, _) = settled_session().await;
+    session
+        .assembly
+        .state
+        .start_journal_sync(Duration::from_millis(2))
+        .unwrap();
+    session.account.updated_at_ns += HOT_WINDOW_NS + 1;
+    session.finish_refresh(vec![]).unwrap();
+    let cash = session.account.collateral;
+    drop(session);
+    let identity =
+        serde_json::from_slice(&std::fs::read(dir.path().join("predict-execution.json")).unwrap())
+            .unwrap();
+    let state = PredictExecutionState::open(dir.path(), &identity).unwrap();
+    let mut restored = Account::default();
+    restored.restore_baseline(&state).unwrap();
+    assert_eq!(restored.collateral, cash);
+    let hot: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("predict-account-baseline.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hot["history"]["orders"], 1);
 }
 
 #[tokio::test]

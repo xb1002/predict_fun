@@ -154,7 +154,7 @@ pub(crate) struct Cache {
 impl Cache {
     pub(crate) fn check(&mut self, target: &Path, bytes: Vec<u8>) -> Result<()> {
         // 热文件逐字节检查。历史代在持有独占锁期间不可变，替换或修改后重新核验。
-        if bytes == self.bytes && self.version != 0 {
+        if self.matches(&bytes) {
             match &self.history {
                 None => return Ok(()),
                 Some(h) if Some(h.stamp(target)?) == h.stamp => return Ok(()),
@@ -168,10 +168,9 @@ impl Cache {
 
     pub(crate) fn reusable(
         &self,
-        target: &Path,
         account: &super::Account,
         state: &PredictExecutionState,
-    ) -> Result<Option<Reference>> {
+    ) -> Option<Reference> {
         if let Some(h) = &self.history
             && let Some(saved) = &h.saved
             && Arc::ptr_eq(&saved.markets, &state.archived_markets)
@@ -182,17 +181,112 @@ impl Cache {
                 .is_some_and(|proof| Arc::ptr_eq(&saved.proof, proof))
             && saved.proof.sequence == account.inventory_sequence
         {
-            ensure!(
-                fs::read(h.path(target)?)? == saved.bytes,
-                "Predict account history digest mismatch"
-            );
-            return Ok(Some(h.clone()));
+            return Some(h.clone());
         }
-        Ok(None)
+        None
+    }
+
+    pub(crate) fn matches(&self, bytes: &[u8]) -> bool {
+        self.version != 0 && self.bytes == bytes
+    }
+
+    pub(crate) fn slot(&self) -> Option<usize> {
+        self.history.as_ref().map(|h| h.slot)
+    }
+
+    pub(crate) fn replace(&mut self, target: &Path, previous: Option<usize>) -> Result<()> {
+        use std::io::Write;
+        if let Some(h) = &mut self.history {
+            let saved = h
+                .saved
+                .as_ref()
+                .context("Predict history snapshot missing")?;
+            let path = h.path(target)?;
+            // 只写另一槽。热基线原子替换前出现故障，旧文件及其引用仍然成对有效。
+            if previous != Some(h.slot) {
+                pm_archive::files::atomic_write(&path, &saved.bytes, true)?;
+            }
+            ensure!(
+                fs::read(path)? == saved.bytes,
+                "Predict account history write mismatch"
+            );
+            h.stamp = Some(h.stamp(target)?);
+        }
+        let pending = target.with_extension("pending");
+        let mut file = fs::File::create(&pending)?;
+        file.write_all(&self.bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(pending, target)?;
+        Ok(())
+    }
+
+    pub(crate) fn sync(&self, target: &Path, previous: Option<usize>) -> Result<()> {
+        pm_archive::files::sync_parent(target)?;
+        if let Some(h) = &self.history
+            && previous != Some(h.slot)
+            && let Some((size, _)) = h.stamp
+        {
+            tracing::info!(target: "predict_execution", archived_orders=h.orders, hot_bytes=self.bytes.len(), history_bytes=size, "Predict account history rotated");
+        }
+        Ok(())
     }
 
     pub(crate) fn legacy(&self) -> Option<&[u8]> {
         (self.version == 1).then_some(&self.bytes)
+    }
+}
+
+// 先持久化日志，再异步发布冻结的快照。一个目录至多一笔发布，析构时等写入结束再释放锁。
+pub(crate) struct Writer {
+    task: Option<std::thread::JoinHandle<Result<Cache>>>,
+    committed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Writer {
+    pub(crate) fn start(mut next: Cache, target: PathBuf, prior: Option<usize>) -> Result<Self> {
+        let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = committed.clone();
+        let task = std::thread::Builder::new()
+            .name("predict-history".into())
+            .spawn(move || {
+                next.replace(&target, prior)?;
+                next.sync(&target, prior)?;
+                done.store(true, std::sync::atomic::Ordering::Release);
+                Ok(next)
+            })?;
+        Ok(Self {
+            task: Some(task),
+            committed,
+        })
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.finished() && !self.committed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn join(&mut self) -> Result<Cache> {
+        self.task
+            .take()
+            .context("Predict account checkpoint failed")?
+            .join()
+            .map_err(|_| anyhow::anyhow!("Predict account checkpoint worker panicked"))?
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if self.task.is_some()
+            && let Err(error) = self.join()
+        {
+            tracing::error!(target: "predict_execution", %error, "Predict account checkpoint failed on shutdown");
+        }
     }
 }
 
@@ -243,7 +337,6 @@ impl AccountBaseline {
         &mut self,
         account: &super::Account,
         state: &PredictExecutionState,
-        target: &Path,
         previous: &Cache,
     ) -> Result<()> {
         if self.history.is_some() || state.archived_markets.is_empty() {
@@ -284,23 +377,14 @@ impl AccountBaseline {
         let mut reference = if let Some(h) = old.filter(|h| h.sha256 == sha256) {
             h.clone()
         } else {
-            // 只写另一槽。热基线原子替换前出现故障，旧文件及其引用仍然成对有效。
-            let h = Reference {
+            Reference {
                 slot: old.map_or(0, |h| 1 - h.slot),
                 sha256,
                 orders: count,
                 stamp: None,
                 saved: None,
-            };
-            pm_archive::files::atomic_write(&h.path(target)?, &bytes, true)?;
-            tracing::info!(target: "predict_execution", archived_orders=count, history_bytes=bytes.len(), "Predict account history prepared");
-            h
+            }
         };
-        ensure!(
-            fs::read(reference.path(target)?)? == bytes,
-            "Predict account history write mismatch"
-        );
-        reference.stamp = Some(reference.stamp(target)?);
         reference.saved = Some(Arc::new(Saved {
             markets: state.archived_markets.clone(),
             contracts: account.token_contracts.clone(),

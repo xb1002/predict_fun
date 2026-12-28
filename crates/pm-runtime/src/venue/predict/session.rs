@@ -2345,12 +2345,17 @@ impl Session {
         self.sync_orders(&updates)?;
         // 对账可能刚补到旧报价的订单号。重用同一撤单计划，保留锁和重试间隔。
         self.retire_restored_quotes()?;
-        if !self.account.projection_invalid {
-            if let Err(error) = self.assembly.state.save_account_baseline(&self.account) {
-                self.account.projection_invalid = true;
-                self.account.freeze();
-                return Err(error);
-            }
+        // 归档故障时优先处理停机撤单，禁止继续发布快照。
+        if !self.account.projection_invalid
+            && !(self.closing && self.assembly.state.checkpoint_outstanding())
+            && let Err(error) = self
+                .assembly
+                .state
+                .checkpoint_account(&self.account, !self.closing)
+        {
+            self.account.projection_invalid = true;
+            self.account.freeze();
+            return Err(error);
         }
         let archived = &self.assembly.state.archived_markets;
         self.ledgers.retain(|id, _| !archived.contains(id));
@@ -2420,6 +2425,9 @@ impl Session {
     }
 
     pub(super) fn flush_idle_controls(&mut self) -> Result<()> {
+        if self.closing && self.assembly.state.checkpoint_outstanding() {
+            return self.assembly.state.check_log();
+        }
         if self.preparing_quotes.is_empty() {
             self.assembly.state.flush_control(false)?;
         }

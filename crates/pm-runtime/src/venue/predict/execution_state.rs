@@ -68,6 +68,8 @@ pub struct PredictExecutionState {
     pub(crate) session_id: i64,
     // 后台同步结束后才能释放目录锁。
     background: Option<JournalSync>,
+    checkpoint: Option<super::account::history::Writer>,
+    checkpoint_failed: bool,
     _lock: File,
     chain_id: u64,
     journal: std::path::PathBuf,
@@ -327,16 +329,45 @@ impl PredictExecutionState {
         let Some(bytes) = self.read_baseline_bytes()? else {
             return self.save_account_baseline(account);
         };
+        self.check_log()?;
+        // 发布失败后仍允许基于完整旧快照处理撤单期间的成交，但禁止再发布和新增风险。
+        if self.checkpoint_failed() {
+            super::account::AccountBaseline::decode(&self.journal, &bytes)?;
+            return Ok(());
+        }
+        // 发布中仍可使用原快照，迟到事件只追加到其后的日志。
+        if !self.baseline.matches(&bytes) {
+            self.finish_checkpoint()?;
+        }
         self.baseline.check(&self.journal, bytes)
+    }
+
+    fn finish_checkpoint(&mut self) -> Result<()> {
+        if let Some(mut writer) = self.checkpoint.take() {
+            self.checkpoint_failed = true;
+            self.baseline = writer.join()?;
+            self.checkpoint_failed = false;
+        }
+        Ok(())
     }
 
     pub(crate) fn save_account_baseline(
         &mut self,
         account: &super::account::Account,
     ) -> Result<()> {
+        self.checkpoint_account(account, false)
+    }
+
+    pub(super) fn checkpoint_account(
+        &mut self,
+        account: &super::account::Account,
+        routine: bool,
+    ) -> Result<()> {
         self.flush_journal()?;
         let target = self.journal.with_file_name("predict-account-baseline.json");
-        if let Some(bytes) = self.read_baseline_bytes()? {
+        let previous = self.read_baseline_bytes()?;
+        let established = previous.is_some();
+        if let Some(bytes) = previous {
             self.baseline.check(&target, bytes)?;
             let backup = target.with_extension("v1.bak");
             if let Some(old) = self.baseline.legacy()
@@ -352,21 +383,28 @@ impl PredictExecutionState {
         } else {
             self.baseline = Default::default();
         }
-        let history = self.baseline.reusable(&target, account, self)?;
+        let history = self.baseline.reusable(account, self);
         let mut baseline = account.baseline(self, history)?;
-        baseline.split_history(account, self, &target, &self.baseline)?;
-        let pending = target.with_extension("pending");
-        let mut file = File::create(&pending)?;
+        baseline.split_history(account, self, &self.baseline)?;
         let bytes = serde_json::to_vec(&baseline)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(pending, &target)?;
+        let mut next = baseline.cache(bytes);
+        let prior = self.baseline.slot();
+        // 只有已建立恢复点的 Maker 例行归档可以延后，首次建账、资金调整和停机均同步提交。
+        if routine
+            && self.background.is_some()
+            && account.ready
+            && next.slot().is_some()
+            && established
+        {
+            self.checkpoint = Some(super::account::history::Writer::start(next, target, prior)?);
+            return Ok(());
+        }
+        next.replace(&target, prior)?;
         // 目录同步失败时不能确定哪一代已提交，禁止后续覆盖任一历史槽。
-        self.write_failed = true;
-        pm_archive::files::sync_parent(&target)?;
-        self.write_failed = false;
-        self.baseline = baseline.cache(bytes);
+        self.checkpoint_failed = true;
+        next.sync(&target, prior)?;
+        self.checkpoint_failed = false;
+        self.baseline = next;
         Ok(())
     }
 
@@ -538,6 +576,8 @@ impl PredictExecutionState {
         Ok(Self {
             session_id,
             background: None,
+            checkpoint: None,
+            checkpoint_failed: false,
             _lock: lock,
             chain_id: identity.chain_id,
             journal,
@@ -715,7 +755,7 @@ impl PredictExecutionState {
         Ok(())
     }
 
-    pub(super) fn check_journal(&self) -> Result<()> {
+    pub(super) fn check_log(&self) -> Result<()> {
         ensure!(
             !self.write_failed,
             "Predict recovery write failed; restart and reconciliation required"
@@ -723,6 +763,23 @@ impl PredictExecutionState {
         if let Some(worker) = &self.background {
             worker.check()?;
         }
+        Ok(())
+    }
+
+    pub(super) fn checkpoint_outstanding(&self) -> bool {
+        self.checkpoint_failed || self.checkpoint.is_some()
+    }
+
+    fn checkpoint_failed(&self) -> bool {
+        self.checkpoint_failed || self.checkpoint.as_ref().is_some_and(|w| w.failed())
+    }
+
+    pub(super) fn check_journal(&self) -> Result<()> {
+        self.check_log()?;
+        ensure!(
+            !self.checkpoint_failed(),
+            "Predict account checkpoint failed; restart and reconciliation required"
+        );
         Ok(())
     }
 
@@ -790,6 +847,9 @@ impl PredictExecutionState {
     }
 
     pub(super) fn flush_control(&mut self, preparing: bool) -> Result<()> {
+        if self.checkpoint.as_ref().is_some_and(|w| w.finished()) {
+            self.finish_checkpoint()?;
+        }
         if self.background.is_some() {
             return self.check_journal();
         }
@@ -807,9 +867,15 @@ impl PredictExecutionState {
     }
 
     pub(super) fn flush_journal(&mut self) -> Result<()> {
-        self.check_journal()?;
+        // 即使归档失败，也必须先把最后一批撤单及成交证据刷盘。
+        let checkpoint = self.finish_checkpoint();
         if let Some(worker) = &self.background {
-            return worker.flush();
+            worker.flush()?;
+        }
+        checkpoint?;
+        self.check_journal()?;
+        if self.background.is_some() {
+            return Ok(());
         }
         if let Some((file, _)) = self.pending_journal.take() {
             self.write_failed = true;

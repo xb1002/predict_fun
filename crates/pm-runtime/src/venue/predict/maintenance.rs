@@ -102,6 +102,11 @@ pub(crate) fn stopped(
         "Predict execution session missing at shutdown"
     );
     if let Some(session) = execution {
+        session.assembly.state.check_journal()?;
+        ensure!(
+            !session.assembly.state.checkpoint_outstanding(),
+            "Predict账户快照仍在发布，禁止生成正常停机证明"
+        );
         ensure!(
             session.account.baseline_verified
                 && session.account.ready
