@@ -96,17 +96,26 @@ impl PredictRpc {
             == Some(canonical.hash))
     }
 
+    async fn call_at(
+        &self,
+        contract: Address,
+        data: Vec<u8>,
+        block: &ConfirmedBlock,
+    ) -> Result<Vec<u8>> {
+        let result = self.call("eth_call", json!([{"to":contract,"data":hex::encode_prefixed(data)}, format!("{:#x}", block.number)])).await?;
+        result
+            .as_str()
+            .and_then(|s| hex::decode(s).ok())
+            .context("Predict pinned call encoding invalid")
+    }
+
     async fn uint_at(
         &self,
         contract: Address,
         data: Vec<u8>,
         block: &ConfirmedBlock,
     ) -> Result<U256> {
-        let result = self.call("eth_call", json!([{"to":contract,"data":hex::encode_prefixed(data)}, format!("{:#x}", block.number)])).await?;
-        let bytes = result
-            .as_str()
-            .and_then(|s| hex::decode(s).ok())
-            .ok_or_else(|| anyhow::anyhow!("Predict pinned uint encoding invalid"))?;
+        let bytes = self.call_at(contract, data, block).await?;
         ensure!(bytes.len() == 32, "Predict pinned uint length invalid");
         Ok(U256::from_be_slice(&bytes))
     }
@@ -124,7 +133,27 @@ impl PredictRpc {
         .await
     }
 
-    pub(crate) async fn outcome_at(
+    pub(crate) async fn outcomes_at(
+        &self,
+        contract: Address,
+        owner: Address,
+        tokens: &[U256],
+        block: &ConfirmedBlock,
+    ) -> Result<Vec<U256>> {
+        if let [token] = tokens {
+            return Ok(vec![self.outcome_at(contract, owner, *token, block).await?]);
+        }
+        // 限制单次调用体积，所有分批仍在同一确认区块读取。
+        let mut balances = Vec::with_capacity(tokens.len());
+        for ids in tokens.chunks(128) {
+            let data = chain::outcome_balances_data(owner, ids);
+            let bytes = self.call_at(contract, data, block).await?;
+            balances.extend(chain::outcome_balances(&bytes, ids.len())?);
+        }
+        Ok(balances)
+    }
+
+    async fn outcome_at(
         &self,
         contract: Address,
         owner: Address,
@@ -480,6 +509,67 @@ fn number(value: &Value) -> Result<U256> {
 mod tests {
     use super::*;
     use axum::{Json, Router, routing::post};
+
+    #[tokio::test]
+    async fn outcome_batches_pin_one_block_and_discard_partial_results() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let owner = Address::repeat_byte(0x11);
+        let contract = Address::repeat_byte(0x22);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<Value>| {
+                let i = count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(body["method"], "eth_call");
+                    assert_eq!(body["params"][0]["to"], json!(contract));
+                    assert_eq!(body["params"][1], "0x42");
+                    let ids = if i.is_multiple_of(2) {
+                        0..128
+                    } else {
+                        128..198
+                    };
+                    let ids: Vec<_> = ids.map(U256::from).collect();
+                    let data = chain::outcome_balances_data(owner, &ids);
+                    assert_eq!(body["params"][0]["data"], hex::encode_prefixed(data));
+                    if i == 3 {
+                        return Json(json!({"id":1,"error":{"code":-32005}}));
+                    }
+                    let mut reply = format!("0x{:064x}{:064x}", 32, ids.len());
+                    for id in ids {
+                        reply.push_str(&format!("{id:064x}"));
+                    }
+                    Json(json!({"id":1,"result":reply}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc = PredictRpc::mock(format!("http://{}", listener.local_addr().unwrap()), 56);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let block = ConfirmedBlock {
+            number: U256::from(66),
+            hash: B256::ZERO,
+        };
+        let ids: Vec<_> = (0..198).map(U256::from).collect();
+        assert_eq!(
+            rpc.outcomes_at(contract, owner, &ids, &block)
+                .await
+                .unwrap(),
+            ids
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let err = rpc
+            .outcomes_at(contract, owner, &ids, &block)
+            .await
+            .unwrap_err();
+        assert!(err.is::<super::super::recovery::Retryable>());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        server.abort();
+    }
 
     #[test]
     fn rpc_read_limits_defer_without_retrying_broadcast_or_accepting_invalid_replies() {

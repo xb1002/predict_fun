@@ -9,6 +9,7 @@ use std::str::FromStr;
 alloy::sol! {
     function allowance(address owner, address spender) external view returns (uint256);
     function balanceOf(address owner) external view returns (uint256);
+    function balanceOfBatch(address[] owners, uint256[] ids) external view returns (uint256[]);
     function isApprovedForAll(address owner, address operator) external view returns (bool);
     function approve(address spender, uint256 amount) external returns (bool);
     function setApprovalForAll(address operator, bool approved) external;
@@ -145,9 +146,61 @@ pub fn balance_data(owner: Address) -> Vec<u8> {
     balanceOfCall { owner }.abi_encode()
 }
 
+pub fn outcome_balances_data(owner: Address, ids: &[U256]) -> Vec<u8> {
+    balanceOfBatchCall {
+        owners: vec![owner; ids.len()],
+        ids: ids.to_vec(),
+    }
+    .abi_encode()
+}
+
+pub fn outcome_balances(bytes: &[u8], count: usize) -> Result<Vec<U256>> {
+    // 动态数组必须完整对应请求，不能让短响应经 zip 静默漏掉仓位。
+    ensure!(
+        bytes.len() >= 64
+            && bytes.len().is_multiple_of(32)
+            && bytes.len() / 32 - 2 == count
+            && U256::from_be_slice(&bytes[..32]) == U256::from(32)
+            && U256::from_be_slice(&bytes[32..64]) == U256::from(count),
+        "Predict outcome balance array invalid"
+    );
+    balanceOfBatchCall::abi_decode_returns_validate(bytes)
+        .map_err(|_| anyhow::anyhow!("Predict outcome balances invalid"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn outcome_batch_requires_exact_offsets_length_and_token_order() {
+        let ids = [U256::from(456), U256::from(123)];
+        let data = outcome_balances_data(Address::repeat_byte(0x11), &ids);
+        use alloy_primitives::hex::encode;
+        let owner = format!("{:024}{}", 0, "11".repeat(20));
+        assert_eq!(
+            encode(&data),
+            format!(
+                "4e1273f4{0:064x}{1:064x}{2:064x}{owner}{owner}{2:064x}{3:064x}{4:064x}",
+                64, 160, 2, 456, 123
+            )
+        );
+        let mut reply = [U256::from(32), U256::from(2), U256::MAX, U256::ZERO]
+            .map(|n| n.to_be_bytes::<32>())
+            .concat();
+        assert_eq!(
+            outcome_balances(&reply, 2).unwrap(),
+            [U256::MAX, U256::ZERO]
+        );
+        assert!(outcome_balances(&reply, 1).is_err());
+        assert!(outcome_balances(&reply[..96], 2).is_err());
+        assert!(outcome_balances(&[], 1).is_err());
+        reply[31] = 64;
+        assert!(outcome_balances(&reply, 2).is_err());
+        reply[31] = 32;
+        reply[63] = 1;
+        assert!(outcome_balances(&reply, 2).is_err());
+    }
+
     #[test]
     fn approval_scope_includes_neg_risk_adapter_for_both_sides() {
         for chain in [56, 97] {

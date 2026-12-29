@@ -380,11 +380,25 @@ impl InventoryRequest {
                 return Ok(None);
             }
         }
-        let mut positions = HashMap::new();
+        // 必须核验旧的零仓位。按合约分组，每组复用同一份顺序来关联返回值。
+        let mut balances = Vec::with_capacity(tokens.len());
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
         for token in tokens {
-            let balance = rpc
-                .outcome_at(self.contracts[&token], wallet, integer(&token)?, &block)
-                .await?;
+            groups
+                .entry(self.contracts[&token])
+                .or_default()
+                .push(token);
+        }
+        for (contract, group) in groups {
+            let ids = group
+                .iter()
+                .map(|id| integer(id))
+                .collect::<Result<Vec<_>>>()?;
+            let values = rpc.outcomes_at(contract, wallet, &ids, &block).await?;
+            balances.extend(group.into_iter().zip(values));
+        }
+        let mut positions = HashMap::new();
+        for (token, balance) in balances {
             let venue = snapshot.positions.get(&token).copied().unwrap_or_default();
             if balance != venue {
                 // 到期后 Predict 隐藏零赔付份额，链上仍可能留有实物。保留余额供审计。

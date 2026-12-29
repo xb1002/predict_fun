@@ -155,6 +155,24 @@ async fn harness(session: &mut Session, submitted: Value, success: Option<&Value
                 "eth_getTransactionReceipt"=>if s.pending {Value::Null}else{json!({"transactionHash":v["params"][0],"status":if s.failed { "0x0" } else { "0x1" },"blockNumber":"0x10","blockHash":format!("0x{}","aa".repeat(32))})},
                 "eth_call"=> {
                     let data=v["params"][0]["data"].as_str().unwrap();
+                if data.starts_with("0x00fdd58e") && data.ends_with(&format!("{:064x}", 789)) {
+                    assert_eq!(v["params"][0]["to"], json!(alloy_primitives::Address::repeat_byte(0x34)));
+                    assert_eq!(v["params"][1], "0x11");
+                    return (axum::http::StatusCode::OK, Json(json!({"jsonrpc":"2.0","id":1,"result":format!("0x{:064x}",0)})));
+                }
+                if data.starts_with("0x4e1273f4") {
+                    assert_ne!(v["params"][0]["to"], json!(alloy_primitives::Address::repeat_byte(0x34)));
+                    assert_eq!(v["params"][1], "0x11");
+                    // 此回归用例中持有交易份额 123 和返佣份额 456，分组不依赖哈希遍历顺序。
+                    let first = U256::from(123);
+                    let rebate = U256::from(456);
+                    let ids = if data.ends_with(&format!("{rebate:064x}")) { [first, rebate] } else { [rebate, first] };
+                    let encoded = pm_nautilus::venue::predict::chain::outcome_balances_data(wallet, &ids);
+                    assert_eq!(data, alloy_primitives::hex::encode_prefixed(encoded));
+                    let [a, b] = ids.map(|id| if id == rebate { s.rebate } else { s.chain_position });
+                    let result = format!("0x{:064x}{:064x}{a:064x}{b:064x}", 32, 2);
+                    return (axum::http::StatusCode::OK, Json(json!({"jsonrpc":"2.0","id":1,"result":result})));
+                }
                 if data.starts_with("0xdd34de67") || data.starts_with("0x0504c814") {
                     assert_eq!(v["params"][1], "0x11");
                     let (denominator,numerator)=s.payout.unwrap();
@@ -2801,4 +2819,24 @@ async fn online_history_query_keeps_cold_evidence_and_recovers_on_gap() {
     state.append(&r).unwrap();
     assert!(state.market_tokens.contains_key("234"));
     after.assert_equivalent(before);
+}
+
+#[tokio::test]
+async fn mixed_contracts_keep_the_zero_balance_token_and_split_lookups() {
+    let (mut session, _dir, submitted, success) = tests::capture_fixture();
+    let h = harness(&mut session, submitted, Some(&success)).await;
+    let amount = integer("25000000000000000").unwrap();
+    h.remote.lock().unwrap().rebate = amount;
+    session.account.positions.insert("789".into(), U256::ZERO);
+    Arc::make_mut(&mut session.account.token_contracts)
+        .insert("789".into(), alloy_primitives::Address::repeat_byte(0x34));
+    session.refresh().await.unwrap();
+    assert!(session.account.ready);
+    assert_eq!(
+        session.account.positions["123"],
+        h.remote.lock().unwrap().chain_position
+    );
+    assert_eq!(session.account.positions["456"], amount);
+    assert_eq!(session.account.positions["789"], U256::ZERO);
+    assert_eq!(h.writes.load(Ordering::SeqCst), 0);
 }
